@@ -1,0 +1,20 @@
+# Build outputs
+/mtrtool
+/build/
+*.o
+/test_unit
+/tests/test_unit
+
+# Editor and OS temp files
+*~
+*.swp
+*.swo
+*.swn
+.*.sw?
+.#*
+#*#
+.DS_Store
+
+# Local credentials / environment (never commit real webhook or secret)
+*.env
+config.ini
