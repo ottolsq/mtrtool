@@ -1,0 +1,77 @@
+#ifndef MTRTOOL_CHARTS_H
+#define MTRTOOL_CHARTS_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Unicode Braille canvas and line chart renderer.
+ *
+ * Architecture reference: docs/architecture.md section 7.
+ * Each character cell holds a 2x4 dot grid (Braille U+2800..U+28FF):
+ *
+ *   dot layout:      bits:
+ *     1 4            0x01 0x08
+ *     2 5            0x02 0x10
+ *     3 6            0x04 0x20
+ *     7 8            0x40 0x80
+ */
+
+typedef struct {
+    int width_chars;
+    int height_chars;
+    int pixel_width;  /* width_chars * 2 */
+    int pixel_height; /* height_chars * 4 */
+    unsigned char *cells; /* width_chars * height_chars bit masks */
+} braille_canvas_t;
+
+#define BRAILLE_CANVAS_MAX_WIDTH 4096
+#define BRAILLE_CANVAS_MAX_HEIGHT 1024
+
+int braille_canvas_init(braille_canvas_t *canvas, int width_chars, int height_chars);
+void braille_canvas_free(braille_canvas_t *canvas);
+void braille_canvas_clear(braille_canvas_t *canvas);
+
+/* Set/clear one sub-pixel; out-of-bounds coordinates are ignored. */
+void braille_canvas_set(braille_canvas_t *canvas, int px, int py, int on);
+
+/* Draw a Bresenham line between two sub-pixel coordinates. */
+void braille_canvas_line(braille_canvas_t *canvas, int x0, int y0, int x1, int y1);
+
+/* Byte size required for braille_canvas_render (includes trailing NUL). */
+size_t braille_canvas_render_size(int width_chars, int height_chars);
+
+/*
+ * Encode the canvas as UTF-8: height_chars rows separated by '\n' with no
+ * trailing newline; each row is width_chars Braille characters (U+2800 for a
+ * blank cell). Returns 0 on success, -1 on invalid args or too-small buffer.
+ */
+int braille_canvas_render(const braille_canvas_t *canvas, char *out, size_t outsz);
+
+/* Buffer size needed by braille_chart_render (includes trailing NUL). */
+size_t braille_chart_render_size(int width_chars, int height_chars);
+
+/*
+ * Render a line chart of values[0..n-1] into out.
+ *
+ * - Y axis auto-scales to the finite min/max of the series; a single point or
+ *   flat series is drawn as a horizontal line centered vertically.
+ * - Non-finite values create gaps (no fabricated points); an empty or all-NaN
+ *   series renders a blank width_chars x height_chars Braille grid.
+ * - Output: height_chars rows separated by '\n' (no trailing newline), each
+ *   row width_chars Braille characters.
+ *
+ * Returns 0 on success, -1 on invalid arguments or insufficient output buffer.
+ */
+int braille_chart_render(const double *values, size_t n,
+                         int width_chars, int height_chars,
+                         char *out, size_t outsz);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MTRTOOL_CHARTS_H */

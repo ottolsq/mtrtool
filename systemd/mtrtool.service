@@ -1,0 +1,28 @@
+# Example systemd user unit for mtrtool watch mode.
+# Install:
+#   mkdir -p ~/.config/systemd/user ~/.local/bin
+#   install -m 0755 mtrtool ~/.local/bin/mtrtool
+#   cp systemd/mtrtool.service ~/.config/systemd/user/mtrtool.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now mtrtool.service
+# Check logs:
+#   journalctl --user -u mtrtool.service -f
+[Unit]
+Description=mtrtool alert daemon (watch mode)
+# Uncomment if the daemon should wait for the network after boot.
+# After=network-online.target
+# Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mtrtool watch --config %h/.config/mtrtool/config.ini
+Restart=on-failure
+RestartSec=5
+Nice=10
+MemoryMax=64M
+# Optional: keep Feishu webhook/secret out of config.ini by loading a 0600 env
+# file containing MTRTOOL_FEISHU_WEBHOOK and MTRTOOL_FEISHU_SECRET.
+# EnvironmentFile=%h/.config/mtrtool/feishu.env
+
+[Install]
+WantedBy=default.target
