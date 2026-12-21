@@ -182,6 +182,11 @@ static void set_missing_paths(collectors_paths_t *paths) {
     paths->nvidia_smi_path[0] = '\0';
 }
 
+static void set_ok_probe_helper(collectors_paths_t *paths) {
+    snprintf(paths->mount_probe_helper, sizeof(paths->mount_probe_helper),
+             "tests/fixtures/mount_probe_ok.sh");
+}
+
 static double g_test_clock_value = 0.0;
 
 static double test_clock_fn(void *userdata) {
@@ -1571,6 +1576,214 @@ static void test_collectors_mount_probe_slots(void) {
     remove_tree(root);
 }
 
+static void test_collectors_mount_helper_shorter_response(void) {
+    char *bad_args[] = {"mtrtool", "--mount-probe-helper",
+                        "/no/such/mtrtool/mount", "ext4", "none", NULL};
+    CHECK(collectors_mount_probe_helper_main(5, bad_args) != 0);
+    char *short_args[] = {"mtrtool", "--mount-probe-helper", NULL};
+    CHECK(collectors_mount_probe_helper_main(2, short_args) != 0);
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char mounts[1024], helper[1024], script[4096], countpath[1024];
+    snprintf(mounts, sizeof(mounts), "%.900s/mounts.txt", root);
+    snprintf(helper, sizeof(helper), "%.900s/shorter.sh", root);
+    snprintf(countpath, sizeof(countpath), "%.900s/count", root);
+    write_text_file(mounts, "/dev/vda2 / ext4 rw 0 0\n");
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "c='%s'\n"
+             "echo x >> \"$c\"\n"
+             "n=$(wc -l < \"$c\")\n"
+             "if [ \"$n\" -eq 1 ]; then "
+             "printf 'OK 111 1000 600 500 4096\\n'; "
+             "else printf 'OK 222 900 500 400 4096\\n'; fi\n",
+             countpath);
+    write_exec_script(helper, script);
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 10;
+    cfg.disk_usage_seconds = 5;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(wait_disk_usage_update(ctx, 100.0, &snap, err, sizeof(err)) == 1);
+        const metrics_disk_usage_t *u = find_mount(&snap, "/");
+        CHECK(u != NULL && u->stale == 0);
+        if (u) {
+            CHECK(strcmp(u->device, "/dev/vda2") == 0);
+            CHECK(near(u->total_bytes, 1000.0 * 4096.0));
+            CHECK(near(u->used_bytes, 400.0 * 4096.0));
+            CHECK(near(u->use_pct, 400.0 / 900.0 * 100.0));
+            CHECK(u->updated == 1 && near(u->timestamp, 100.0));
+        }
+        CHECK(test_collect_at(ctx, 105.0, &snap, err, sizeof(err)) == 0);
+        CHECK(wait_disk_usage_update(ctx, 105.0, &snap, err, sizeof(err)) == 1);
+        u = find_mount(&snap, "/");
+        CHECK(u != NULL && u->stale == 0);
+        if (u) {
+            CHECK(strcmp(u->device, "/dev/vda2") == 0);
+            CHECK(near(u->total_bytes, 900.0 * 4096.0));
+            CHECK(near(u->used_bytes, 400.0 * 4096.0));
+            CHECK(near(u->avail_bytes, 400.0 * 4096.0));
+            CHECK(near(u->use_pct, 50.0));
+            CHECK(u->updated == 1 && near(u->timestamp, 105.0));
+        }
+        CHECK(count_file_lines(countpath) == 2);
+        collectors_ctx_destroy(ctx);
+        usleep(20000);
+    }
+    remove_tree(root);
+}
+
+static void test_collectors_mount_identity_change(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char mounts[1024], helper[1024];
+    snprintf(mounts, sizeof(mounts), "%.900s/mounts.txt", root);
+    snprintf(helper, sizeof(helper), "%.900s/delayed.sh", root);
+    write_text_file(mounts, "/dev/vda2 / ext4 rw 0 0\n");
+    write_exec_script(helper,
+                      "#!/bin/sh\nsleep 0.12\n"
+                      "printf 'OK 333 800 400 400 4096\\n'\n");
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 10;
+    cfg.disk_usage_seconds = 5;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx, 200.0, &snap, err, sizeof(err)) == 0);
+        CHECK(wait_disk_usage_update(ctx, 200.0, &snap, err, sizeof(err)) == 1);
+        const metrics_disk_usage_t *u = find_mount(&snap, "/");
+        CHECK(u != NULL && u->stale == 0 &&
+              near(u->total_bytes, 800.0 * 4096.0));
+        write_text_file(mounts, "/dev/vdb2 / xfs rw 0 0\n");
+        CHECK(test_collect_at(ctx, 205.0, &snap, err, sizeof(err)) == 0);
+        u = find_mount(&snap, "/");
+        CHECK(u != NULL);
+        if (u) {
+            CHECK(u->stale == 1);
+            CHECK(strcmp(u->device, "/dev/vdb2") == 0);
+            CHECK(strcmp(u->fstype, "xfs") == 0);
+            CHECK(isnan(u->total_bytes) && isnan(u->use_pct));
+            CHECK(u->updated == 1 && near(u->timestamp, 205.0));
+        }
+        CHECK((snap.updated & METRICS_UPDATE_DISK_USAGE) != 0);
+        int fresh = 0;
+        for (int i = 0; i < 150; i++) {
+            usleep(5000);
+            CHECK(test_collect_at(ctx, 205.2, &snap, err, sizeof(err)) == 0);
+            u = find_mount(&snap, "/");
+            if (u && !u->stale && isfinite(u->total_bytes)) {
+                fresh = 1;
+                break;
+            }
+        }
+        CHECK(fresh == 1);
+        u = find_mount(&snap, "/");
+        CHECK(u != NULL && u->stale == 0);
+        if (u) {
+            CHECK(strcmp(u->device, "/dev/vdb2") == 0);
+            CHECK(strcmp(u->fstype, "xfs") == 0);
+            CHECK(near(u->total_bytes, 800.0 * 4096.0));
+            CHECK(u->updated == 1 && near(u->timestamp, 205.2));
+        }
+        collectors_ctx_destroy(ctx);
+        usleep(30000);
+    }
+    remove_tree(root);
+}
+
+static void test_collectors_mount_aliases_dedup(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char mounts[1024], helper[1024], content[4096];
+    snprintf(mounts, sizeof(mounts), "%.900s/mounts_alias.txt", root);
+    snprintf(helper, sizeof(helper), "%.900s/alias.sh", root);
+    size_t pos = 0;
+    for (int i = 0; i < 20; i++) {
+        int n = snprintf(content + pos, sizeof(content) - pos,
+                         "/dev/vda2 /mnt/a%02d ext4 rw 0 0\n", i);
+        if (n < 0 || (size_t)n >= sizeof(content) - pos) break;
+        pos += (size_t)n;
+    }
+    snprintf(content + pos, sizeof(content) - pos,
+             "/dev/vdb2 /data xfs rw 0 0\n");
+    write_text_file(mounts, content);
+    write_exec_script(helper,
+                      "#!/bin/sh\n"
+                      "case \"$2\" in\n"
+                      "  /data) printf 'OK 999 2000 1000 1000 4096\\n' ;;\n"
+                      "  *) printf 'OK 555 5000 2500 2500 4096\\n' ;;\n"
+                      "esac\n");
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 10;
+    cfg.disk_usage_seconds = 5;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx, 300.0, &snap, err, sizeof(err)) == 0);
+        int ready = 0;
+        for (int i = 0; i < 200; i++) {
+            usleep(5000);
+            CHECK(test_collect_at(ctx, 300.2, &snap, err, sizeof(err)) == 0);
+            const metrics_disk_usage_t *a00 = find_mount(&snap, "/mnt/a00");
+            const metrics_disk_usage_t *data = find_mount(&snap, "/data");
+            if (a00 && !a00->stale && isfinite(a00->total_bytes) && data &&
+                !data->stale && isfinite(data->total_bytes)) {
+                ready = 1;
+                break;
+            }
+        }
+        CHECK(ready == 1);
+        CHECK(snap.disk_usage_count == 2);
+        const metrics_disk_usage_t *a00 = find_mount(&snap, "/mnt/a00");
+        const metrics_disk_usage_t *data = find_mount(&snap, "/data");
+        CHECK(a00 != NULL && data != NULL);
+        if (a00) CHECK(near(a00->total_bytes, 5000.0 * 4096.0));
+        if (data) CHECK(near(data->total_bytes, 2000.0 * 4096.0));
+        CHECK(find_mount(&snap, "/mnt/a15") == NULL);
+        collectors_ctx_destroy(ctx);
+        usleep(30000);
+    }
+    remove_tree(root);
+}
+
 static void test_collectors_disk_usage(void) {
     /* Fixed-count formula test (no dependency on live filesystem state). */
     double total = 0.0, used = 0.0, avail = 0.0, pct = 0.0;
@@ -1592,6 +1805,7 @@ static void test_collectors_disk_usage(void) {
     cfg.disk_usage_seconds = 5;
     collectors_paths_t paths;
     set_missing_paths(&paths);
+    set_ok_probe_helper(&paths);
     fixture_path_into("mounts.txt", paths.proc_mounts, sizeof(paths.proc_mounts));
 
     collectors_ctx_t *ctx = test_ctx_create(&cfg);
@@ -1607,16 +1821,16 @@ static void test_collectors_disk_usage(void) {
         const metrics_disk_usage_t *u = &snap.disk_usages[0];
         CHECK(strcmp(u->mount, "/") == 0);
         CHECK(strcmp(u->mount_key, "/") == 0);
+        CHECK(strcmp(u->device, "/dev/vda2") == 0);
         CHECK(strcmp(u->fstype, "ext4") == 0);
-        /* Tolerant integration assertions: live fs counters can move. */
-        CHECK(u->total_bytes > 1024.0 * 1024.0);
-        CHECK(u->used_bytes >= 0.0 && u->used_bytes <= u->total_bytes);
-        CHECK(u->avail_bytes >= 0.0);
-        CHECK(isfinite(u->use_pct));
-        double den = u->used_bytes + u->avail_bytes;
-        CHECK(den > 0.0);
-        CHECK(fabs(u->use_pct - u->used_bytes / den * 100.0) < 1e-6);
-        CHECK(u->use_pct >= 0.0 && u->use_pct <= 100.0);
+        /* Deterministic injected helper reply, independent of host root fs. */
+        CHECK(u->stale == 0);
+        CHECK(near(u->total_bytes, 1000000.0 * 4096.0));
+        CHECK(near(u->used_bytes, 400000.0 * 4096.0));
+        CHECK(near(u->avail_bytes, 400000.0 * 4096.0));
+        CHECK(near(u->use_pct, 50.0));
+        CHECK(u->updated == 1);
+        CHECK(near(u->timestamp, 100.0));
     }
     /* Disk usage is cached until disk_usage_seconds elapses. */
     CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
@@ -1629,6 +1843,7 @@ static void test_collectors_mount_filter(void) {
     config_set_defaults(&cfg);
     collectors_paths_t paths;
     set_missing_paths(&paths);
+    set_ok_probe_helper(&paths);
     fixture_path_into("mounts_remote.txt", paths.proc_mounts,
                       sizeof(paths.proc_mounts));
     collectors_ctx_t *ctx = test_ctx_create(&cfg);
@@ -2207,6 +2422,113 @@ static void test_collectors_services_topk_union(void) {
     remove_tree(root);
 }
 
+static void test_collectors_services_same_name_slices(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    const char *rel_a = "system.slice/sliceA/worker.service";
+    const char *rel_b = "system.slice/sliceB/worker.service";
+    write_cgroup_files(root, rel_a, "1\n", "1024\n",
+                       "usage_usec 100000\n",
+                       "8:0 rbytes=1000 wbytes=1000\n");
+    write_cgroup_files(root, rel_b, "1\n", "1024\n",
+                       "usage_usec 100000\n",
+                       "8:0 rbytes=1000 wbytes=1000\n");
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 1;
+    cfg.disk_usage_seconds = 5;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.cgroup_root, sizeof(paths.cgroup_root), "%s", root);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        int count0 = 0;
+        for (size_t i = 0; i < snap.service_count; i++) {
+            if (strcmp(snap.services[i].name, "worker.service") == 0) count0++;
+        }
+        CHECK(count0 == 2);
+        write_cgroup_files(root, rel_a, NULL, NULL, "usage_usec 300000\n",
+                           NULL);
+        write_cgroup_files(root, rel_b, NULL, "1073741824\n", NULL, NULL);
+        CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
+        const metrics_service_t *high_cpu = NULL;
+        const metrics_service_t *high_mem = NULL;
+        int matches = 0;
+        for (size_t i = 0; i < snap.service_count; i++) {
+            const metrics_service_t *v = &snap.services[i];
+            if (strcmp(v->name, "worker.service") != 0) continue;
+            matches++;
+            if (near(v->cpu_pct, 20.0) && near(v->memory_bytes, 1024.0)) {
+                high_cpu = v;
+            }
+            if (near(v->cpu_pct, 0.0) &&
+                near(v->memory_bytes, 1073741824.0)) {
+                high_mem = v;
+            }
+        }
+        CHECK(matches == 2);
+        CHECK(high_cpu != NULL && high_mem != NULL);
+        if (high_cpu && high_mem) {
+            CHECK(high_cpu->path_hash != high_mem->path_hash);
+            CHECK(strcmp(snap.services[0].name, "worker.service") == 0);
+            CHECK(near(snap.services[0].cpu_pct, 20.0));
+        }
+        collectors_ctx_destroy(ctx);
+    }
+    remove_tree(root);
+}
+
+static void test_collectors_services_many_refresh(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    const int count = 700;
+    char rel[128];
+    for (int i = 0; i < count; i++) {
+        snprintf(rel, sizeof(rel), "system.slice/svc%03d.service", i);
+        write_cgroup_files(root, rel, "1\n", "1024\n", NULL, NULL);
+    }
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 1;
+    cfg.disk_usage_seconds = 10;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.cgroup_root, sizeof(paths.cgroup_root), "%s", root);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(snap.service_count >= METRICS_SERVICE_TOP_K &&
+              snap.service_count <= METRICS_MAX_SERVICES);
+        double t0 = test_mono_s();
+        CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
+        double d1 = test_mono_s() - t0;
+        t0 = test_mono_s();
+        CHECK(test_collect_at(ctx, 102.0, &snap, err, sizeof(err)) == 0);
+        double d2 = test_mono_s() - t0;
+        CHECK(d1 < 1.5);
+        CHECK(d2 < 1.5);
+        CHECK(snap.service_count >= METRICS_SERVICE_TOP_K &&
+              snap.service_count <= METRICS_MAX_SERVICES);
+        collectors_ctx_destroy(ctx);
+    }
+    remove_tree(root);
+}
+
 static void build_large_io_stat(char *buf, size_t bufsz, size_t *len_out,
                                 unsigned long long final_r,
                                 unsigned long long final_w) {
@@ -2643,6 +2965,7 @@ static void test_collectors_disk_usage_long_and_dedup(void) {
     write_text_file(mounts1, content);
 
     set_missing_paths(&paths);
+    set_ok_probe_helper(&paths);
     snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts1);
     collectors_ctx_t *ctx = test_ctx_create(&cfg);
     CHECK(ctx != NULL);
@@ -2696,6 +3019,7 @@ static void test_collectors_disk_usage_long_and_dedup(void) {
         free(escaped_content);
     }
     set_missing_paths(&paths);
+    set_ok_probe_helper(&paths);
     snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts_long);
     collectors_ctx_t *ctx_esc = test_ctx_create(&cfg);
     CHECK(ctx_esc != NULL);
@@ -2727,6 +3051,7 @@ static void test_collectors_disk_usage_long_and_dedup(void) {
                     "/dev/vda2 / ext4 rw 0 0\n"
                     "/dev/alias /. ext4 rw 0 0\n");
     set_missing_paths(&paths);
+    set_ok_probe_helper(&paths);
     snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts2);
     collectors_ctx_t *ctx2 = test_ctx_create(&cfg);
     CHECK(ctx2 != NULL);
@@ -2763,6 +3088,7 @@ static void test_collectors_schedule(void) {
     cfg.disk_usage_seconds = 5;
     collectors_paths_t paths;
     set_missing_paths(&paths);
+    set_ok_probe_helper(&paths);
     fixture_path_into("proc_stat_a.txt", paths.proc_stat, sizeof(paths.proc_stat));
     fixture_path_into("mounts.txt", paths.proc_mounts, sizeof(paths.proc_mounts));
     snprintf(paths.cgroup_root, sizeof(paths.cgroup_root), "%s", root);
@@ -3470,6 +3796,8 @@ static void test_metrics_store_identity_and_group_masks(void) {
     snprintf(snap.disk_usages[0].mount_key,
              sizeof(snap.disk_usages[0].mount_key), "%.255s", key1);
     snap.disk_usages[0].use_pct = 30.0;
+    snap.disk_usages[0].updated = 1;
+    snap.disk_usages[0].timestamp = 5.5;
     metrics_store_push(&store, &snap);
     CHECK(metric_ring_count(m1) == 2);
     CHECK(metric_ring_count(m2) == 2); /* disappeared -> NAN gap */
@@ -3480,6 +3808,144 @@ static void test_metrics_store_identity_and_group_masks(void) {
     CHECK(metric_ring_window(m2, 10.0, 10.0, arr, 8) == 2);
     CHECK(arr[0] == 20.0 && isnan(arr[1]));
     metrics_store_free(&store);
+}
+
+static void test_metrics_mount_per_update_timestamps(void) {
+    metrics_store_t store;
+    CHECK(metrics_store_init(&store, 8) == 0);
+    metrics_snapshot_t snap;
+    metrics_snapshot_init(&snap);
+    double vals[8], ts[8];
+
+    snap.timestamp = 20.0;
+    snap.updated = METRICS_UPDATE_DISK_USAGE;
+    snap.disk_usage_timestamp = 20.0;
+    snap.disk_usage_count = 2;
+    snprintf(snap.disk_usages[0].mount_key,
+             sizeof(snap.disk_usages[0].mount_key), "/a");
+    snap.disk_usages[0].use_pct = 11.0;
+    snap.disk_usages[0].used_bytes = 110.0;
+    snap.disk_usages[0].updated = 1;
+    snap.disk_usages[0].timestamp = 10.0;
+    snprintf(snap.disk_usages[1].mount_key,
+             sizeof(snap.disk_usages[1].mount_key), "/b");
+    snap.disk_usages[1].use_pct = 22.0;
+    snap.disk_usages[1].used_bytes = 220.0;
+    snap.disk_usages[1].updated = 0;
+    snap.disk_usages[1].timestamp = 5.0;
+    metrics_store_push(&store, &snap);
+    const metric_ring_t *a = metrics_store_mount_series(&store, "/a", 0);
+    const metric_ring_t *b = metrics_store_mount_series(&store, "/b", 0);
+    CHECK(a != NULL && b != NULL);
+    CHECK(metric_ring_to_array(a, vals, 8) == 1 && vals[0] == 11.0);
+    CHECK(metric_ring_get(a, 0, &vals[0], &ts[0]) == 0 && ts[0] == 10.0);
+    CHECK(metric_ring_count(b) == 0);
+
+    snap.timestamp = 40.0;
+    snap.disk_usage_timestamp = 40.0;
+    snap.disk_usage_count = 2;
+    snap.disk_usages[0].use_pct = 11.0;
+    snap.disk_usages[0].updated = 0;
+    snap.disk_usages[0].timestamp = 10.0;
+    snap.disk_usages[1].use_pct = 33.0;
+    snap.disk_usages[1].used_bytes = 330.0;
+    snap.disk_usages[1].updated = 1;
+    snap.disk_usages[1].timestamp = 30.0;
+    metrics_store_push(&store, &snap);
+    CHECK(metric_ring_count(a) == 1);
+    CHECK(metric_ring_count(b) == 1);
+    CHECK(metric_ring_get(b, 0, &vals[0], &ts[0]) == 0 &&
+          vals[0] == 33.0 && ts[0] == 30.0);
+
+    snap.timestamp = 50.0;
+    snap.disk_usage_timestamp = 50.0;
+    snap.disk_usage_count = 1;
+    snap.disk_usages[0].use_pct = 12.0;
+    snap.disk_usages[0].used_bytes = 120.0;
+    snap.disk_usages[0].updated = 1;
+    snap.disk_usages[0].timestamp = 45.0;
+    metrics_store_push(&store, &snap);
+    CHECK(metric_ring_window_timed(a, 100.0, 100.0, vals, ts, 8) == 2);
+    CHECK(near(ts[0], 10.0) && near(ts[1], 45.0));
+    CHECK(near(vals[0], 11.0) && near(vals[1], 12.0));
+    CHECK(metric_ring_window_timed(b, 100.0, 100.0, vals, ts, 8) == 2);
+    CHECK(near(ts[0], 30.0) && near(ts[1], 50.0));
+    CHECK(near(vals[0], 33.0) && isnan(vals[1]));
+    metrics_store_free(&store);
+}
+
+static void test_collectors_mount_pause_timestamp(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char mounts[1024], helper[1024];
+    snprintf(mounts, sizeof(mounts), "%.900s/mounts.txt", root);
+    snprintf(helper, sizeof(helper), "%.900s/pause_slow.sh", root);
+    write_text_file(mounts, "/dev/vda2 / ext4 rw 0 0\n");
+    write_exec_script(helper,
+                      "#!/bin/sh\nsleep 0.15\n"
+                      "printf 'OK 777 1200 600 500 4096\\n'\n");
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 10;
+    cfg.disk_usage_seconds = 5;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
+    collectors_ctx_t *ctx = collectors_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        double base = test_mono_s();
+        CHECK(collectors_ctx_collect_at(ctx, base, &snap, err,
+                                        sizeof(err)) == 0);
+        CHECK(snap.disk_usage_count == 0);
+        int looped = 0;
+        for (int i = 0; i < 120; i++) {
+            usleep(5000);
+            (void)collectors_ctx_poll_async(ctx);
+            if (test_mono_s() - base > 0.30) {
+                looped = 1;
+                break;
+            }
+        }
+        CHECK(looped == 1);
+        usleep(150000);
+        double resume_at = collectors_monotonic_now();
+        CHECK(resume_at > base + 0.35);
+        CHECK(collectors_ctx_collect_at(ctx, resume_at, &snap, err,
+                                        sizeof(err)) == 0);
+        CHECK((snap.updated & METRICS_UPDATE_DISK_USAGE) != 0);
+        const metrics_disk_usage_t *u = find_mount(&snap, "/");
+        CHECK(u != NULL && u->stale == 0 && u->updated == 1);
+        CHECK(near(snap.disk_usage_timestamp, resume_at));
+        if (u) {
+            CHECK(u->timestamp >= base + 0.1);
+            CHECK(u->timestamp < resume_at - 0.08);
+            metrics_store_t store;
+            CHECK(metrics_store_init(&store, 8) == 0);
+            metrics_store_push(&store, &snap);
+            const metric_ring_t *mp =
+                metrics_store_mount_series(&store, "/", 0);
+            CHECK(mp != NULL && metric_ring_count(mp) == 1);
+            double val = 0.0, ts = 0.0;
+            if (mp && metric_ring_count(mp) == 1) {
+                CHECK(metric_ring_get(mp, 0, &val, &ts) == 0);
+                CHECK(near(ts, u->timestamp));
+                CHECK(ts < resume_at - 0.08);
+            }
+            metrics_store_free(&store);
+        }
+        collectors_ctx_destroy(ctx);
+        usleep(20000);
+    }
+    remove_tree(root);
 }
 
 static void test_metrics_history_capacity(void) {
@@ -3519,6 +3985,8 @@ static void test_metrics_history_capacity(void) {
                  sizeof(snap.disk_usages[0].mount_key), "/");
         snap.disk_usages[0].use_pct = (double)i;
         snap.disk_usages[0].used_bytes = (double)i;
+        snap.disk_usages[0].updated = 1;
+        snap.disk_usages[0].timestamp = t;
         metrics_store_push(&store, &snap);
     }
     for (int i = 0; i < 90; i++) {
@@ -4039,6 +4507,14 @@ int main(int argc, char **argv) {
     run_test("collectors_disk_read_clock", test_collectors_disk_read_clock);
     run_test("collectors_mount_probe_async", test_collectors_mount_probe_async);
     run_test("collectors_mount_probe_slots", test_collectors_mount_probe_slots);
+    run_test("collectors_mount_helper_shorter_response",
+             test_collectors_mount_helper_shorter_response);
+    run_test("collectors_mount_identity_change",
+             test_collectors_mount_identity_change);
+    run_test("collectors_mount_aliases_dedup",
+             test_collectors_mount_aliases_dedup);
+    run_test("collectors_mount_pause_timestamp",
+             test_collectors_mount_pause_timestamp);
     run_test("collectors_disk_usage", test_collectors_disk_usage);
     run_test("collectors_mount_filter", test_collectors_mount_filter);
     run_test("collectors_services", test_collectors_services);
@@ -4047,6 +4523,10 @@ int main(int argc, char **argv) {
              test_collectors_services_beyond_512);
     run_test("collectors_services_topk_union",
              test_collectors_services_topk_union);
+    run_test("collectors_services_same_name_slices",
+             test_collectors_services_same_name_slices);
+    run_test("collectors_services_many_refresh",
+             test_collectors_services_many_refresh);
     run_test("collectors_services_io_stat_large",
              test_collectors_services_io_stat_large);
     run_test("collectors_gpu_absent", test_collectors_gpu_absent);
@@ -4066,6 +4546,8 @@ int main(int argc, char **argv) {
     run_test("metrics_store_recycling", test_metrics_store_recycling);
     run_test("metrics_store_identity_and_group_masks",
              test_metrics_store_identity_and_group_masks);
+    run_test("metrics_mount_per_update_timestamps",
+             test_metrics_mount_per_update_timestamps);
     run_test("metrics_history_capacity", test_metrics_history_capacity);
     run_test("metrics_sort_services", test_metrics_sort_services);
     run_test("i18n_extra_keys", test_i18n_extra_keys);

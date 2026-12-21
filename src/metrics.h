@@ -2,6 +2,7 @@
 #define MTRTOOL_METRICS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,8 @@ typedef struct {
     char device[64];
     char fstype[32];
     int stale; /* 1: probe failed/timed out/rejected; numeric fields are NAN */
+    int updated; /* 1: this mount has a new/changed observation to append */
+    double timestamp; /* monotonic completion/sample time for this mount */
     double total_bytes;
     double used_bytes;
     double avail_bytes;
@@ -57,6 +60,11 @@ typedef struct {
     double memory_bytes; /* cgroup v2 memory.current */
     double input_bps;    /* delta io.stat rbytes / delta t */
     double output_bps;   /* delta io.stat wbytes / delta t */
+    /* Cgroup identity for distinguishing same display names in different
+     * slices and keeping top-K union members unique. */
+    uint64_t path_hash;
+    unsigned long long dev;
+    unsigned long long ino;
 } metrics_service_t;
 
 /*
@@ -263,7 +271,7 @@ typedef enum {
 } metrics_sort_mode_t;
 
 /* True when a should sort before b in mode (finite before non-finite, desc,
- * then display name ascending). */
+ * then display name/identity ascending). */
 int metrics_service_less(const metrics_service_t *a, const metrics_service_t *b,
                          metrics_sort_mode_t mode);
 void metrics_sort_services(metrics_service_t *services, size_t count,

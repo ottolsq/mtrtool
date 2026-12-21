@@ -59,6 +59,10 @@ void metrics_snapshot_mark_all(metrics_snapshot_t *snapshot) {
     snapshot->disk_usage_timestamp = snapshot->timestamp;
     snapshot->services_timestamp = snapshot->timestamp;
     snapshot->gpu_timestamp = snapshot->timestamp;
+    for (size_t i = 0; i < snapshot->disk_usage_count; i++) {
+        snapshot->disk_usages[i].updated = 1;
+        snapshot->disk_usages[i].timestamp = snapshot->timestamp;
+    }
 }
 
 int metric_ring_init(metric_ring_t *ring, size_t capacity) {
@@ -375,8 +379,9 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
     }
 
     if (mask & METRICS_UPDATE_DISK_USAGE) {
-        double ts = snapshot->disk_usage_timestamp;
-        /* Update existing mount slots (NAN when the mount disappeared). */
+        double group_ts = snapshot->disk_usage_timestamp;
+        /* Update existing mount slots only when that mount actually carries
+         * a new observation; its own sample timestamp is preserved. */
         int mount_present[METRICS_MAX_MOUNTS] = {0};
         for (int slot = 0; slot < METRICS_MAX_MOUNTS; slot++) {
             if (store->mount_names[slot][0] == '\0') continue;
@@ -388,11 +393,21 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
                     break;
                 }
             }
-            if (found) mount_present[slot] = 1;
-            double pct = found ? found->use_pct : NAN;
-            double used = found ? found->used_bytes : NAN;
-            metric_ring_push(&store->mount_use_pct[slot], pct, ts);
-            metric_ring_push(&store->mount_used_bytes[slot], used, ts);
+            if (found) {
+                mount_present[slot] = 1;
+                if (found->updated) {
+                    double ts = found->timestamp;
+                    metric_ring_push(&store->mount_use_pct[slot],
+                                     found->use_pct, ts);
+                    metric_ring_push(&store->mount_used_bytes[slot],
+                                     found->used_bytes, ts);
+                }
+            } else {
+                /* Mount disappeared from the snapshot: append explicit NAN
+                 * gap at the group/disappearance timestamp. */
+                metric_ring_push(&store->mount_use_pct[slot], NAN, group_ts);
+                metric_ring_push(&store->mount_used_bytes[slot], NAN, group_ts);
+            }
         }
         /* Assign empty slots, recycling slots whose mount disappeared. */
         for (size_t j = 0; j < snapshot->disk_usage_count; j++) {
@@ -423,8 +438,12 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
                     sizeof(store->mount_names[slot]) - 1);
             metric_ring_clear(&store->mount_use_pct[slot]);
             metric_ring_clear(&store->mount_used_bytes[slot]);
-            metric_ring_push(&store->mount_use_pct[slot], u->use_pct, ts);
-            metric_ring_push(&store->mount_used_bytes[slot], u->used_bytes, ts);
+            if (u->updated) {
+                double ts = u->timestamp;
+                metric_ring_push(&store->mount_use_pct[slot], u->use_pct, ts);
+                metric_ring_push(&store->mount_used_bytes[slot], u->used_bytes,
+                                 ts);
+            }
             mount_present[slot] = 1;
         }
     }
@@ -523,19 +542,33 @@ static double service_sort_key(const metrics_service_t *s,
     }
 }
 
+static int service_identity_tiebreak(const metrics_service_t *a,
+                                     const metrics_service_t *b) {
+    if (a->path_hash != b->path_hash) {
+        return a->path_hash < b->path_hash ? -1 : 1;
+    }
+    if (a->dev != b->dev) return a->dev < b->dev ? -1 : 1;
+    if (a->ino != b->ino) return a->ino < b->ino ? -1 : 1;
+    return 0;
+}
+
 int metrics_service_less(const metrics_service_t *a,
                          const metrics_service_t *b,
                          metrics_sort_mode_t mode) {
-    if (mode == METRICS_SORT_NAME) {
-        return strcmp(a->name, b->name) < 0;
+    if (mode != METRICS_SORT_NAME) {
+        double ka = service_sort_key(a, mode);
+        double kb = service_sort_key(b, mode);
+        int fa = isfinite(ka);
+        int fb = isfinite(kb);
+        if (fa != fb) return fa; /* finite before non-finite */
+        if (fa && fb && ka != kb) return ka > kb;
     }
-    double ka = service_sort_key(a, mode);
-    double kb = service_sort_key(b, mode);
-    int fa = isfinite(ka);
-    int fb = isfinite(kb);
-    if (fa != fb) return fa; /* finite before non-finite */
-    if (fa && fb && ka != kb) return ka > kb;
-    return strcmp(a->name, b->name) < 0;
+    int cmp = strcmp(a->name, b->name);
+    if (cmp != 0) return cmp < 0;
+    int ident = service_identity_tiebreak(a, b);
+    if (ident < 0) return 1;
+    if (ident > 0) return 0;
+    return 0;
 }
 
 static _Thread_local metrics_sort_mode_t g_service_sort_mode;
