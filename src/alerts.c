@@ -41,18 +41,22 @@ static void reset_to_ok(alert_rule_state_t *state) {
 }
 
 static double breach_duration(const alert_rule_state_t *state, double now) {
-    double start = state->pending_since;
-    if (!(start > 0.0) && state->firing_since > 0.0) start = state->firing_since;
-    double d = now - start;
+    /* The state field decides whether pending_since is valid: monotonic now
+     * may legitimately be 0 when PENDING starts, so 0 is not a sentinel. */
+    if (state->state != ALERT_STATE_PENDING &&
+        state->state != ALERT_STATE_FIRING) {
+        return 0.0;
+    }
+    double d = now - state->pending_since;
     return d > 0.0 ? d : 0.0;
 }
 
 static double firing_duration(const alert_rule_state_t *state, double now) {
-    if (state->firing_since > 0.0) {
-        double d = now - state->firing_since;
-        return d > 0.0 ? d : 0.0;
-    }
-    return 0.0;
+    /* fired_since is valid whenever the rule is in FIRING, including when it
+     * is 0.0. */
+    if (state->state != ALERT_STATE_FIRING) return 0.0;
+    double d = now - state->firing_since;
+    return d > 0.0 ? d : 0.0;
 }
 
 int alerts_init_rule(alert_rule_state_t *state, int rule_index,

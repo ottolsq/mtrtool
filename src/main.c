@@ -96,6 +96,15 @@ static int default_config_path(char *out, size_t outsz) {
     return 0;
 }
 
+static int load_defaults_with_env(config_t *cfg, char *errbuf,
+                                  size_t errbuf_sz) {
+    config_set_defaults(cfg);
+    /* Default-config fallback still honors MTRTOOL_FEISHU_WEBHOOK / _SECRET,
+     * matching config_load() so a secrets-only environment works without a
+     * config file (e.g. mtrtool test-feishu). */
+    return config_apply_env_overrides(cfg, errbuf, errbuf_sz);
+}
+
 static int load_config_for_run(const char *explicit_path, config_t *cfg,
                                char *errbuf, size_t errbuf_sz) {
     if (errbuf && errbuf_sz > 0) errbuf[0] = '\0';
@@ -105,15 +114,13 @@ static int load_config_for_run(const char *explicit_path, config_t *cfg,
 
     char path[4096];
     if (default_config_path(path, sizeof(path)) != 0) {
-        /* No usable HOME: fall back to built-in defaults. */
-        config_set_defaults(cfg);
-        return 0;
+        /* No usable HOME: fall back to built-in defaults + env overrides. */
+        return load_defaults_with_env(cfg, errbuf, errbuf_sz);
     }
     struct stat st;
     if (stat(path, &st) != 0) {
         if (errno == ENOENT) {
-            config_set_defaults(cfg);
-            return 0;
+            return load_defaults_with_env(cfg, errbuf, errbuf_sz);
         }
         set_err(errbuf, errbuf_sz, "%s: %s", path, strerror(errno));
         return -1;

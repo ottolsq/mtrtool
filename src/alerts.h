@@ -28,9 +28,11 @@ extern "C" {
  *     FIRING(WARN), re-notify FIRING(WARN) only if cooldown elapsed; otherwise
  *     re-notify FIRING(CRIT) after cooldown_seconds.
  *
- * Timestamps start at 0: monotonic `now` is expected to be >= 0 and increasing,
- * so the first firing is not suppressed by the cooldown check (the FIRING
- * transition sets last_sent_time = now explicitly).
+ * Timestamps start at 0 and monotonic `now` >= 0 is expected to increase;
+ * `now == 0` is a valid pending/firing timestamp (validity is decided by the
+ * state, never by testing a timestamp against 0 as a sentinel). The FIRING
+ * transition sets last_sent_time = now explicitly, so the first firing is not
+ * suppressed by the cooldown check.
  */
 
 typedef enum {

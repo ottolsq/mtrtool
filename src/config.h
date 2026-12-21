@@ -81,6 +81,15 @@ void config_set_defaults(config_t *cfg);
  */
 int config_load(const char *path, config_t *cfg, char *errbuf, size_t errbuf_sz);
 
+/*
+ * Apply non-empty MTRTOOL_FEISHU_WEBHOOK and MTRTOOL_FEISHU_SECRET environment
+ * overrides to cfg, exactly as config_load() does after parsing a file. Used
+ * by config_load() and by the runtime fallback when no default config file
+ * exists. Returns 0 on success, -1 on error (e.g. a value too long), writing a
+ * diagnostic to errbuf.
+ */
+int config_apply_env_overrides(config_t *cfg, char *errbuf, size_t errbuf_sz);
+
 /* Reset cfg to all-zero; safe on NULL. Fixed-size fields mean no heap to free. */
 void config_free(config_t *cfg);
 

@@ -597,27 +597,299 @@ static void make_snippet(const char *body, const char *secret,
     copy_str_n(out, outsz, raw);
 }
 
-/* Return 1 when body contains a JSON-ish "code": 0 or "StatusCode": 0. */
-static int response_has_success(const char *body) {
-    if (!body) return 0;
-    static const char *const k_keys[] = {"\"code\"", "\"StatusCode\""};
-    for (size_t k = 0; k < sizeof(k_keys) / sizeof(k_keys[0]); k++) {
-        const char *p = body;
-        size_t klen = strlen(k_keys[k]);
-        while ((p = strstr(p, k_keys[k])) != NULL) {
-            const char *q = p + klen;
-            while (*q && isspace((unsigned char)*q)) q++;
-            if (*q == ':') {
-                q++;
-                while (*q && isspace((unsigned char)*q)) q++;
-                if (*q == '0' && !isdigit((unsigned char)q[1]) && q[1] != '.') {
-                    return 1;
+/* ---------------- Feishu response JSON parser ---------------- */
+
+typedef struct {
+    int code_present;
+    int code_is_zero;
+    int status_present;
+    int status_is_zero;
+} resp_status_t;
+
+static void resp_skip_ws(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    *pp = p;
+}
+
+/* Parse a JSON string at *pp (pointing at '"'). When out != NULL, decode up
+ * to outsz - 1 bytes (escaping decoded; \\uXXXX encoded as UTF-8) and set
+ * *overflow when the decoded key does not fit. Returns 1 on success. */
+static int resp_parse_string(const char **pp, char *out, size_t outsz,
+                             int *overflow) {
+    const char *p = *pp;
+    if (*p != '"') return 0;
+    p++;
+    size_t o = 0;
+    int ovf = 0;
+    if (overflow) *overflow = 0;
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"') {
+            p++;
+            if (out && outsz > 0) {
+                if (o < outsz) {
+                    out[o] = '\0';
+                } else {
+                    out[outsz - 1] = '\0';
+                    ovf = 1;
                 }
             }
-            p += klen;
+            if (overflow) *overflow = ovf;
+            *pp = p;
+            return 1;
         }
+        if (c < 0x20) return 0;
+        if (c == '\\') {
+            p++;
+            char e = *p;
+            if (e == '\0') return 0;
+            if (e == 'u') {
+                p++;
+                unsigned int v = 0;
+                for (int i = 0; i < 4; i++) {
+                    unsigned char h = (unsigned char)p[i];
+                    if (!isxdigit(h)) return 0;
+                    v <<= 4;
+                    if (h >= '0' && h <= '9') {
+                        v |= (unsigned int)(h - '0');
+                    } else if (h >= 'a' && h <= 'f') {
+                        v |= (unsigned int)(h - 'a' + 10);
+                    } else {
+                        v |= (unsigned int)(h - 'A' + 10);
+                    }
+                }
+                p += 4;
+                if (v >= 0xD800 && v <= 0xDFFF) v = 0xFFFD;
+                unsigned char enc[3];
+                size_t elen;
+                if (v < 0x80) {
+                    enc[0] = (unsigned char)v;
+                    elen = 1;
+                } else if (v < 0x800) {
+                    enc[0] = (unsigned char)(0xC0 | (v >> 6));
+                    enc[1] = (unsigned char)(0x80 | (v & 0x3F));
+                    elen = 2;
+                } else {
+                    enc[0] = (unsigned char)(0xE0 | (v >> 12));
+                    enc[1] = (unsigned char)(0x80 | ((v >> 6) & 0x3F));
+                    enc[2] = (unsigned char)(0x80 | (v & 0x3F));
+                    elen = 3;
+                }
+                if (out && outsz > 0) {
+                    for (size_t i = 0; i < elen; i++) {
+                        if (o + 1 < outsz) {
+                            out[o++] = (char)enc[i];
+                        } else {
+                            ovf = 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            char lit = '\0';
+            switch (e) {
+            case '"': lit = '"'; break;
+            case '\\': lit = '\\'; break;
+            case '/': lit = '/'; break;
+            case 'b': lit = '\b'; break;
+            case 'f': lit = '\f'; break;
+            case 'n': lit = '\n'; break;
+            case 'r': lit = '\r'; break;
+            case 't': lit = '\t'; break;
+            default: return 0;
+            }
+            p++;
+            if (out && outsz > 0) {
+                if (o + 1 < outsz) {
+                    out[o++] = lit;
+                } else {
+                    ovf = 1;
+                }
+            }
+            continue;
+        }
+        if (out && outsz > 0) {
+            if (o + 1 < outsz) {
+                out[o++] = (char)c;
+            } else {
+                ovf = 1;
+            }
+        }
+        p++;
     }
     return 0;
+}
+
+/* Parse a JSON number; report whether it is numeric and exactly zero. */
+static int resp_parse_number(const char **pp, int *is_number, int *is_zero) {
+    const char *p = *pp;
+    int zero = 1;
+    if (*p == '-') p++;
+    if (*p == '0') {
+        p++;
+        if (*p >= '0' && *p <= '9') return 0; /* leading zero is invalid */
+    } else if (*p >= '1' && *p <= '9') {
+        zero = 0;
+        while (*p >= '0' && *p <= '9') p++;
+    } else {
+        return 0;
+    }
+    if (*p == '.') {
+        p++;
+        if (!(*p >= '0' && *p <= '9')) return 0;
+        while (*p >= '0' && *p <= '9') {
+            if (*p != '0') zero = 0;
+            p++;
+        }
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!(*p >= '0' && *p <= '9')) return 0;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+    if (is_number) *is_number = 1;
+    if (is_zero) *is_zero = zero;
+    *pp = p;
+    return 1;
+}
+
+static int resp_parse_value(const char **pp, int depth, int top,
+                            resp_status_t *st, int *out_is_number,
+                            int *out_is_zero);
+
+static int resp_parse_object(const char **pp, int depth, int top,
+                             resp_status_t *st) {
+    if (depth > 64) return 0;
+    const char *p = *pp;
+    if (*p != '{') return 0;
+    p++;
+    resp_skip_ws(&p);
+    if (*p == '}') {
+        *pp = p + 1;
+        return 1;
+    }
+    for (;;) {
+        char key[64];
+        int key_ovf = 0;
+        if (!resp_parse_string(&p, key, sizeof(key), &key_ovf)) return 0;
+        resp_skip_ws(&p);
+        if (*p != ':') return 0;
+        p++;
+        resp_skip_ws(&p);
+        int is_code = 0;
+        int is_status = 0;
+        if (top && !key_ovf) {
+            is_code = strcmp(key, "code") == 0;
+            is_status = strcmp(key, "StatusCode") == 0;
+        }
+        if (is_code || is_status) {
+            int is_num = 0;
+            int is_zero = 0;
+            if (!resp_parse_value(&p, depth + 1, 0, NULL, &is_num, &is_zero)) {
+                return 0;
+            }
+            if (is_code) {
+                st->code_present = 1;
+                st->code_is_zero = is_num && is_zero;
+            } else {
+                st->status_present = 1;
+                st->status_is_zero = is_num && is_zero;
+            }
+        } else {
+            if (!resp_parse_value(&p, depth + 1, 0, NULL, NULL, NULL)) {
+                return 0;
+            }
+        }
+        resp_skip_ws(&p);
+        if (*p == ',') {
+            p++;
+            resp_skip_ws(&p);
+            continue;
+        }
+        if (*p == '}') {
+            *pp = p + 1;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int resp_parse_value(const char **pp, int depth, int top,
+                            resp_status_t *st, int *out_is_number,
+                            int *out_is_zero) {
+    if (depth > 64) return 0;
+    if (out_is_number) *out_is_number = 0;
+    if (out_is_zero) *out_is_zero = 0;
+    const char *p = *pp;
+    resp_skip_ws(&p);
+    if (*p == '{') {
+        if (!resp_parse_object(&p, depth, top, st)) return 0;
+        *pp = p;
+        return 1;
+    }
+    if (*p == '[') {
+        p++;
+        resp_skip_ws(&p);
+        if (*p == ']') {
+            *pp = p + 1;
+            return 1;
+        }
+        for (;;) {
+            if (!resp_parse_value(&p, depth + 1, 0, NULL, NULL, NULL)) {
+                return 0;
+            }
+            resp_skip_ws(&p);
+            if (*p == ',') {
+                p++;
+                resp_skip_ws(&p);
+                continue;
+            }
+            if (*p == ']') {
+                *pp = p + 1;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (*p == '"') {
+        if (!resp_parse_string(&p, NULL, 0, NULL)) return 0;
+        *pp = p;
+        return 1;
+    }
+    if (strncmp(p, "true", 4) == 0) {
+        *pp = p + 4;
+        return 1;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        *pp = p + 5;
+        return 1;
+    }
+    if (strncmp(p, "null", 4) == 0) {
+        *pp = p + 4;
+        return 1;
+    }
+    if (!resp_parse_number(&p, out_is_number, out_is_zero)) return 0;
+    *pp = p;
+    return 1;
+}
+
+/* Return 1 only when body is a complete, valid JSON object whose top-level
+ * "code" or "StatusCode" member is the numeric value 0. Strings such as "0",
+ * booleans, null, nested values and malformed/trailing input are rejected. */
+static int response_has_success(const char *body) {
+    if (!body) return 0;
+    const char *p = body;
+    resp_skip_ws(&p);
+    if (*p != '{') return 0;
+    resp_status_t st;
+    memset(&st, 0, sizeof(st));
+    if (!resp_parse_object(&p, 0, 1, &st)) return 0;
+    resp_skip_ws(&p);
+    if (*p != '\0') return 0;
+    return (st.code_present && st.code_is_zero) ||
+           (st.status_present && st.status_is_zero);
 }
 
 static void job_close_fds(void) {
