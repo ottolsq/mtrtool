@@ -23,6 +23,11 @@ extern "C" {
 
 int ui_run(const config_t *cfg);
 
+/* Format GPU memory as "used/total", keeping each side independent ("--" when
+ * that side is unavailable; e.g. "1.0 GB/--" or "--/8.0 GB"). */
+void ui_format_gpu_memory(double used_mb, double total_mb, char *out,
+                          size_t outsz);
+
 #ifdef __cplusplus
 }
 #endif

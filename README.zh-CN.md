@@ -21,22 +21,22 @@
 - 双语字符串表：`src/i18n.c`（`i18n_set_lang` / `i18n_get`，默认 zh，未知 key 返回 key 本身）；CLI、TUI 标签、帮助、占位、状态与错误提示均为双语。
 - 基础工具：UTF-8 显示宽度与按宽度安全截断（`wcwidth`，CJK=2，非法字节安全处理）；`format_bytes` / `format_rate` / `format_ms`。
 - Braille 画布与折线图：`src/charts.c` 提供 2×4 子像素 Braille 画布与 `braille_chart_render`，自动缩放、空/单点/平线/NaN 安全处理。
-- 指标数据结构与辅助：`src/metrics.h/.c` 定义带采集组更新位掩码与分组采样时间戳的快照、逐盘 IO 记录、带完整 `mount_key` 身份（显示标签独立截断）的磁盘使用、服务记录、固定大小的环形缓冲 `metric_ring_*`、`metric_ring_window` / `metric_ring_window_timed`、仅在某采集组实际更新时按其自身时间戳追加样本的 `metrics_store_t`、计数器 `counter_delta`（计数回退时丢弃样本并重建基线），以及服务排序（CPU / 内存 / IO / 名称）。
+- 指标数据结构与辅助：`src/metrics.h/.c` 定义带采集组更新位掩码与分组采样时间戳的快照、逐盘 IO 记录、带完整 `mount_key` 身份（显示标签独立截断）的磁盘使用、服务记录、固定大小的环形缓冲 `metric_ring_*`、`metric_ring_window` / `metric_ring_window_timed`、按最小正采集周期计算容量的 `metrics_store_t`（`metrics_store_capacity_for_history`，即使快采间隔 10 s 仍完整保留 15 分钟 GPU/磁盘使用窗口）、仅在某采集组实际更新时按其自身时间戳追加样本、计数器 `counter_delta`，以及服务排序（CPU / 内存 / IO / 名称）。
 - 采集器（`src/collectors.c/.h`，直读 `/proc`、`/sys`、`statvfs`、cgroup v2；1 s 热路径不 fork/exec/subprocess）：
   - CPU 利用率：`/proc/stat` 首行（`busy = total - idle - iowait`）。
   - 内存与 Swap：`/proc/meminfo` 的已用 MB / 百分比（`MemTotal - MemAvailable`、`SwapTotal - SwapFree`）。
   - 网络出带宽 Mbps：完整扫描 `/proc/net/dev`（无固定接口数量上限），按配置的逗号分隔公网/内网接口列表累加；忽略 `lo`，接口缺失显示 `--`，概览标签显示配置的接口名。
-  - 磁盘使用：用 `getline` 读取完整 `/proc/mounts` 记录（不再受 4 KiB 行缓冲截断影响），对本地文件系统白名单（ext2/3/4、xfs、btrfs、vfat/fat/msdos、exfat、ntfs/ntfs3、f2fs、jfs、reiserfs/4、nilfs2、minix、ufs、hfs/hfsplus、iso9660、udf、squashfs、erofs、zfs）调用 `stat`/`statvfs`；远程/网络/FUSE 类型（nfs*、cifs/smb*、sshfs、fuse.*、ceph、glusterfs、9p、afs、davfs 等）与伪文件系统在调用任何 stat/statvfs 前即被跳过，避免 hard NFS 等阻塞 TUI。完整反转义挂载路径用于 stat/statvfs 并保存在 `mount_key`，仅显示标签截断；按观测到的文件系统身份（`st_dev`）去重；总量保留物理大小，使用率按与 df 一致的 `used / (used + f_bavail)` 计算（固定计数公式由 `collectors_disk_usage_math` 暴露给测试）。
+  - 磁盘使用：用 `getline` 读取完整 `/proc/mounts` 记录，仅本地文件系统白名单调用 `stat`/`statvfs`；完整反转义路径保存在 `mount_key`（仅显示标签截断），解码后超过 `PATH_MAX` 的路径直接跳过、绝不探测截断前缀。**所有挂载路径探测（`stat`/`statvfs`）在独立 detached 后台线程中执行**（可通过 `collectors_ctx_set_mount_probe()` 注入 probe hook）；采集器/UI 仅轮询加锁的完成标志、绝不等待；探测进行中沿用上次发布结果（无结果则显示 `--`），因此 overmount 的 hard NFS/FUSE 不再阻塞采样、按键或信号退出。销毁/重置/切换路径时不 join 地取消/释放后台线程，`SIGINT`/`SIGTERM` 保留在主线程。按观测 `st_dev` 去重；使用率按与 df 一致的 `used / (used + f_bavail)` 计算（固定计数公式由 `collectors_disk_usage_math` 暴露给测试）。
   - 磁盘 IO：`/proc/diskstats` 仅统计整块物理盘：通过 `/sys/class/block/<dev>/partition` 加名称规则跳过分区；跳过 loop/ram/sr/zram/fd、`dm-*`、`md*`、`nbd`、`rbd`、`drbd`、`bcache`、`mtdblock`、`zd*` 等虚拟/堆叠设备；当 sysfs 条目存在时按拓扑校验（要求存在 `device` 链接且解析路径不在 `/virtual/` 下，可排除 ZFS zvol 等即使没有 `slaves/` 的虚拟盘），并跳过 sysfs `slaves/` 非空的设备。指标为读/写 KB/s、await ms、svctm ms、busy%；磁盘速率/busy 基线使用读取 `/proc/diskstats` 时的真实单调时间戳（测试可注入时钟），busy% 在概览与页 3 均限制在 0-100。最多跟踪 256 块物理盘基线并全部计入概览聚合，页 3 详情最多列 16 块；概览 IO 繁忙为全部物理盘中 busy% 的最大值（0-100）。分母为 0 显示 `--`；数值解析严格校验完整无符号十进制 token。
-  - 服务资源：cgroup v2（`/sys/fs/cgroup`），仅收集活跃 cgroup（`pids.current > 0`）；覆盖 systemd 系统/用户 `.service` 单元、`.scope` 单元（如 `orca-daemon.scope`）与 Docker cgroup（`docker-<id>.scope` 显示为 `docker:<12位ID>`）；排除 `.slice` 中间节点、`init.scope`、非服务单元类型（`.socket`、`.mount` 等）与普通非单元 cgroup 目录。列：Tasks、%CPU（`Δusage_usec`）、Memory（`memory.current`）、Input/s（`Δio.stat rbytes`）、Output/s（`Δio.stat wbytes`）。目录遍历基于 dirfd（`openat`/`fdopendir`），不再使用可能截断的路径拼接；每个服务 cgroup 只打开一次，身份 `fstat` 与文件读取共用同一 dirfd（避免重建时的 lstat/读取竞态），并用完整相对路径的滚动哈希识别（任意深层路径保持稳定，同路径重建会重置基线）。最多收集 512 个活跃候选，全部按 %CPU 降序排序后再应用快照显示上限（超过 128 个时最忙服务不会被丢弃）。可读但为空的 `io.stat` 在建立基线后视为合法零流量，缺失/不可读/格式错误显示 `--`；消失的 cgroup 清理状态，新出现的 cgroup 首样本只建基线。
-  - GPU：启动时探测 NVIDIA（`/dev/nvidia*` 加可执行 `nvidia-smi`）或 AMD sysfs（`gpu_busy_percent` / 显存 / hwmon 温度）。NVIDIA 查询跨事件循环轮次异步在途：非阻塞管道读取 + `waitpid(WNOHANG)`，500 ms 超时与信号取消通过 `SIGKILL` 加延迟非阻塞回收，调度器在查询在途期间每 50 ms 轮询一次（单次采集调用不会等待 nvidia-smi）。CSV 逐字段独立解析，`[N/A]`（如 MIG 利用率）只让该字段不可用，显存/温度仍正常更新并独立显示。本机无 GPU 时不产生任何子进程，界面显示本地化“未检测到 GPU”提示。
+  - 服务资源：cgroup v2（`/sys/fs/cgroup`），仅收集活跃 cgroup（`pids.current > 0`）；覆盖活跃 systemd 系统/用户 `.service`、`.scope` 与 Docker scope；排除 `.slice`、`init.scope`、非服务单元与普通非单元目录。列：Tasks、%CPU、Memory、Input/s、Output/s。目录遍历基于 dirfd（`openat`/`fdopendir`），每个 cgroup 只打开一次，身份 `fstat` 与读取共用同一 dirfd，完整相对路径滚动哈希保持超长路径稳定、同路径重建重置基线。基线状态表与候选缓冲动态扩容；**全部活跃候选读取/计算并按 %CPU 降序排序后，再应用快照显示上限 512**（因此超过 512 个候选时最忙服务仍进入快照并排第一）。`io.stat` 用 `getline` 逐行流式读取并有界累加（不再把 >8191 字节文件的前缀当完整累计值）；缺失/不可读/格式错误显示 `--` 并重置基线；可读但为空的 `io.stat` 在基线后视为零流量；消失的 cgroup 清理状态，新出现的只建基线。
+  - GPU：启动时探测 NVIDIA（`/dev/nvidia*` 加可执行 `nvidia-smi`）或 AMD sysfs（`gpu_busy_percent` / 显存 / hwmon 温度）。NVIDIA 查询跨事件循环轮次异步在途：非阻塞管道读取 + `waitpid(WNOHANG)`，500 ms 超时与信号取消通过 `SIGKILL` 加延迟非阻塞回收，调度器在查询在途期间每 50 ms 轮询一次（单次采集调用不等待 nvidia-smi）。首行 CSV 保存在有界缓冲，多 GPU 后续行用有界 scratch 排空后再 waitpid（长多 GPU 输出不会丢弃完整首行）。CSV 逐字段独立解析（`[N/A]` 仅使该字段不可用），显存 used/total 两端独立格式化（`1.0 GB/--`、`--/4.0 GB`）。暂停期间 UI 继续轮询/回收在途 NVIDIA 子进程并执行超时取消，不发布样本，恢复时发布捕获结果。无 GPU 时不产生子进程并显示本地化“未检测到 GPU”提示。
   - 所有速率使用单调时钟真实 `Δt`；首样本与计数器回退丢弃样本并重建基线；缺失/不可读/格式错误数据降级为 `--`，不会崩溃。
 - TUI（`src/ui.c/.h`，ncursesw）：
-  - 三个页面：**1 总览**（CPU、内存使用量/利用率、Swap 使用量/利用率、GPU（逐字段显示，无则本地化提示）、带配置接口名的公网/内网出带宽、磁盘使用、磁盘读/写、await、svctm、单盘最高 IO 繁忙；每项均有按单调时间戳定位的折线图、当前值与 Y 轴 min/max 标注；按各序列采样间隔断档，未观测区间与暂停断档留空；已启用的 warn/crit 规则会在 Braille 图内画虚线阈值线，历史越界样本按 warn 黄/crit 红着色，正常数据为青色）、**2 服务**（实时表格，`c/m/i` 分别按 %CPU/内存/IO 排序，`↑/↓` 选择与滚动，无服务时本地化占位）、**3 磁盘详情**（按物理盘显示更大的读/写/await/svctm/busy 折线图及挂载点使用条形图；支持多盘/多挂载点纵向滚动；概览聚合覆盖全部物理盘）。
-  - 按键：`1/2/3` 切页；`←/→` 时间窗口 60s / 5min / 15min（超过 `history_seconds` 自动截断）；`l` 实时切换中英；`p` 暂停/恢复采样与刷新（显示暂停标记，不产生假 Δt 尖峰）；`r` 清空历史并重建基线；`↑/↓` 滚动/选择；`c/m/i` 服务排序；`?` 帮助浮层（任意键关闭；换行双语说明包含接口口径、来自配置的完整生效公网/内网接口列表与磁盘 busy 口径）；`q` 退出。
-  - 调度按最早到期的采集器唤醒（异步 GPU 查询在途时每 50 ms 轮询），因此即使 `interval_seconds` 更大，慢采集器仍保持自身节奏（如服务 2 s、挂载 5 s）。环形缓冲仅在某采集组本轮实际更新时按其自身采样时间戳追加样本（服务-only 唤醒不再用新时间戳重复写入旧 CPU/网络/磁盘值）。顶栏显示主机名、本地时间与页面指示；底部显示当前语言、时间窗口、运行/暂停状态、服务页排序方式及按键提示；颜色在 `start_color()` 后初始化并按 warn/crit 阈值着色，无颜色终端自动退化单色。
+  - 三个页面：**1 总览**（CPU、内存使用量/利用率、Swap 使用量/利用率、GPU 逐字段独立显示或本地化提示、带配置接口名的公网/内网出带宽、磁盘使用、磁盘读/写、await、svctm、单盘最高 IO 繁忙；折线按时间戳定位与按序列间隔断档；已启用规则画虚线阈值线，历史越界按 warn 黄/crit 红着色，并在阈值交叉处切分线段，仅实际越界部分着色）、**2 服务**（实时排序表格、选择/滚动、本地化占位）、**3 磁盘详情**（逐盘折线图与挂载点条形图、多盘/挂载点滚动；挂载行阈值着色同样受 `[rules.disk] enabled` 控制；概览聚合覆盖全部物理盘）。
+  - 按键：`1/2/3` 切页；`←/→` 时间窗口；`l` 切换中英；`p` 暂停/恢复（显示暂停标记、无假 Δt 尖峰；暂停循环仍轮询异步 GPU 工作）；`r` 清空历史并重建基线；`↑/↓` 滚动/选择；`c/m/i` 服务排序；`?` 可滚动帮助浮层（`↑/↓`、`PgUp/PgDn`、`j/k` 滚动，其他键关闭；固定提示行始终可见，换行双语说明包含完整生效公网/内网接口列表）；`q` 退出。
+  - 调度按最早到期采集器唤醒（异步 GPU 在途每 50 ms），挂载探测在后台完成后于后续采集唤醒发布。环形容量按最小正采集周期计算，保证 fast/磁盘使用/GPU 各组完整覆盖 `history_seconds` 窗口；各采集组仅在本轮实际更新时按其自身时间戳追加。顶栏/状态/底部显示主机、时间、页面、语言、窗口、运行/暂停、排序与按键提示；颜色在 `start_color()` 后初始化，无颜色终端退化单色。测试可注入路径覆盖环境变量 `MTRTOOL_DEV_ROOT`、`MTRTOOL_SYS_DRM_ROOT`、`MTRTOOL_NVIDIA_SMI_PATH`（未设置时保持本机默认路径）。
   - 启动 curses 前检查并回退到 UTF-8 locale（`C.UTF-8`/`C.utf8`/`en_US.UTF-8`），仍非 UTF-8 时输出本地化错误并拒绝启动；使用 `newterm()` 在 terminfo 缺失时走本地化错误与清理路径。进入 alternate screen，处理 `KEY_RESIZE`，`q`/`SIGINT`/`SIGTERM` 退出时恢复终端与光标；非 TTY 或 `TERM=dumb` 输出本地化错误并非零退出。
-- 单元测试（`tests/test_unit.c` 与 `tests/fixtures/`）：配置解析/默认值/环境变量/行号错误、i18n 切换与新增 TUI 文案、UTF-8 宽度/截断与 locale 回退/拒绝辅助函数、格式化、Braille 画布与折线（空/单点/平线/NaN 断点/缩放、按时间戳定位与断档断开、阈值线与历史越界标记）、环形缓冲与 Δ 公式、指标存储窗口/带时间戳提取/重置/槽位回收/完整 `mount_key` 防碰撞与分组更新掩码、服务排序、使用注入 fixture 路径与工作区临时目录（`build/test_tmp`，不再依赖 `/tmp`）的采集公式测试：CPU、内存/Swap、网络 Mbps（含 >64 接口文件）、磁盘 IO await/svctm/busy/读取时钟时间戳/0-100 限幅/多盘最高 busy/20 盘聚合超出 16 详情上限、分母为 0、负数/溢出/格式错误 token 拒绝、计数器回退、缺失数据、堆叠/虚拟拓扑过滤（`dm-*`、`md*`、`zd*`、`slaves/`、`/virtual/`）、远程挂载白名单过滤（NFS/CIFS/SSHFS/FUSE 跳过、ext4 保留）、磁盘使用固定计数 df 公式/>4096 字节转义长挂载记录/文件系统身份去重、cgroup v2 openat 解析/过滤/增量/新 cgroup 首样本/回退/重建身份/>2047 字节长路径/空与格式错误 `io.stat`/>128 活跃服务、伪造 NVIDIA 异步查询成功/逐字段 `[N/A]`/超时不阻塞/信号与销毁取消、无 GPU 行为、调度最早到期节奏与不重复写入环形缓冲，以及剩余告警/飞书占位测试。
+- 单元测试（`tests/test_unit.c` 与 `tests/fixtures/`）：配置解析/默认值/环境变量/行号错误、i18n 切换与 TUI 文案、UTF-8 宽度/截断/locale 回退、格式化、GPU 显存两端格式化、Braille 画布与折线（空/单点/平线/NaN/缩放/时间戳定位/断档/阈值线与历史越界/10→100 crit=95 交叉切分）、环形容量覆盖（`interval_seconds=10`、`history_seconds=900`）、环形缓冲与 Δ 公式、指标存储窗口/带时间戳提取/重置/槽位回收/`mount_key` 防碰撞/分组更新掩码、服务排序、使用注入 fixture 路径与工作区临时目录（`build/test_tmp`）的采集测试：CPU、内存/Swap、网络 Mbps（>64 接口）、磁盘 IO await/svctm/busy/读取时钟/0-100 限幅/多盘最高 busy/20 盘聚合超出 16 详情、格式错误 token/回退/缺失、堆叠虚拟拓扑过滤、远程挂载白名单、磁盘使用 df 公式/长挂载记录/身份去重、异步挂载探测（延迟 hook、永不返回 hook 沿用旧结果/销毁不阻塞、解码溢出路径探测前跳过）、cgroup v2 openat 解析/过滤/增量/首样本/回退/重建身份/>2047 字节路径/空与格式错误/>8191 字节流式 `io.stat`/>520 活跃服务（最忙最后仍入快照排第一）、伪造 NVIDIA 异步查询成功/多 GPU 长输出/逐字段 `[N/A]`/超时/信号销毁取消/暂停循环超时回收且不发布、无 GPU 行为、调度最早到期与不重复写入环形缓冲，以及剩余告警/飞书占位测试。
 - 示例与配置：`config.example.ini`、`systemd/mtrtool.service`、`LICENSE`、`docs/architecture.md`（架构文档原文副本）。
 
 仍为占位（调用返回 `MTRTOOL_ERR_NOT_IMPLEMENTED`；`watch` 与 `test-feishu` 向 stderr 输出本地化“尚未实现（计划于 v0.3 实现）”并以退出码 2 结束）：
@@ -68,7 +68,7 @@ make test
 
 - 默认路径：`~/.config/mtrtool/config.ini`，可用 `--config <path>` 覆盖；示例见 [`config.example.ini`](config.example.ini)。
 - 优先级：命令行 > 环境变量 > 配置文件 > 内置默认值。
-- 环境变量：`MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`（非空时覆盖配置文件中的 `webhook` / `secret`）。
+- 环境变量：`MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`（非空时覆盖配置文件中的 `webhook` / `secret`）。测试/容器路径覆盖：`MTRTOOL_DEV_ROOT`、`MTRTOOL_SYS_DRM_ROOT`、`MTRTOOL_NVIDIA_SMI_PATH`（未设置或为空时保持本机默认路径）。
 - **切勿把真实 webhook 或 secret 提交到仓库。** 推荐用环境变量或权限为 `0600` 的配置文件；若配置文件含非空 webhook/secret 且对 group/other 可读，程序只打印风险警告，不自动修改权限。
 - 默认配置文件不存在时回退到内置默认值；显式传入的 `--config` 文件不存在或解析失败会报错并退出非零。
 - 配置项覆盖：`[general] language`；`[sampling]` 的 `interval_seconds`、`history_seconds`（每个序列的历史点数与图表最大窗口）、`disk_usage_seconds`、`services_seconds`；`[network]` 公网/内网接口列表（逗号分隔，默认 `eth0` / `tailscale0`）；`[alerts] enabled`；`[alerts.feishu]` 的 `webhook`/`secret`/`timeout_seconds`；六条规则 `[rules.cpu]`、`[rules.memory]`、`[rules.swap]`、`[rules.disk]`、`[rules.io_busy]`、`[rules.await]` 的 `enabled/warn/crit/for_seconds/cooldown_seconds`（阈值同时用于 TUI 着色；规则判定本身在 v0.3 实现）。
@@ -81,20 +81,20 @@ make test
 |---|---|---|
 | CPU 利用率 % | `/proc/stat` 首行 `cpu` | `busy = total - idle - iowait`；`Δbusy / Δtotal × 100` |
 | 内存 / Swap | `/proc/meminfo` | 内存 `used = MemTotal - MemAvailable`（MB 与 %）；Swap 单独计算 `SwapTotal - SwapFree` |
-| GPU | `/dev/nvidia*` + `nvidia-smi` 或 AMD sysfs | 存在 GPU 才采集（2 s）；NVIDIA 异步非阻塞查询（500 ms 超时、信号安全、50 ms 轮询），CSV 逐字段解析（`[N/A]` 仅该字段为 `--`）；无 GPU 不产生子进程并显示本地化提示 |
+| GPU | `/dev/nvidia*` + `nvidia-smi` 或 AMD sysfs | 存在 GPU 才采集（2 s）；NVIDIA 异步非阻塞查询（500 ms 超时、信号安全、50 ms 轮询、暂停期间回收），保留首行并排空多 GPU 长输出，CSV 逐字段解析（`[N/A]` 仅该字段 `--`），显存 used/total 两端独立格式化；无 GPU 不产生子进程并显示本地化提示 |
 | 公网 / 内网出带宽 Mbps | `/proc/net/dev`（完整扫描） | 配置接口的 `Δtx_bytes × 8 / 1_000_000 / Δt`；默认 public=`eth0`、internal=`tailscale0`；多个逗号分隔接口求和；忽略 `lo`；概览标签显示配置接口，单网卡口径误差已在架构文档标注 |
-| 磁盘使用 | `stat`/`statvfs` | 仅本地文件系统白名单（NFS/CIFS/SSHFS/FUSE 等在 stat 前跳过，避免 hard mount 阻塞）；`getline` 读取完整记录，stat 使用完整挂载路径并存入 `mount_key`，仅标签截断；总量为物理大小，used = `(f_blocks - f_bfree) × frsize`，使用率 = `used / (used + f_bavail × frsize) × 100`（与 df 一致）；按观测 `st_dev` 去重（默认 5 s） |
+| 磁盘使用 | 独立 detached 探测线程（`stat`/`statvfs`） | 本地文件系统白名单；`stat`/`statvfs` 通过可注入 probe hook 在 UI 线程外运行，探测中沿用上次结果、销毁非阻塞取消；`getline` 读取完整记录/`mount_key`，解码溢出跳过；总量为物理大小，used = `(f_blocks - f_bfree) × frsize`，使用率 = `used / (used + f_bavail × frsize) × 100`；按 `st_dev` 去重（默认 5 s） |
 | 磁盘读/写 KB/s | `/proc/diskstats` | 仅整块物理盘（跳过分区与 `dm-*`/`md*`/`zd*`/虚拟拓扑/`slaves` 等；聚合覆盖全部物理盘，详情最多 16 块）：使用读取时时间戳的 `Δsectors × 512 / 1024 / Δt` |
 | IO await ms | `/proc/diskstats` | `(Δms_reading + Δms_writing) / Δ(reads + writes)`（分母为 0 显示 `--`） |
 | IO svctm ms | `/proc/diskstats` | `Δms_doing_IO / Δ(reads + writes)`（近似口径；分母为 0 显示 `--`） |
 | IO busy % | `/proc/diskstats` | 每块物理盘：`Δms_doing_IO / Δwall_ms × 100`；概览取各盘 busy% 最大值（0-100），页 3 显示每盘各自值 |
-| 服务表 | cgroup v2 | Service / Tasks (`pids.current`) / %CPU（`Δusage_usec / (Δt×1e6) × 100`，可 >100）/ Memory (`memory.current`) / Input/s（`Δrbytes / Δt`）/ Output/s（`Δwbytes / Δt`）；覆盖活跃 systemd 系统/用户服务、`.scope` 与 Docker scope；排除 `.slice` 及非服务 cgroup；openat dirfd 遍历/读取，身份按同一 fd 的 inode/设备号 + 完整路径滚动哈希；全部候选排序后再应用显示上限（保留最多 512 个）；可读但空的 `io.stat` 在基线后视为零流量，缺失/格式错误显示 `--`；采样间隔 2 s |
+| 服务表 | cgroup v2 | Service / Tasks / %CPU（可 >100）/ Memory / Input/s / Output/s；覆盖活跃 systemd 系统/用户服务、`.scope` 与 Docker scope；排除 `.slice`/非服务 cgroup；dirfd openat 遍历/读取，同一 fd 身份 + 完整路径滚动哈希；状态表/候选动态扩容，全部活跃候选计算排序后再应用 512 显示上限；`io.stat` 逐行流式读取（无前缀截断）；空可读 `io.stat` 基线后零流量，缺失/格式错误 `--`；采样间隔 2 s |
 
 ## TUI 按键（v0.2 已实现）
 
 页面：`1` 总览、`2` 服务、`3` 磁盘详情。每项折线指标显示当前值 + Braille 折线图 + Y 轴 min/max 标注；无数据显示 `--`；窗口内无数据时显示空坐标。
 
-按键：`1/2/3` 切页；`←/→` 切换时间窗口（60s / 5min / 15min，超过 `history_seconds` 自动截断）；`↑/↓` 滚动或选择服务行；`l` 中英切换；`p` 暂停/恢复采样与显示刷新；`r` 清空历史并重建基线；`c/m/i` 服务按 %CPU / 内存 / IO 排序；`?` 帮助浮层（任意键关闭）；`q` 退出。
+按键：`1/2/3` 切页；`←/→` 切换时间窗口（60s / 5min / 15min，超过 `history_seconds` 自动截断）；`↑/↓` 滚动或选择服务行；`l` 中英切换；`p` 暂停/恢复采样与显示刷新；`r` 清空历史并重建基线；`c/m/i` 服务按 %CPU / 内存 / IO 排序；`?` 可滚动帮助浮层（`↑/↓`/`PgUp`/`PgDn`/`j/k` 滚动，其他键关闭，固定提示行）；`q` 退出。
 
 ## 飞书告警与 `watch` 概述（计划于 v0.3 实现）
 

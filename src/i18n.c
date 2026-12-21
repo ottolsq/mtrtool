@@ -130,8 +130,8 @@ static const i18n_entry_t k_entries[] = {
      "r  Clear history and rebuild sampling baselines"},
     {"help.key.sort", "c/m/i  服务按 %CPU / 内存 / IO 排序",
      "c/m/i  Sort services by %CPU / Memory / IO"},
-    {"help.key.help", "?  显示本帮助（任意键关闭）",
-     "?  Show this help (any key closes)"},
+    {"help.key.help", "?  显示本帮助（↑/↓ 滚动，其他键关闭）",
+     "?  Show this help (↑/↓ scroll, any other key closes)"},
     {"help.key.quit", "q  退出并恢复终端", "q  Quit and restore the terminal"},
     {"help.source", "数据来源：/proc、/sys、/sys/fs/cgroup（cgroup v2）",
      "Data sources: /proc, /sys, /sys/fs/cgroup (cgroup v2)"},
@@ -143,7 +143,8 @@ static const i18n_entry_t k_entries[] = {
     {"help.disk.note",
      "概览 IO 繁忙取各物理盘 busy% 最大值（0-100）；页 3 的忙闲/等待按每块物理盘单独计算。",
      "Overview IO Busy is the maximum per-disk busy% (0-100); page 3 shows each physical disk's busy/await values separately."},
-    {"help.close", "按任意键关闭", "Press any key to close"},
+    {"help.close", "↑/↓ 滚动帮助；按任意键关闭（↑/↓ 除外）",
+     "↑/↓ scroll help; any other key closes"},
 
     /* Page placeholders */
     {"services.empty", "暂无活跃服务（cgroup v2 无数据或不可读）",

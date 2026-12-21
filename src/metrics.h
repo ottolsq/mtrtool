@@ -226,6 +226,18 @@ typedef struct {
 } metrics_store_t;
 
 int metrics_store_init(metrics_store_t *store, size_t capacity);
+
+/*
+ * Ring capacity needed so every charted group (fast, disk usage, services,
+ * GPU 2 s) covers history_seconds even when fast interval is much larger.
+ * Uses the minimum positive collector interval + 2 boundary samples and caps
+ * at 100000.
+ */
+size_t metrics_store_capacity_for_history(double history_seconds,
+                                          double fast_interval,
+                                          double disk_usage_interval,
+                                          double services_interval,
+                                          double gpu_interval);
 void metrics_store_free(metrics_store_t *store);
 void metrics_store_clear(metrics_store_t *store);
 void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapshot);

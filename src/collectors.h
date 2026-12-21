@@ -56,6 +56,38 @@ void collectors_ctx_set_clock(collectors_ctx_t *ctx, collectors_clock_fn fn,
                               void *userdata);
 
 /*
+ * Mount probe hook: returns 1 and fills *out when the mount path probe
+ * succeeds. The default implementation performs stat()/statvfs(); it runs on
+ * a detached background probe thread so a hung NFS/FUSE overmount can never
+ * block the collector/UI event loop. Tests may inject a custom probe (e.g. a
+ * never-returning hook) with collectors_ctx_set_mount_probe().
+ */
+typedef struct {
+    unsigned long long dev;
+    unsigned long long blocks;
+    unsigned long long bfree;
+    unsigned long long bavail;
+    unsigned long long frsize;
+} collectors_mount_probe_result_t;
+typedef int (*collectors_mount_probe_fn)(const char *mount_path,
+                                         collectors_mount_probe_result_t *out,
+                                         void *userdata);
+void collectors_ctx_set_mount_probe(collectors_ctx_t *ctx,
+                                    collectors_mount_probe_fn fn,
+                                    void *userdata);
+
+/*
+ * Nonblocking background work helpers for the UI:
+ *  - collectors_ctx_poll_async(): poll/reap in-flight NVIDIA child queries and
+ *    apply timeout cancellation without sampling or publishing rings; returns
+ *    1 when a GPU result/timeout was captured (published on resume).
+ *  - collectors_ctx_has_async_work(): 1 while an NVIDIA query or deferred
+ *    child reap is still pending (so the paused UI can keep polling).
+ */
+int collectors_ctx_poll_async(collectors_ctx_t *ctx);
+int collectors_ctx_has_async_work(const collectors_ctx_t *ctx);
+
+/*
  * Pure disk-usage math: total keeps physical size, used = (blocks - bfree) *
  * frsize, use_pct = used / (used + bavail * frsize) * 100 (df-compatible),
  * matching "used + f_bavail" denominator; returns NAN for a zero denominator.

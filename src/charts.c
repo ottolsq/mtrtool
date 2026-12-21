@@ -273,6 +273,69 @@ static unsigned char breach_bits_for(double v, int has_warn, double warn,
     return 0;
 }
 
+static int map_value_to_y(double v, double scale_min, double scale_max,
+                          int flat, int pixel_h) {
+    if (flat) return (pixel_h - 1) / 2;
+    double ratio = (scale_max - v) / (scale_max - scale_min);
+    long ly = lround(ratio * (double)(pixel_h - 1));
+    if (ly < 0) ly = 0;
+    if (ly > pixel_h - 1) ly = pixel_h - 1;
+    return (int)ly;
+}
+
+static void draw_segment_split(braille_canvas_t *canvas, int x0, int y0,
+                               double v0, int x1, int y1, double v1,
+                               int use_warn, double warn, int use_crit,
+                               double crit, double scale_min, double scale_max,
+                               int flat, unsigned char *flags) {
+    double cuts[4];
+    int ncuts = 0;
+    cuts[ncuts++] = 0.0;
+    if (!flat && isfinite(v0) && isfinite(v1) && v0 != v1) {
+        double thresholds[2];
+        int nth = 0;
+        if (use_warn) thresholds[nth++] = warn;
+        if (use_crit) thresholds[nth++] = crit;
+        for (int i = 0; i < nth; i++) {
+            double t = thresholds[i];
+            double lo = v0 < v1 ? v0 : v1;
+            double hi = v0 < v1 ? v1 : v0;
+            if (t > lo && t < hi) {
+                double u = (t - v0) / (v1 - v0);
+                if (u > 0.0 && u < 1.0) cuts[ncuts++] = u;
+            }
+        }
+        /* sort interior cuts (at most two thresholds) */
+        for (int i = 1; i < ncuts; i++) {
+            double key = cuts[i];
+            int j = i - 1;
+            while (j >= 0 && cuts[j] > key) {
+                cuts[j + 1] = cuts[j];
+                j--;
+            }
+            cuts[j + 1] = key;
+        }
+    }
+    cuts[ncuts++] = 1.0;
+    for (int i = 0; i + 1 < ncuts; i++) {
+        double ua = cuts[i];
+        double ub = cuts[i + 1];
+        if (ub - ua < 1e-12) continue;
+        double va = v0 + (v1 - v0) * ua;
+        double vb = v0 + (v1 - v0) * ub;
+        double mid = (va + vb) * 0.5;
+        unsigned char b = breach_bits_for(mid, use_warn, warn, use_crit, crit);
+        int xa = (int)lround((double)x0 + ((double)x1 - (double)x0) * ua);
+        int xb = (int)lround((double)x0 + ((double)x1 - (double)x0) * ub);
+        int ya = flat ? y0 : map_value_to_y(va, scale_min, scale_max, flat,
+                                            canvas ? canvas->pixel_height : 1);
+        int yb = flat ? y1 : map_value_to_y(vb, scale_min, scale_max, flat,
+                                            canvas ? canvas->pixel_height : 1);
+        canvas_line_tracked(canvas, xa, ya, xb, yb, flags,
+                            (unsigned char)(BRAILLE_CELL_DATA | b));
+    }
+}
+
 static int render_timed_impl(const double *timestamps, const double *values,
                              size_t n, double start_time, double end_time,
                              double max_gap, int has_warn, double warn,
@@ -361,7 +424,7 @@ static int render_timed_impl(const double *timestamps, const double *values,
             int prev_valid = 0;
             int prev_x = 0, prev_y = 0;
             double prev_t = 0.0;
-            unsigned char prev_breach = 0;
+            double prev_v = 0.0;
             for (size_t i = 0; i < n; i++) {
                 double t = timestamps[i];
                 double v = values[i];
@@ -377,16 +440,7 @@ static int render_timed_impl(const double *timestamps, const double *values,
                 if (lx < 0) lx = 0;
                 if (lx > pixel_w - 1) lx = pixel_w - 1;
                 int x = (int)lx;
-                int y;
-                if (flat) {
-                    y = (pixel_h - 1) / 2;
-                } else {
-                    double ratio = (scale_max - v) / (scale_max - scale_min);
-                    long ly = lround(ratio * (double)(pixel_h - 1));
-                    if (ly < 0) ly = 0;
-                    if (ly > pixel_h - 1) ly = pixel_h - 1;
-                    y = (int)ly;
-                }
+                int y = map_value_to_y(v, scale_min, scale_max, flat, pixel_h);
                 unsigned char breach = breach_bits_for(v, use_warn, warn,
                                                        use_crit, crit);
                 int connect = 0;
@@ -397,26 +451,17 @@ static int render_timed_impl(const double *timestamps, const double *values,
                     }
                 }
                 if (connect) {
-                    unsigned char seg = 0;
-                    if (prev_breach == BRAILLE_CELL_BREACH_CRIT ||
-                        breach == BRAILLE_CELL_BREACH_CRIT) {
-                        seg = BRAILLE_CELL_BREACH_CRIT;
-                    } else if (prev_breach == BRAILLE_CELL_BREACH_WARN ||
-                               breach == BRAILLE_CELL_BREACH_WARN) {
-                        seg = BRAILLE_CELL_BREACH_WARN;
-                    }
-                    canvas_line_tracked(&canvas, prev_x, prev_y, x, y,
-                                        cell_flags,
-                                        (unsigned char)(BRAILLE_CELL_DATA | seg));
-                } else {
-                    braille_canvas_set(&canvas, x, y, 1);
-                    flags_set_cell(cell_flags, width_chars, x, y,
-                                   (unsigned char)(BRAILLE_CELL_DATA | breach));
+                    draw_segment_split(&canvas, prev_x, prev_y, prev_v, x, y,
+                                       v, use_warn, warn, use_crit, crit,
+                                       scale_min, scale_max, flat, cell_flags);
                 }
+                braille_canvas_set(&canvas, x, y, 1);
+                flags_set_cell(cell_flags, width_chars, x, y,
+                               (unsigned char)(BRAILLE_CELL_DATA | breach));
                 prev_x = x;
                 prev_y = y;
                 prev_t = t;
-                prev_breach = breach;
+                prev_v = v;
                 prev_valid = 1;
             }
         }

@@ -208,6 +208,31 @@ int counter_rate(counter_baseline_t *baseline, double value, double timestamp,
 
 /* ---------------- metrics store ---------------- */
 
+static double positive_interval(double v) {
+    return (isfinite(v) && v > 0.0) ? v : 1.0;
+}
+
+size_t metrics_store_capacity_for_history(double history_seconds,
+                                          double fast_interval,
+                                          double disk_usage_interval,
+                                          double services_interval,
+                                          double gpu_interval) {
+    double min_iv = positive_interval(fast_interval);
+    double iv = positive_interval(disk_usage_interval);
+    if (iv < min_iv) min_iv = iv;
+    iv = positive_interval(services_interval);
+    if (iv < min_iv) min_iv = iv;
+    iv = positive_interval(gpu_interval);
+    if (iv < min_iv) min_iv = iv;
+    double hist = (isfinite(history_seconds) && history_seconds > 0.0)
+                      ? history_seconds
+                      : 60.0;
+    double need = ceil(hist / min_iv) + 2.0;
+    if (need < 1.0) need = 1.0;
+    if (need > 100000.0) need = 100000.0;
+    return (size_t)need;
+}
+
 int metrics_store_init(metrics_store_t *store, size_t capacity) {
     if (!store || capacity == 0) return -1;
     memset(store, 0, sizeof(*store));

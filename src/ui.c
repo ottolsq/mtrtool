@@ -85,6 +85,7 @@ typedef struct {
     int window_count;
     int paused;
     int show_help;
+    int help_scroll;
     int sort_mode;
     int selected;
     int scroll[3];
@@ -239,6 +240,23 @@ static void format_window_label(double seconds, char *out, size_t outsz) {
     } else {
         snprintf(out, outsz, "%.0fs", seconds);
     }
+}
+
+void ui_format_gpu_memory(double used_mb, double total_mb, char *out,
+                          size_t outsz) {
+    if (!out || outsz == 0) return;
+    char used_s[40], total_s[40];
+    if (isfinite(used_mb)) {
+        format_bytes(used_mb * 1024.0 * 1024.0, used_s, sizeof(used_s));
+    } else {
+        snprintf(used_s, sizeof(used_s), "%s", i18n_get("common.na"));
+    }
+    if (isfinite(total_mb)) {
+        format_bytes(total_mb * 1024.0 * 1024.0, total_s, sizeof(total_s));
+    } else {
+        snprintf(total_s, sizeof(total_s), "%s", i18n_get("common.na"));
+    }
+    snprintf(out, outsz, "%.40s/%.40s", used_s, total_s);
 }
 
 /* ---------------- charts ---------------- */
@@ -480,17 +498,11 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
         char util_s[32] = "--";
         char mem_s[96] = "--";
         char temp_s[32] = "--";
-        char used_s[32], total_s[32];
         if (isfinite(s->gpu_util_pct)) {
             snprintf(util_s, sizeof(util_s), "%.0f%%", s->gpu_util_pct);
         }
-        if (isfinite(s->gpu_mem_used_mb) && isfinite(s->gpu_mem_total_mb)) {
-            format_bytes(s->gpu_mem_used_mb * 1024.0 * 1024.0, used_s,
-                         sizeof(used_s));
-            format_bytes(s->gpu_mem_total_mb * 1024.0 * 1024.0, total_s,
-                         sizeof(total_s));
-            snprintf(mem_s, sizeof(mem_s), "%.40s/%.40s", used_s, total_s);
-        }
+        ui_format_gpu_memory(s->gpu_mem_used_mb, s->gpu_mem_total_mb, mem_s,
+                             sizeof(mem_s));
         if (isfinite(s->gpu_temp_c)) {
             snprintf(temp_s, sizeof(temp_s), "%.0fC", s->gpu_temp_c);
         }
@@ -823,7 +835,7 @@ static void draw_disk_details(ui_state_t *st, view_t *view, double window) {
                      u->mount, u->fstype, used_s, total_s, pct_s);
         }
         int attr = cp_attr(st, UI_COLOR_CYAN, A_NORMAL);
-        if (isfinite(u->use_pct)) {
+        if (rules[CONFIG_RULE_DISK].enabled && isfinite(u->use_pct)) {
             if (u->use_pct >= rules[CONFIG_RULE_DISK].crit) {
                 attr = cp_attr(st, UI_COLOR_RED, A_BOLD);
             } else if (u->use_pct >= rules[CONFIG_RULE_DISK].warn) {
@@ -941,28 +953,6 @@ static int count_wrapped_lines(const char *text, int width) {
     return lines > 0 ? lines : 1;
 }
 
-static int draw_wrapped_screen(int row, int col, int width, const char *text,
-                               int attr, int max_rows) {
-    if (!text || width <= 0 || max_rows <= 0) return 0;
-    int drawn = 0;
-    const char *p = text;
-    while (*p != '\0' && drawn < max_rows) {
-        while (*p == ' ') p++;
-        if (*p == '\0') break;
-        int cols = 0;
-        size_t take = wrap_next_bytes(p, width, &cols);
-        if (take == 0) break;
-        char chunk[1024];
-        if (take >= sizeof(chunk)) take = sizeof(chunk) - 1;
-        memcpy(chunk, p, take);
-        chunk[take] = '\0';
-        draw_text_screen(row + drawn, col, width, chunk, attr);
-        drawn++;
-        p += take;
-    }
-    return drawn;
-}
-
 static void format_i18n_1(const char *key, const char *arg, char *out,
                           size_t outsz) {
     if (!out || outsz == 0) return;
@@ -1028,16 +1018,15 @@ static void draw_help(ui_state_t *st) {
     attrs[entry_count++] = A_DIM;
     texts[entry_count] = i18n_get("help.disk.note");
     attrs[entry_count++] = A_DIM;
-    texts[entry_count] = i18n_get("help.close");
-    attrs[entry_count++] = cp_attr(st, UI_COLOR_YELLOW, A_BOLD);
 
     int total_lines = 0;
     for (int i = 0; i < entry_count; i++) {
         total_lines += count_wrapped_lines(texts[i], text_w);
     }
-    int box_h = total_lines + 2;
+    /* Two borders + one pinned scroll/close hint row. */
+    int box_h = total_lines + 3;
     if (box_h > LINES - 1) box_h = LINES - 1;
-    if (box_h < 3) return;
+    if (box_h < 4) return;
     int top = (LINES - box_h) / 2;
     if (top < 0) top = 0;
     int left = (COLS - box_w) / 2;
@@ -1061,12 +1050,58 @@ static void draw_help(ui_state_t *st) {
         draw_text_screen(top + r, left, 1, "|", border_attr);
         draw_text_screen(top + r, left + box_w - 1, 1, "|", border_attr);
     }
-    int max_lines = box_h - 2;
-    int used = 0;
-    for (int i = 0; i < entry_count && used < max_lines; i++) {
-        int drawn = draw_wrapped_screen(top + 1 + used, left + 2, text_w,
-                                        texts[i], attrs[i], max_lines - used);
-        used += drawn;
+
+    int content_h = box_h - 3;
+    int max_scroll = total_lines > content_h ? total_lines - content_h : 0;
+    if (st->help_scroll < 0) st->help_scroll = 0;
+    if (st->help_scroll > max_scroll) st->help_scroll = max_scroll;
+
+    int global_line = 0;
+    int drawn = 0;
+    for (int i = 0; i < entry_count && drawn < content_h; i++) {
+        const char *p = texts[i];
+        if (!p || p[0] == '\0') {
+            if (global_line >= st->help_scroll && drawn < content_h) {
+                draw_text_screen(top + 1 + drawn, left + 2, text_w, "",
+                                 attrs[i]);
+                drawn++;
+            }
+            global_line++;
+            continue;
+        }
+        while (*p != '\0') {
+            while (*p == ' ') p++;
+            if (*p == '\0') break;
+            int cols = 0;
+            size_t take = wrap_next_bytes(p, text_w, &cols);
+            if (take == 0) break;
+            if (global_line >= st->help_scroll && drawn < content_h) {
+                char chunk[1024];
+                if (take >= sizeof(chunk)) take = sizeof(chunk) - 1;
+                memcpy(chunk, p, take);
+                chunk[take] = '\0';
+                draw_text_screen(top + 1 + drawn, left + 2, text_w, chunk,
+                                 attrs[i]);
+                drawn++;
+            }
+            global_line++;
+            p += take;
+            if (drawn >= content_h) break;
+        }
+    }
+
+    int hint_row = top + box_h - 2;
+    int hint_w = text_w;
+    if (max_scroll > 0 && hint_w > 12) hint_w -= 11;
+    draw_text_screen(hint_row, left + 2, hint_w, i18n_get("help.close"),
+                     cp_attr(st, UI_COLOR_YELLOW, A_BOLD));
+    if (max_scroll > 0) {
+        int last = st->help_scroll + content_h;
+        if (last > total_lines) last = total_lines;
+        char ind[48];
+        snprintf(ind, sizeof(ind), "%d-%d/%d", st->help_scroll + 1, last,
+                 total_lines);
+        draw_right_screen(hint_row, left + box_w - 1, 10, ind, A_DIM);
     }
 }
 
@@ -1217,10 +1252,10 @@ int ui_run(const config_t *cfg) {
         free_ui_state(st);
         return MTRTOOL_ERR_NOMEM;
     }
-    size_t cap = (size_t)(cfg->history_seconds /
-                          (cfg->interval_seconds > 0 ? cfg->interval_seconds : 1));
+    size_t cap = metrics_store_capacity_for_history(
+        (double)cfg->history_seconds, (double)cfg->interval_seconds,
+        (double)cfg->disk_usage_seconds, (double)cfg->services_seconds, 2.0);
     if (cap < 1) cap = 1;
-    if (cap > 100000) cap = 100000;
     if (metrics_store_init(&st->store, cap) != 0) {
         free_ui_state(st);
         return MTRTOOL_ERR_NOMEM;
@@ -1312,6 +1347,12 @@ int ui_run(const config_t *cfg) {
         }
         if (g_ui_stop) break;
 
+        if (st->paused) {
+            /* Keep in-flight NVIDIA queries timed out/reaped while paused,
+             * without sampling or publishing any snapshot. */
+            (void)collectors_ctx_poll_async(st->collectors);
+        }
+
         if (dirty) {
             draw_ui(st);
             refresh();
@@ -1330,6 +1371,8 @@ int ui_run(const config_t *cfg) {
                 wait_ms = (int)ceil(ms);
                 if (wait_ms < 1) wait_ms = 1;
             }
+        } else if (collectors_ctx_has_async_work(st->collectors)) {
+            wait_ms = 50;
         }
         timeout(wait_ms);
         int ch = getch();
@@ -1341,7 +1384,29 @@ int ui_run(const config_t *cfg) {
             continue;
         }
         if (st->show_help) {
+            int handled = 1;
+            if (ch == KEY_UP || ch == 'k') {
+                if (st->help_scroll > 0) st->help_scroll--;
+            } else if (ch == KEY_DOWN || ch == 'j') {
+                st->help_scroll++;
+            } else if (ch == KEY_PPAGE) {
+                st->help_scroll = st->help_scroll > 10 ? st->help_scroll - 10
+                                                       : 0;
+            } else if (ch == KEY_NPAGE) {
+                st->help_scroll += 10;
+            } else {
+                handled = 0;
+            }
+            if (handled) {
+                /* Force a full repaint so scrolled help is unambiguous on
+                 * terminals that optimize partial line/scroll updates. */
+                clearok(stdscr, TRUE);
+                dirty = 1;
+                continue;
+            }
             st->show_help = 0;
+            st->help_scroll = 0;
+            clearok(stdscr, TRUE);
             dirty = 1;
             continue;
         }
@@ -1411,6 +1476,8 @@ int ui_run(const config_t *cfg) {
             break;
         case '?':
             st->show_help = 1;
+            st->help_scroll = 0;
+            clearok(stdscr, TRUE);
             dirty = 1;
             break;
         case KEY_UP:
