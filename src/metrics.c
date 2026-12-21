@@ -9,6 +9,11 @@ void metrics_snapshot_init(metrics_snapshot_t *snapshot) {
     if (!snapshot) return;
     memset(snapshot, 0, sizeof(*snapshot));
     snapshot->timestamp = 0.0;
+    snapshot->updated = 0;
+    snapshot->fast_timestamp = 0.0;
+    snapshot->disk_usage_timestamp = 0.0;
+    snapshot->services_timestamp = 0.0;
+    snapshot->gpu_timestamp = 0.0;
 
     snapshot->cpu_util_pct = NAN;
     snapshot->mem_used_mb = NAN;
@@ -44,6 +49,16 @@ void metrics_snapshot_init(metrics_snapshot_t *snapshot) {
         snapshot->disks[i].svctm_ms = NAN;
         snapshot->disks[i].busy_pct = NAN;
     }
+}
+
+void metrics_snapshot_mark_all(metrics_snapshot_t *snapshot) {
+    if (!snapshot) return;
+    snapshot->updated = METRICS_UPDATE_FAST | METRICS_UPDATE_DISK_USAGE |
+                        METRICS_UPDATE_SERVICES | METRICS_UPDATE_GPU;
+    snapshot->fast_timestamp = snapshot->timestamp;
+    snapshot->disk_usage_timestamp = snapshot->timestamp;
+    snapshot->services_timestamp = snapshot->timestamp;
+    snapshot->gpu_timestamp = snapshot->timestamp;
 }
 
 int metric_ring_init(metric_ring_t *ring, size_t capacity) {
@@ -299,87 +314,101 @@ const metric_ring_t *metrics_store_disk_series(const metrics_store_t *store,
 
 void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapshot) {
     if (!store || !snapshot) return;
-    double ts = snapshot->timestamp;
+    unsigned int mask = snapshot->updated;
 
-    struct {
-        metrics_series_t id;
-        double value;
-    } scalars[] = {
-        {METRICS_SERIES_CPU_PCT, snapshot->cpu_util_pct},
-        {METRICS_SERIES_MEM_USED_MB, snapshot->mem_used_mb},
-        {METRICS_SERIES_MEM_PCT, snapshot->mem_util_pct},
-        {METRICS_SERIES_SWAP_USED_MB, snapshot->swap_used_mb},
-        {METRICS_SERIES_SWAP_PCT, snapshot->swap_util_pct},
-        {METRICS_SERIES_GPU_UTIL_PCT, snapshot->gpu_util_pct},
-        {METRICS_SERIES_GPU_MEM_USED_MB, snapshot->gpu_mem_used_mb},
-        {METRICS_SERIES_GPU_TEMP_C, snapshot->gpu_temp_c},
-        {METRICS_SERIES_NET_PUBLIC_MBPS, snapshot->net_public_tx_mbps},
-        {METRICS_SERIES_NET_INTERNAL_MBPS, snapshot->net_internal_tx_mbps},
-        {METRICS_SERIES_DISK_READ_KBPS, snapshot->disk_read_kbps},
-        {METRICS_SERIES_DISK_WRITE_KBPS, snapshot->disk_write_kbps},
-        {METRICS_SERIES_AWAIT_MS, snapshot->io_await_ms},
-        {METRICS_SERIES_SVCTM_MS, snapshot->io_svctm_ms},
-        {METRICS_SERIES_BUSY_PCT, snapshot->io_busy_pct}
-    };
-    for (size_t i = 0; i < sizeof(scalars) / sizeof(scalars[0]); i++) {
-        metric_ring_push(&store->series[scalars[i].id], scalars[i].value, ts);
+    if (mask & METRICS_UPDATE_FAST) {
+        double ts = snapshot->fast_timestamp;
+        struct {
+            metrics_series_t id;
+            double value;
+        } scalars[] = {
+            {METRICS_SERIES_CPU_PCT, snapshot->cpu_util_pct},
+            {METRICS_SERIES_MEM_USED_MB, snapshot->mem_used_mb},
+            {METRICS_SERIES_MEM_PCT, snapshot->mem_util_pct},
+            {METRICS_SERIES_SWAP_USED_MB, snapshot->swap_used_mb},
+            {METRICS_SERIES_SWAP_PCT, snapshot->swap_util_pct},
+            {METRICS_SERIES_NET_PUBLIC_MBPS, snapshot->net_public_tx_mbps},
+            {METRICS_SERIES_NET_INTERNAL_MBPS, snapshot->net_internal_tx_mbps},
+            {METRICS_SERIES_DISK_READ_KBPS, snapshot->disk_read_kbps},
+            {METRICS_SERIES_DISK_WRITE_KBPS, snapshot->disk_write_kbps},
+            {METRICS_SERIES_AWAIT_MS, snapshot->io_await_ms},
+            {METRICS_SERIES_SVCTM_MS, snapshot->io_svctm_ms},
+            {METRICS_SERIES_BUSY_PCT, snapshot->io_busy_pct}
+        };
+        for (size_t i = 0; i < sizeof(scalars) / sizeof(scalars[0]); i++) {
+            metric_ring_push(&store->series[scalars[i].id], scalars[i].value, ts);
+        }
+    }
+    if (mask & METRICS_UPDATE_GPU) {
+        double ts = snapshot->gpu_timestamp;
+        metric_ring_push(&store->series[METRICS_SERIES_GPU_UTIL_PCT],
+                         snapshot->gpu_util_pct, ts);
+        metric_ring_push(&store->series[METRICS_SERIES_GPU_MEM_USED_MB],
+                         snapshot->gpu_mem_used_mb, ts);
+        metric_ring_push(&store->series[METRICS_SERIES_GPU_TEMP_C],
+                         snapshot->gpu_temp_c, ts);
     }
 
-    /* Update existing mount slots (NAN when the mount disappeared). */
-    int mount_present[METRICS_MAX_MOUNTS] = {0};
-    for (int slot = 0; slot < METRICS_MAX_MOUNTS; slot++) {
-        if (store->mount_names[slot][0] == '\0') continue;
-        const metrics_disk_usage_t *found = NULL;
+    if (mask & METRICS_UPDATE_DISK_USAGE) {
+        double ts = snapshot->disk_usage_timestamp;
+        /* Update existing mount slots (NAN when the mount disappeared). */
+        int mount_present[METRICS_MAX_MOUNTS] = {0};
+        for (int slot = 0; slot < METRICS_MAX_MOUNTS; slot++) {
+            if (store->mount_names[slot][0] == '\0') continue;
+            const metrics_disk_usage_t *found = NULL;
+            for (size_t j = 0; j < snapshot->disk_usage_count; j++) {
+                if (strcmp(snapshot->disk_usages[j].mount_key,
+                           store->mount_names[slot]) == 0) {
+                    found = &snapshot->disk_usages[j];
+                    break;
+                }
+            }
+            if (found) mount_present[slot] = 1;
+            double pct = found ? found->use_pct : NAN;
+            double used = found ? found->used_bytes : NAN;
+            metric_ring_push(&store->mount_use_pct[slot], pct, ts);
+            metric_ring_push(&store->mount_used_bytes[slot], used, ts);
+        }
+        /* Assign empty slots, recycling slots whose mount disappeared. */
         for (size_t j = 0; j < snapshot->disk_usage_count; j++) {
-            if (strcmp(snapshot->disk_usages[j].mount,
-                       store->mount_names[slot]) == 0) {
-                found = &snapshot->disk_usages[j];
-                break;
+            const metrics_disk_usage_t *u = &snapshot->disk_usages[j];
+            int existing = find_mount_slot(store, u->mount_key);
+            if (existing >= 0) {
+                mount_present[existing] = 1;
+                continue;
             }
-        }
-        if (found) mount_present[slot] = 1;
-        double pct = found ? found->use_pct : NAN;
-        double used = found ? found->used_bytes : NAN;
-        metric_ring_push(&store->mount_use_pct[slot], pct, ts);
-        metric_ring_push(&store->mount_used_bytes[slot], used, ts);
-    }
-    /* Assign empty slots, recycling slots whose mount disappeared. */
-    for (size_t j = 0; j < snapshot->disk_usage_count; j++) {
-        const metrics_disk_usage_t *u = &snapshot->disk_usages[j];
-        int existing = find_mount_slot(store, u->mount);
-        if (existing >= 0) {
-            mount_present[existing] = 1;
-            continue;
-        }
-        int slot = -1;
-        for (int i = 0; i < METRICS_MAX_MOUNTS; i++) {
-            if (store->mount_names[i][0] == '\0') {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0) {
+            int slot = -1;
             for (int i = 0; i < METRICS_MAX_MOUNTS; i++) {
-                if (!mount_present[i]) {
+                if (store->mount_names[i][0] == '\0') {
                     slot = i;
                     break;
                 }
             }
+            if (slot < 0) {
+                for (int i = 0; i < METRICS_MAX_MOUNTS; i++) {
+                    if (!mount_present[i]) {
+                        slot = i;
+                        break;
+                    }
+                }
+            }
+            if (slot < 0) continue;
+            memset(store->mount_names[slot], 0, sizeof(store->mount_names[slot]));
+            strncpy(store->mount_names[slot], u->mount_key,
+                    sizeof(store->mount_names[slot]) - 1);
+            metric_ring_clear(&store->mount_use_pct[slot]);
+            metric_ring_clear(&store->mount_used_bytes[slot]);
+            metric_ring_push(&store->mount_use_pct[slot], u->use_pct, ts);
+            metric_ring_push(&store->mount_used_bytes[slot], u->used_bytes, ts);
+            mount_present[slot] = 1;
         }
-        if (slot < 0) continue;
-        memset(store->mount_names[slot], 0, sizeof(store->mount_names[slot]));
-        strncpy(store->mount_names[slot], u->mount,
-                sizeof(store->mount_names[slot]) - 1);
-        metric_ring_clear(&store->mount_use_pct[slot]);
-        metric_ring_clear(&store->mount_used_bytes[slot]);
-        metric_ring_push(&store->mount_use_pct[slot], u->use_pct, ts);
-        metric_ring_push(&store->mount_used_bytes[slot], u->used_bytes, ts);
-        mount_present[slot] = 1;
     }
 
-    /* Update existing disk slots. */
-    int disk_present[METRICS_MAX_DISKS] = {0};
-    for (int slot = 0; slot < METRICS_MAX_DISKS; slot++) {
+    if (mask & METRICS_UPDATE_FAST) {
+        double ts = snapshot->fast_timestamp;
+        /* Update existing disk slots. */
+        int disk_present[METRICS_MAX_DISKS] = {0};
+        for (int slot = 0; slot < METRICS_MAX_DISKS; slot++) {
         if (store->disk_names[slot][0] == '\0') continue;
         const metrics_disk_io_t *found = NULL;
         for (size_t j = 0; j < snapshot->disk_io_count; j++) {
@@ -399,9 +428,9 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
         metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_AWAIT], a, ts);
         metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_SVCTM], s, ts);
         metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_BUSY], b, ts);
-    }
-    /* Assign empty slots, recycling slots whose disk disappeared. */
-    for (size_t j = 0; j < snapshot->disk_io_count; j++) {
+        }
+        /* Assign empty slots, recycling slots whose disk disappeared. */
+        for (size_t j = 0; j < snapshot->disk_io_count; j++) {
         const metrics_disk_io_t *d = &snapshot->disks[j];
         int existing = find_disk_slot(store, d->name);
         if (existing >= 0) {
@@ -440,7 +469,8 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
                          d->svctm_ms, ts);
         metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_BUSY],
                          d->busy_pct, ts);
-        disk_present[slot] = 1;
+            disk_present[slot] = 1;
+        }
     }
 }
 

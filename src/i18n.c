@@ -138,6 +138,8 @@ static const i18n_entry_t k_entries[] = {
     {"help.net.note",
      "公网/内网出带宽按配置接口统计（默认 eth0 / tailscale0）：单物理网卡 eth0 同时承载 VPC/公网/Tailscale 外层流量，概览标签显示配置接口。",
      "Public/Internal TX Mbps are measured per configured interface (default eth0 / tailscale0); the single physical NIC eth0 carries VPC/public/Tailscale outer traffic, and overview labels show the configured interfaces."},
+    {"help.net.public_list", "生效公网接口：%s", "Effective public interfaces: %s"},
+    {"help.net.internal_list", "生效内网接口：%s", "Effective internal interfaces: %s"},
     {"help.disk.note",
      "概览 IO 繁忙取各物理盘 busy% 最大值（0-100）；页 3 的忙闲/等待按每块物理盘单独计算。",
      "Overview IO Busy is the maximum per-disk busy% (0-100); page 3 shows each physical disk's busy/await values separately."},

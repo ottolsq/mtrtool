@@ -85,6 +85,30 @@ int braille_chart_render_timed(const double *timestamps, const double *values,
                                double max_gap, int width_chars,
                                int height_chars, char *out, size_t outsz);
 
+/* Per-cell classification flags returned by the threshold chart renderer. */
+#define BRAILLE_CELL_DATA 0x01u
+#define BRAILLE_CELL_BREACH_WARN 0x02u
+#define BRAILLE_CELL_BREACH_CRIT 0x04u
+#define BRAILLE_CELL_WARN_LINE 0x08u
+#define BRAILLE_CELL_CRIT_LINE 0x10u
+
+/*
+ * Time-positioned chart with optional warn/crit threshold lines and breach
+ * classification. When thresholds are provided, the Y scale expands to include
+ * them and dashed horizontal lines are drawn; samples at/above a threshold set
+ * per-cell breach flags. cell_flags (optional, width_chars*height_chars bytes)
+ * receives BRAILLE_CELL_* bit flags for every cell so the caller can color
+ * breached history red/yellow and threshold lines distinctly.
+ */
+int braille_chart_render_timed_thresholds(const double *timestamps,
+                                          const double *values, size_t n,
+                                          double start_time, double end_time,
+                                          double max_gap, int has_warn,
+                                          double warn, int has_crit, double crit,
+                                          int width_chars, int height_chars,
+                                          char *out, size_t outsz,
+                                          unsigned char *cell_flags);
+
 #ifdef __cplusplus
 }
 #endif

@@ -31,13 +31,11 @@
  */
 
 #define COLLECTORS_MAX_DISKS METRICS_MAX_DISKS
-#define COLLECTORS_MAX_DISK_LINES 64
-#define COLLECTORS_MAX_SERVICE_STATES 256
-#define COLLECTORS_MAX_CGROUP_DEPTH 16
-#define COLLECTORS_MAX_MOUNT_FRAMES 4096
-#define COLLECTORS_CGROUP_REL_MAX 2048
-#define COLLECTORS_CGROUP_PATH_MAX 3072
+#define COLLECTORS_MAX_DISK_STATES 256
+#define COLLECTORS_MAX_SERVICE_STATES METRICS_MAX_SERVICES
+#define COLLECTORS_MAX_CGROUP_DEPTH 32
 #define NVIDIA_QUERY_TIMEOUT_MS 500.0
+#define NVIDIA_POLL_INTERVAL_S 0.05
 
 typedef struct {
     char name[32];
@@ -90,6 +88,17 @@ typedef enum {
     GPU_KIND_AMD
 } gpu_kind_t;
 
+typedef struct {
+    int active;
+    pid_t pid;
+    int fd;
+    char buf[256];
+    size_t len;
+    int eof;
+    double start_ms;
+    pid_t reap_pid;
+} nvidia_query_state_t;
+
 struct collectors_ctx {
     config_t cfg;
     collectors_paths_t paths;
@@ -114,17 +123,28 @@ struct collectors_ctx {
     net_group_state_t net_public;
     net_group_state_t net_internal;
 
-    /* Disk IO baselines */
-    disk_state_t disks[COLLECTORS_MAX_DISKS];
+    /* Disk IO baselines (all physical disks; snapshot detail is capped) */
+    disk_state_t disks[COLLECTORS_MAX_DISK_STATES];
 
-    /* cgroup v2 service baselines */
+    /* cgroup v2 service baselines and sorted candidate buffer */
     service_state_t services[COLLECTORS_MAX_SERVICE_STATES];
+    metrics_service_t service_candidates[METRICS_MAX_SERVICES];
 
     /* GPU detection/query */
     int gpu_detected;
     gpu_kind_t gpu_kind;
     char gpu_card_path[COLLECTORS_PATH_MAX];
+    nvidia_query_state_t nv;
+
+    /* Optional clock override for deterministic tests. */
+    collectors_clock_fn clock_fn;
+    void *clock_userdata;
 };
+
+static double ctx_now_seconds(const collectors_ctx_t *ctx) {
+    if (ctx && ctx->clock_fn) return ctx->clock_fn(ctx->clock_userdata);
+    return collectors_monotonic_now();
+}
 
 /* ---------------- small I/O helpers ---------------- */
 
@@ -566,7 +586,7 @@ static int has_prefix(const char *s, const char *prefix) {
 static int is_virtual_block(const char *name) {
     static const char *const prefixes[] = {
         "loop", "ram", "sr", "zram", "fd", "dm-", "md", "nbd", "rbd",
-        "drbd", "bcache", "mtdblock"
+        "drbd", "bcache", "mtdblock", "zd"
     };
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
         if (has_prefix(name, prefixes[i])) return 1;
@@ -624,6 +644,33 @@ static int disk_has_slaves(const collectors_paths_t *paths, const char *name) {
 }
 
 /*
+ * Decide whether a /proc/diskstats entry is a whole physical disk:
+ *   - reject known virtual/stacked prefixes, partitions and devices with slaves;
+ *   - when the sysfs entry exists, require the topology "device" link and
+ *     reject entries whose resolved path lives under /devices/virtual/
+ *     (catches zvol zd*, loop, dm, md, etc. even without slaves links).
+ *     If sysfs itself is unavailable, fall back to the name rules above.
+ */
+static int disk_is_physical(const collectors_paths_t *paths, const char *name) {
+    if (is_virtual_block(name)) return 0;
+    if (disk_is_partition(paths, name)) return 0;
+    if (disk_has_slaves(paths, name)) return 0;
+    char entry[COLLECTORS_PATH_MAX * 2];
+    path_join(entry, sizeof(entry), paths->sys_block_root, name, NULL, NULL);
+    struct stat est;
+    if (lstat(entry, &est) != 0) return 1;
+    char devlink[COLLECTORS_PATH_MAX * 3];
+    path_join(devlink, sizeof(devlink), entry, "device", NULL, NULL);
+    struct stat dst;
+    if (stat(devlink, &dst) != 0) return 0;
+    char resolved[PATH_MAX];
+    if (realpath(entry, resolved) != NULL) {
+        if (strstr(resolved, "/virtual/") != NULL) return 0;
+    }
+    return 1;
+}
+
+/*
  * Parse one /proc/diskstats line with strict unsigned decimal tokens.
  * vals[0..6] = reads, sectors_read, ms_reading, writes, sectors_written,
  * ms_writing, ms_io (fields 4, 6, 7, 8, 10, 11, 13).
@@ -675,16 +722,20 @@ static int parse_diskstats_line(const char *line, char *name, size_t name_sz,
     return 0;
 }
 
-static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t *snap) {
+static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
+    /* Timestamp close to the actual /proc/diskstats read; injected clock in tests. */
+    double sample_time = ctx_now_seconds(ctx);
     FILE *fp = fopen(ctx->paths.proc_diskstats, "r");
     if (!fp) {
-        for (int i = 0; i < COLLECTORS_MAX_DISKS; i++) ctx->disks[i].active = 0;
+        for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
+            ctx->disks[i].active = 0;
+        }
         snap->disk_io_count = 0;
         snap->disk_read_kbps = snap->disk_write_kbps = NAN;
         snap->io_await_ms = snap->io_svctm_ms = snap->io_busy_pct = NAN;
         return;
     }
-    int seen[COLLECTORS_MAX_DISKS] = {0};
+    int seen[COLLECTORS_MAX_DISK_STATES] = {0};
     snap->disk_io_count = 0;
     double sum_read = 0.0, sum_write = 0.0;
     double sum_ms = 0.0, sum_ms_io = 0.0, sum_ios = 0.0;
@@ -697,24 +748,21 @@ static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t
         char name[32];
         unsigned long long vals[7];
         if (parse_diskstats_line(line, name, sizeof(name), vals) != 0) continue;
-        if (is_virtual_block(name)) continue;
-        if (disk_is_partition(&ctx->paths, name)) continue;
-        if (disk_has_slaves(&ctx->paths, name)) continue;
-        if (snap->disk_io_count >= METRICS_MAX_DISKS) continue;
+        if (!disk_is_physical(&ctx->paths, name)) continue;
 
         unsigned long long r = vals[0], sr = vals[1], msr = vals[2];
         unsigned long long w = vals[3], sw = vals[4], msw = vals[5];
         unsigned long long msio = vals[6];
 
         int slot = -1;
-        for (int i = 0; i < COLLECTORS_MAX_DISKS; i++) {
+        for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
             if (ctx->disks[i].active && strcmp(ctx->disks[i].name, name) == 0) {
                 slot = i;
                 break;
             }
         }
         if (slot < 0) {
-            for (int i = 0; i < COLLECTORS_MAX_DISKS; i++) {
+            for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
                 if (!ctx->disks[i].active) {
                     slot = i;
                     break;
@@ -730,15 +778,15 @@ static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t
         }
         seen[slot] = 1;
 
-        metrics_disk_io_t *dio = &snap->disks[snap->disk_io_count];
-        memset(dio, 0, sizeof(*dio));
-        copy_str(dio->name, sizeof(dio->name), name);
-        dio->read_kbps = dio->write_kbps = NAN;
-        dio->await_ms = dio->svctm_ms = dio->busy_pct = NAN;
+        metrics_disk_io_t dio;
+        memset(&dio, 0, sizeof(dio));
+        copy_str(dio.name, sizeof(dio.name), name);
+        dio.read_kbps = dio.write_kbps = NAN;
+        dio.await_ms = dio.svctm_ms = dio.busy_pct = NAN;
 
         if (!st->has_baseline) {
             st->has_baseline = 1;
-            st->last_time = now;
+            st->last_time = sample_time;
             st->reads = r;
             st->sectors_read = sr;
             st->ms_reading = msr;
@@ -747,7 +795,7 @@ static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t
             st->ms_writing = msw;
             st->ms_io = msio;
         } else {
-            double dt = now - st->last_time;
+            double dt = sample_time - st->last_time;
             int rollback = (dt <= 0.0 ||
                             r < st->reads || sr < st->sectors_read ||
                             msr < st->ms_reading ||
@@ -755,7 +803,7 @@ static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t
                             msw < st->ms_writing || msio < st->ms_io);
             if (rollback) {
                 st->has_baseline = 1;
-                st->last_time = now;
+                st->last_time = sample_time;
                 st->reads = r;
                 st->sectors_read = sr;
                 st->ms_reading = msr;
@@ -770,15 +818,18 @@ static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t
                 double d_msw = (double)(msw - st->ms_writing);
                 double d_msio = (double)(msio - st->ms_io);
                 double d_ios = (double)((r - st->reads) + (w - st->writes));
-                dio->read_kbps = d_sr * 512.0 / 1024.0 / dt;
-                dio->write_kbps = d_sw * 512.0 / 1024.0 / dt;
+                dio.read_kbps = d_sr * 512.0 / 1024.0 / dt;
+                dio.write_kbps = d_sw * 512.0 / 1024.0 / dt;
                 if (d_ios > 0.0) {
-                    dio->await_ms = (d_msr + d_msw) / d_ios;
-                    dio->svctm_ms = d_msio / d_ios;
+                    dio.await_ms = (d_msr + d_msw) / d_ios;
+                    dio.svctm_ms = d_msio / d_ios;
                 }
-                dio->busy_pct = d_msio / (dt * 1000.0) * 100.0;
+                double busy = d_msio / (dt * 1000.0) * 100.0;
+                if (!isfinite(busy) || busy < 0.0) busy = 0.0;
+                if (busy > 100.0) busy = 100.0;
+                dio.busy_pct = busy;
 
-                st->last_time = now;
+                st->last_time = sample_time;
                 st->reads = r;
                 st->sectors_read = sr;
                 st->ms_reading = msr;
@@ -787,23 +838,25 @@ static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t
                 st->ms_writing = msw;
                 st->ms_io = msio;
 
-                sum_read += dio->read_kbps;
-                sum_write += dio->write_kbps;
+                sum_read += dio.read_kbps;
+                sum_write += dio.write_kbps;
                 sum_ms += d_msr + d_msw;
                 sum_ms_io += d_msio;
                 sum_ios += d_ios;
-                if (!have_busy || dio->busy_pct > max_busy) {
-                    max_busy = dio->busy_pct;
+                if (!have_busy || dio.busy_pct > max_busy) {
+                    max_busy = dio.busy_pct;
                     have_busy = 1;
                 }
                 have_agg_valid = 1;
             }
         }
-        snap->disk_io_count++;
+        if (snap->disk_io_count < METRICS_MAX_DISKS) {
+            snap->disks[snap->disk_io_count++] = dio;
+        }
     }
     fclose(fp);
 
-    for (int i = 0; i < COLLECTORS_MAX_DISKS; i++) {
+    for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
         if (ctx->disks[i].active && !seen[i]) {
             memset(&ctx->disks[i], 0, sizeof(ctx->disks[i]));
         }
@@ -824,18 +877,22 @@ static void sample_disk_io(collectors_ctx_t *ctx, double now, metrics_snapshot_t
 
 /* ---------------- disk usage (statvfs) ---------------- */
 
-static int is_pseudo_fstype(const char *fs) {
-    static const char *const skip[] = {
-        "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "devpts", "tmpfs",
-        "mqueue", "hugetlbfs", "pstore", "bpf", "tracefs", "debugfs",
-        "securityfs", "nsfs", "autofs", "overlay", "ramfs", "rpc_pipefs",
-        "fusectl", "configfs", "efivarfs", "binfmt_misc", "selinuxfs",
-        "nfsd", "sunrpc"
+/*
+ * Allowlist of local block-backed filesystems. Network/remote/cluster/FUSE
+ * types (nfs*, cifs/smb*, sshfs, fuse.*, ceph, glusterfs, 9p, afs, davfs, ...)
+ * and pseudo filesystems are excluded BEFORE any stat()/statvfs() call so a
+ * hung remote mount can never block the collector/TUI thread.
+ */
+static int is_local_fstype(const char *fs) {
+    static const char *const allowed[] = {
+        "ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "fat", "msdos",
+        "exfat", "ntfs", "ntfs3", "f2fs", "jfs", "reiserfs", "reiser4",
+        "nilfs2", "minix", "ufs", "hfs", "hfsplus", "iso9660", "udf",
+        "squashfs", "erofs", "zfs"
     };
-    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
-        if (strcmp(fs, skip[i]) == 0) return 1;
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (strcmp(fs, allowed[i]) == 0) return 1;
     }
-    if (strncmp(fs, "fuse.", 5) == 0) return 1;
     return 0;
 }
 
@@ -885,20 +942,39 @@ static int split_mount_line(const char *line, char *dev, size_t devsz,
     return n == 0 ? -1 : 0;
 }
 
+void collectors_disk_usage_math(unsigned long long blocks,
+                                unsigned long long bfree,
+                                unsigned long long bavail,
+                                unsigned long long frsize,
+                                double *total_bytes, double *used_bytes,
+                                double *avail_bytes, double *use_pct) {
+    double total = (double)blocks * (double)frsize;
+    double free_b = (double)bfree * (double)frsize;
+    double avail = (double)bavail * (double)frsize;
+    double used = total > free_b ? total - free_b : 0.0;
+    double denom = used + avail;
+    if (total_bytes) *total_bytes = total;
+    if (used_bytes) *used_bytes = used;
+    if (avail_bytes) *avail_bytes = avail;
+    if (use_pct) *use_pct = denom > 0.0 ? used / denom * 100.0 : NAN;
+}
+
 static void sample_disk_usage(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
     snap->disk_usage_count = 0;
     FILE *fp = fopen(ctx->paths.proc_mounts, "r");
     if (!fp) return;
-    char line[4096];
+    char *line = NULL;
+    size_t line_cap = 0;
     dev_t seen_devs[METRICS_MAX_MOUNTS];
     size_t seen_dev_count = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        char dev_raw[1024], mnt_raw[PATH_MAX], fstype[64];
+    while (getline(&line, &line_cap, fp) >= 0) {
+        char dev_raw[PATH_MAX], mnt_raw[PATH_MAX * 4], fstype[64];
         if (split_mount_line(line, dev_raw, sizeof(dev_raw), mnt_raw,
                              sizeof(mnt_raw), fstype, sizeof(fstype)) != 0) {
             continue;
         }
-        if (is_pseudo_fstype(fstype)) continue;
+        /* Skip remote/FUSE and pseudo filesystems before touching the path. */
+        if (!is_local_fstype(fstype)) continue;
         char full_device[512];
         char full_mount[PATH_MAX];
         unescape_mount(dev_raw, full_device, sizeof(full_device));
@@ -917,26 +993,26 @@ static void sample_disk_usage(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
         if (statvfs(full_mount, &vfs) != 0) continue;
         unsigned long long frsize = vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize;
         if (frsize == 0 || vfs.f_blocks == 0) continue;
-        double total = (double)vfs.f_blocks * (double)frsize;
-        double free_bytes = (double)vfs.f_bfree * (double)frsize;
-        double avail = (double)vfs.f_bavail * (double)frsize;
-        double used = total > free_bytes ? total - free_bytes : 0.0;
-        double denom = used + avail;
+        double total = 0.0, used = 0.0, avail = 0.0, pct = NAN;
+        collectors_disk_usage_math(vfs.f_blocks, vfs.f_bfree, vfs.f_bavail,
+                                   frsize, &total, &used, &avail, &pct);
         if (snap->disk_usage_count >= METRICS_MAX_MOUNTS) break;
         metrics_disk_usage_t *u = &snap->disk_usages[snap->disk_usage_count++];
         memset(u, 0, sizeof(*u));
         /* Display label is truncated; stat/statvfs always use full_mount. */
         copy_str(u->mount, sizeof(u->mount), full_mount);
+        copy_str(u->mount_key, sizeof(u->mount_key), full_mount);
         copy_str(u->device, sizeof(u->device), full_device);
         copy_str(u->fstype, sizeof(u->fstype), fstype);
         u->total_bytes = total;
         u->used_bytes = used;
         u->avail_bytes = avail;
-        u->use_pct = denom > 0.0 ? used / denom * 100.0 : NAN;
+        u->use_pct = pct;
         if (seen_dev_count < METRICS_MAX_MOUNTS) {
             seen_devs[seen_dev_count++] = st.st_dev;
         }
     }
+    free(line);
     fclose(fp);
 }
 
@@ -976,25 +1052,50 @@ static int classify_service(const char *base, char *display, size_t display_sz) 
     return 0;
 }
 
-static int parse_io_stat_file(const char *path, int *have_r, double *sum_r,
-                              int *have_w, double *sum_w) {
+static int read_fd_all(int fd, char *buf, size_t bufsz) {
+    if (fd < 0 || !buf || bufsz == 0) return -1;
+    size_t total = 0;
+    while (total + 1 < bufsz) {
+        ssize_t r = read(fd, buf + total, bufsz - 1 - total);
+        if (r > 0) {
+            total += (size_t)r;
+        } else if (r == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    buf[total] = '\0';
+    return (int)total;
+}
+
+static int read_at_file(int dirfd, const char *name, char *buf, size_t bufsz) {
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = read_fd_all(fd, buf, bufsz);
+    close(fd);
+    return rc;
+}
+
+static int parse_io_stat_content(char *buf, int *have_r, double *sum_r,
+                                 int *have_w, double *sum_w) {
     *have_r = 0;
     *have_w = 0;
     *sum_r = 0.0;
     *sum_w = 0.0;
-    FILE *fp = fopen(path, "r");
-    if (!fp) return -1;
-    char line[2048];
     int non_empty = 0;
-    while (fgets(line, sizeof(line), fp)) {
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
         char *p = line;
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
         if (*p == '\0') continue;
         non_empty = 1;
         char devtok[128];
         size_t dl = 0;
-        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' &&
-               *p != '\n') {
+        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r') {
             if (dl + 1 < sizeof(devtok)) devtok[dl++] = *p;
             p++;
         }
@@ -1002,41 +1103,29 @@ static int parse_io_stat_file(const char *path, int *have_r, double *sum_r,
         char *colon = strchr(devtok, ':');
         if (!colon || colon == devtok || colon[1] == '\0' ||
             strchr(colon + 1, ':') != NULL) {
-            fclose(fp);
             return -2;
         }
         for (char *q = devtok; *q; q++) {
-            if (*q != ':' && !isdigit((unsigned char)*q)) {
-                fclose(fp);
-                return -2;
-            }
+            if (*q != ':' && !isdigit((unsigned char)*q)) return -2;
         }
         int fields_found = 0;
         for (;;) {
-            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            while (*p == ' ' || *p == '\t' || *p == '\r') p++;
             if (*p == '\0') break;
             char key[64];
             size_t kl = 0;
             while (*p != '\0' && *p != '=' && *p != ' ' && *p != '\t' &&
-                   *p != '\r' && *p != '\n') {
+                   *p != '\r') {
                 if (kl + 1 < sizeof(key)) key[kl++] = *p;
                 p++;
             }
             key[kl] = '\0';
-            if (kl == 0 || *p != '=') {
-                fclose(fp);
-                return -2;
-            }
+            if (kl == 0 || *p != '=') return -2;
             p++;
             unsigned long long v = 0;
             const char *end = NULL;
-            if (parse_u64_token(p, &end, &v) != 0) {
-                fclose(fp);
-                return -2;
-            }
-            if (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r' &&
-                *end != '\n') {
-                fclose(fp);
+            if (parse_u64_token(p, &end, &v) != 0) return -2;
+            if (*end != '\0' && *end != ' ' && *end != '\t' && *end != '\r') {
                 return -2;
             }
             p = (char *)end;
@@ -1049,12 +1138,8 @@ static int parse_io_stat_file(const char *path, int *have_r, double *sum_r,
                 *have_w = 1;
             }
         }
-        if (fields_found == 0) {
-            fclose(fp);
-            return -2;
-        }
+        if (fields_found == 0) return -2;
     }
-    fclose(fp);
     /* A readable but empty io.stat is valid zero traffic. */
     if (!non_empty) {
         *have_r = 1;
@@ -1065,21 +1150,17 @@ static int parse_io_stat_file(const char *path, int *have_r, double *sum_r,
     return 0;
 }
 
-static int parse_cpu_stat_file(const char *path, double *usage_usec) {
-    FILE *fp = fopen(path, "r");
-    if (!fp) return -1;
-    char line[1024];
-    int found = 0;
-    while (fgets(line, sizeof(line), fp)) {
+static int parse_cpu_stat_content(char *buf, double *usage_usec) {
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
         unsigned long long v = 0;
         if (parse_u64_field(line, "usage_usec", &v) == 0) {
             *usage_usec = (double)v;
-            found = 1;
-            break;
+            return 0;
         }
     }
-    fclose(fp);
-    return found ? 0 : -1;
+    return -1;
 }
 
 static double delta_rate_metric(int *has_last, double *last_time, double *last_val,
@@ -1103,11 +1184,18 @@ static double delta_rate_metric(int *has_last, double *last_time, double *last_v
     return rate;
 }
 
-static uint64_t hash_path(const char *s) {
-    uint64_t h = 14695981039346656037ULL;
+#define FNV_OFFSET_BASIS 14695981039346656037ULL
+#define FNV_PRIME 1099511628211ULL
+
+static uint64_t fnv_byte(uint64_t h, unsigned char b) {
+    h ^= (uint64_t)b;
+    h *= FNV_PRIME;
+    return h;
+}
+
+static uint64_t fnv_str(uint64_t h, const char *s) {
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        h ^= (uint64_t)*p;
-        h *= 1099511628211ULL;
+        h = fnv_byte(h, *p);
     }
     return h;
 }
@@ -1124,148 +1212,145 @@ static void reset_service_baselines(service_state_t *ss) {
     ss->w_last_value = 0.0;
 }
 
-static void scan_cgroup_tree(collectors_ctx_t *ctx, const char *rel,
-                             int depth, double now, metrics_snapshot_t *snap,
-                             int state_seen[COLLECTORS_MAX_SERVICE_STATES]) {
-    if (depth > COLLECTORS_MAX_CGROUP_DEPTH) return;
-    char dir_path[COLLECTORS_CGROUP_PATH_MAX];
-    if (rel[0] == '\0') {
-        copy_str(dir_path, sizeof(dir_path), ctx->paths.cgroup_root);
-    } else {
-        path_join(dir_path, sizeof(dir_path), ctx->paths.cgroup_root, rel, NULL, NULL);
+/*
+ * Traverse cgroup v2 relative to an already-open parent directory fd using
+ * openat() only (no truncating path joins). The full relative path is folded
+ * into a rolling FNV hash so arbitrarily deep service paths keep a stable
+ * identity; identity/read races are avoided by fstat()/_openat() on the same
+ * child dirfd.
+ */
+static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
+                            uint64_t base_hash, double now,
+                            int state_seen[COLLECTORS_MAX_SERVICE_STATES],
+                            size_t *cand_count) {
+    if (depth > COLLECTORS_MAX_CGROUP_DEPTH) {
+        close(parent_dirfd);
+        return;
     }
-    DIR *dir = opendir(dir_path);
-    if (!dir) return;
-
+    DIR *dir = fdopendir(parent_dirfd);
+    if (!dir) {
+        close(parent_dirfd);
+        return;
+    }
+    int dfd = dirfd(dir);
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        /* cgroupfs exposes ~40 control files per directory; skip them using
-         * d_type instead of lstat'ing every entry on every scan. */
         if (ent->d_type != DT_DIR && ent->d_type != DT_UNKNOWN) continue;
-        char child_rel[COLLECTORS_CGROUP_REL_MAX];
-        if (rel[0] == '\0') {
-            copy_str(child_rel, sizeof(child_rel), ent->d_name);
-        } else {
-            path_join(child_rel, sizeof(child_rel), rel, ent->d_name, NULL, NULL);
+        int cfd = openat(dfd, ent->d_name,
+                         O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (cfd < 0) continue;
+        struct stat cst;
+        if (fstat(cfd, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
+            close(cfd);
+            continue;
         }
-        char child_path[COLLECTORS_CGROUP_PATH_MAX];
-        path_join(child_path, sizeof(child_path), ctx->paths.cgroup_root,
-                  child_rel, NULL, NULL);
-        struct stat dst;
-        if (ent->d_type == DT_UNKNOWN) {
-            if (lstat(child_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) continue;
-        }
+        uint64_t h = base_hash;
+        if (depth > 0) h = fnv_byte(h, (unsigned char)'/');
+        h = fnv_str(h, ent->d_name);
 
         char display[128];
         if (classify_service(ent->d_name, display, sizeof(display))) {
-            char file_path[COLLECTORS_CGROUP_PATH_MAX];
-            path_join(file_path, sizeof(file_path), child_path, "pids.current",
-                      NULL, NULL);
             char pbuf[128];
             unsigned long long pids = 0;
-            if (read_file(file_path, pbuf, sizeof(pbuf)) >= 0 &&
+            if (read_at_file(cfd, "pids.current", pbuf, sizeof(pbuf)) >= 0 &&
                 parse_u64_field(pbuf, "", &pids) == 0 && pids > 0) {
-                struct stat cst;
-                if (lstat(child_path, &cst) == 0 && S_ISDIR(cst.st_mode)) {
-                    uint64_t h = hash_path(child_rel);
-                    int slot = -1;
+                int slot = -1;
+                for (int i = 0; i < COLLECTORS_MAX_SERVICE_STATES; i++) {
+                    if (ctx->services[i].has_identity &&
+                        ctx->services[i].dev == cst.st_dev &&
+                        ctx->services[i].ino == cst.st_ino &&
+                        ctx->services[i].path_hash == h) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    /* Same path recreated (new inode/device): reset baselines. */
                     for (int i = 0; i < COLLECTORS_MAX_SERVICE_STATES; i++) {
                         if (ctx->services[i].has_identity &&
-                            ctx->services[i].dev == cst.st_dev &&
-                            ctx->services[i].ino == cst.st_ino &&
                             ctx->services[i].path_hash == h) {
                             slot = i;
+                            reset_service_baselines(&ctx->services[i]);
                             break;
                         }
                     }
-                    if (slot < 0) {
-                        /* Same path recreated (new inode/device): reset baselines. */
-                        for (int i = 0; i < COLLECTORS_MAX_SERVICE_STATES; i++) {
-                            if (ctx->services[i].has_identity &&
-                                ctx->services[i].path_hash == h) {
-                                slot = i;
-                                reset_service_baselines(&ctx->services[i]);
-                                break;
-                            }
+                }
+                if (slot < 0) {
+                    for (int i = 0; i < COLLECTORS_MAX_SERVICE_STATES; i++) {
+                        if (!ctx->services[i].has_identity) {
+                            slot = i;
+                            memset(&ctx->services[i], 0,
+                                   sizeof(ctx->services[i]));
+                            break;
                         }
                     }
-                    if (slot < 0) {
-                        for (int i = 0; i < COLLECTORS_MAX_SERVICE_STATES; i++) {
-                            if (!ctx->services[i].has_identity) {
-                                slot = i;
-                                memset(&ctx->services[i], 0,
-                                       sizeof(ctx->services[i]));
-                                break;
+                }
+                if (slot >= 0) {
+                    service_state_t *ss = &ctx->services[slot];
+                    ss->has_identity = 1;
+                    ss->dev = cst.st_dev;
+                    ss->ino = cst.st_ino;
+                    ss->path_hash = h;
+                    copy_str(ss->display, sizeof(ss->display), display);
+                    ss->seen = 1;
+                    state_seen[slot] = 1;
+
+                    if (*cand_count < METRICS_MAX_SERVICES) {
+                        char fbuf[8192];
+                        double mem_bytes = NAN;
+                        if (read_at_file(cfd, "memory.current", fbuf,
+                                         sizeof(fbuf)) >= 0) {
+                            unsigned long long mc = 0;
+                            if (parse_u64_field(fbuf, "", &mc) == 0) {
+                                mem_bytes = (double)mc;
                             }
                         }
-                    }
-                    if (slot >= 0) {
-                        service_state_t *ss = &ctx->services[slot];
-                        ss->has_identity = 1;
-                        ss->dev = cst.st_dev;
-                        ss->ino = cst.st_ino;
-                        ss->path_hash = h;
-                        copy_str(ss->display, sizeof(ss->display), display);
-                        ss->seen = 1;
-                        state_seen[slot] = 1;
 
-                        if (snap->service_count < METRICS_MAX_SERVICES) {
-                            path_join(file_path, sizeof(file_path), child_path,
-                                      "memory.current", NULL, NULL);
-                            char mbuf[128];
-                            double mem_bytes = NAN;
-                            if (read_file(file_path, mbuf, sizeof(mbuf)) >= 0) {
-                                unsigned long long mc = 0;
-                                if (parse_u64_field(mbuf, "", &mc) == 0) {
-                                    mem_bytes = (double)mc;
-                                }
-                            }
+                        double usage = 0.0;
+                        int have_cpu = 0;
+                        if (read_at_file(cfd, "cpu.stat", fbuf, sizeof(fbuf)) >= 0) {
+                            have_cpu = parse_cpu_stat_content(fbuf, &usage) == 0;
+                        }
+                        double cpu_pct = delta_rate_metric(
+                            &ss->has_cpu, &ss->cpu_last_time,
+                            &ss->cpu_last_value, have_cpu, usage, now,
+                            100.0 / 1e6);
 
-                            path_join(file_path, sizeof(file_path), child_path,
-                                      "cpu.stat", NULL, NULL);
-                            double usage = 0.0;
-                            int have_cpu = parse_cpu_stat_file(file_path, &usage) == 0;
-                            double cpu_pct = delta_rate_metric(
-                                &ss->has_cpu, &ss->cpu_last_time,
-                                &ss->cpu_last_value, have_cpu, usage, now,
-                                100.0 / 1e6);
-
-                            path_join(file_path, sizeof(file_path), child_path,
-                                      "io.stat", NULL, NULL);
-                            int have_r = 0, have_w = 0;
-                            double sum_r = 0.0, sum_w = 0.0;
-                            if (parse_io_stat_file(file_path, &have_r, &sum_r,
-                                                   &have_w, &sum_w) != 0) {
+                        int have_r = 0, have_w = 0;
+                        double sum_r = 0.0, sum_w = 0.0;
+                        if (read_at_file(cfd, "io.stat", fbuf, sizeof(fbuf)) >= 0) {
+                            if (parse_io_stat_content(fbuf, &have_r, &sum_r,
+                                                      &have_w, &sum_w) != 0) {
                                 have_r = 0;
                                 have_w = 0;
                                 sum_r = 0.0;
                                 sum_w = 0.0;
                             }
-                            double in_bps = delta_rate_metric(
-                                &ss->has_r, &ss->r_last_time, &ss->r_last_value,
-                                have_r, sum_r, now, 1.0);
-                            double out_bps = delta_rate_metric(
-                                &ss->has_w, &ss->w_last_time, &ss->w_last_value,
-                                have_w, sum_w, now, 1.0);
-
-                            metrics_service_t *svc =
-                                &snap->services[snap->service_count++];
-                            memset(svc, 0, sizeof(*svc));
-                            copy_str(svc->name, sizeof(svc->name), display);
-                            svc->tasks = (unsigned int)pids;
-                            svc->cpu_pct = cpu_pct;
-                            svc->memory_bytes = mem_bytes;
-                            svc->input_bps = in_bps;
-                            svc->output_bps = out_bps;
                         }
+                        double in_bps = delta_rate_metric(
+                            &ss->has_r, &ss->r_last_time, &ss->r_last_value,
+                            have_r, sum_r, now, 1.0);
+                        double out_bps = delta_rate_metric(
+                            &ss->has_w, &ss->w_last_time, &ss->w_last_value,
+                            have_w, sum_w, now, 1.0);
+
+                        metrics_service_t *svc =
+                            &ctx->service_candidates[(*cand_count)++];
+                        memset(svc, 0, sizeof(*svc));
+                        copy_str(svc->name, sizeof(svc->name), display);
+                        svc->tasks = (unsigned int)pids;
+                        svc->cpu_pct = cpu_pct;
+                        svc->memory_bytes = mem_bytes;
+                        svc->input_bps = in_bps;
+                        svc->output_bps = out_bps;
                     }
                 }
             }
         }
-        scan_cgroup_tree(ctx, child_rel, depth + 1, now, snap, state_seen);
+        scan_cgroup_dir(ctx, cfd, depth + 1, h, now, state_seen, cand_count);
     }
     closedir(dir);
 }
@@ -1273,13 +1358,27 @@ static void scan_cgroup_tree(collectors_ctx_t *ctx, const char *rel,
 static void sample_services(collectors_ctx_t *ctx, double now, metrics_snapshot_t *snap) {
     snap->service_count = 0;
     int state_seen[COLLECTORS_MAX_SERVICE_STATES] = {0};
-    scan_cgroup_tree(ctx, "", 0, now, snap, state_seen);
+    size_t cand_count = 0;
+    int root_fd = open(ctx->paths.cgroup_root,
+                       O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (root_fd >= 0) {
+        scan_cgroup_dir(ctx, root_fd, 0, FNV_OFFSET_BASIS, now, state_seen,
+                        &cand_count);
+    }
     for (int i = 0; i < COLLECTORS_MAX_SERVICE_STATES; i++) {
         if (ctx->services[i].has_identity && !state_seen[i]) {
             memset(&ctx->services[i], 0, sizeof(ctx->services[i]));
         }
     }
-    metrics_sort_services(snap->services, snap->service_count, METRICS_SORT_NAME);
+    /* Compute/sort all candidates before applying the snapshot display cap. */
+    metrics_sort_services(ctx->service_candidates, cand_count, METRICS_SORT_CPU);
+    size_t out_n = cand_count;
+    if (out_n > METRICS_MAX_SERVICES) out_n = METRICS_MAX_SERVICES;
+    if (out_n > 0) {
+        memcpy(snap->services, ctx->service_candidates,
+               out_n * sizeof(snap->services[0]));
+    }
+    snap->service_count = out_n;
 }
 
 /* ---------------- GPU ---------------- */
@@ -1352,36 +1451,98 @@ static double monotonic_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-static int wait_child_until(pid_t pid, int *status, double deadline_ms) {
-    for (;;) {
-        pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid) return 1;
-        if (r < 0) {
-            if (errno == EINTR) return 0;
-            if (errno == ECHILD) return 1;
-            return 0;
-        }
-        if (monotonic_ms() >= deadline_ms) return 0;
-        struct timespec ts = {0, 5 * 1000 * 1000};
-        nanosleep(&ts, NULL);
-    }
-}
-
-static void terminate_child(pid_t pid) {
-    int status = 0;
-    pid_t r = waitpid(pid, &status, WNOHANG);
-    if (r == pid || (r < 0 && errno == ECHILD)) return;
-    kill(pid, SIGTERM);
-    if (wait_child_until(pid, &status, monotonic_ms() + 50.0)) return;
-    kill(pid, SIGKILL);
-    (void)wait_child_until(pid, &status, monotonic_ms() + 100.0);
-}
-
-static void query_nvidia_gpu(const char *smi, metrics_snapshot_t *snap) {
+static void nvidia_clear_values(metrics_snapshot_t *snap) {
     snap->gpu_util_pct = NAN;
     snap->gpu_mem_used_mb = NAN;
     snap->gpu_mem_total_mb = NAN;
     snap->gpu_temp_c = NAN;
+}
+
+static double parse_nvidia_number(const char *start, const char *end) {
+    while (start < end && isspace((unsigned char)*start)) start++;
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+    if (start >= end) return NAN;
+    size_t len = (size_t)(end - start);
+    if (len >= 64) return NAN;
+    char tmp[64];
+    memcpy(tmp, start, len);
+    tmp[len] = '\0';
+    if (tmp[0] == '[') return NAN; /* [N/A], [Not Supported], ... */
+    errno = 0;
+    char *ep = NULL;
+    double v = strtod(tmp, &ep);
+    if (errno != 0 || ep == tmp || !isfinite(v) || v < 0.0) return NAN;
+    while (*ep == ' ' || *ep == '\t') ep++;
+    if (*ep != '\0') return NAN;
+    return v;
+}
+
+static void parse_nvidia_csv_first_line(const char *buf, metrics_snapshot_t *snap) {
+    nvidia_clear_values(snap);
+    if (!buf) return;
+    const char *line_end = strchr(buf, '\n');
+    if (!line_end) line_end = buf + strlen(buf);
+    double vals[4] = {NAN, NAN, NAN, NAN};
+    const char *p = buf;
+    for (int i = 0; i < 4; i++) {
+        const char *comma = memchr(p, ',', (size_t)(line_end - p));
+        const char *end = comma ? comma : line_end;
+        vals[i] = parse_nvidia_number(p, end);
+        if (!comma) break;
+        p = comma + 1;
+    }
+    snap->gpu_util_pct = vals[0];
+    snap->gpu_mem_used_mb = vals[1];
+    snap->gpu_mem_total_mb = vals[2];
+    snap->gpu_temp_c = vals[3];
+}
+
+static void nvidia_reap_nonblocking(collectors_ctx_t *ctx) {
+    if (ctx->nv.reap_pid <= 0) return;
+    int status = 0;
+    pid_t r = waitpid(ctx->nv.reap_pid, &status, WNOHANG);
+    if (r == ctx->nv.reap_pid || (r < 0 && errno == ECHILD)) {
+        ctx->nv.reap_pid = 0;
+    }
+}
+
+static void nvidia_abort_query(collectors_ctx_t *ctx) {
+    if (ctx->nv.fd >= 0) {
+        close(ctx->nv.fd);
+        ctx->nv.fd = -1;
+    }
+    if (ctx->nv.active) {
+        kill(ctx->nv.pid, SIGKILL);
+        if (ctx->nv.reap_pid <= 0) ctx->nv.reap_pid = ctx->nv.pid;
+        ctx->nv.pid = 0;
+        ctx->nv.active = 0;
+        ctx->nv.eof = 0;
+        ctx->nv.start_ms = 0.0;
+        ctx->nv.len = 0;
+    }
+    nvidia_reap_nonblocking(ctx);
+}
+
+static void nvidia_shutdown_query(collectors_ctx_t *ctx) {
+    if (ctx->nv.fd >= 0) {
+        close(ctx->nv.fd);
+        ctx->nv.fd = -1;
+    }
+    if (ctx->nv.active) {
+        kill(ctx->nv.pid, SIGKILL);
+        if (ctx->nv.reap_pid <= 0) ctx->nv.reap_pid = ctx->nv.pid;
+        ctx->nv.pid = 0;
+        ctx->nv.active = 0;
+    }
+    ctx->nv.eof = 0;
+    ctx->nv.len = 0;
+    ctx->nv.start_ms = 0.0;
+    nvidia_reap_nonblocking(ctx);
+}
+
+static void nvidia_start_query(collectors_ctx_t *ctx) {
+    nvidia_reap_nonblocking(ctx);
+    if (ctx->nv.active || ctx->nv.reap_pid > 0) return;
     int pipefd[2];
     if (pipe(pipefd) != 0) return;
     int flags = fcntl(pipefd[0], F_GETFL, 0);
@@ -1401,105 +1562,87 @@ static void query_nvidia_gpu(const char *smi, metrics_snapshot_t *snap) {
         }
         if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
         close(pipefd[1]);
-        execl(smi, smi,
+        execl(ctx->paths.nvidia_smi_path, ctx->paths.nvidia_smi_path,
               "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
               "--format=csv,noheader,nounits", (char *)NULL);
         _exit(127);
     }
     close(pipefd[1]);
-    char buf[256];
-    size_t len = 0;
-    int eof = 0;
-    int aborted = 0;
-    double deadline = monotonic_ms() + NVIDIA_QUERY_TIMEOUT_MS;
-    for (;;) {
-        double rem = deadline - monotonic_ms();
-        if (rem <= 0.0) {
-            aborted = 1;
-            break;
-        }
-        int wait_ms = (int)(rem + 0.999);
-        if (wait_ms < 1) wait_ms = 1;
-        struct pollfd pfd;
-        pfd.fd = pipefd[0];
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, wait_ms);
-        if (pr < 0) {
-            aborted = 1;
-            break;
-        }
-        if (pr == 0) {
-            aborted = 1;
-            break;
-        }
-        if (pfd.revents & POLLIN) {
-            if (len + 1 >= sizeof(buf)) {
-                aborted = 1;
-                break;
+    ctx->nv.active = 1;
+    ctx->nv.pid = pid;
+    ctx->nv.fd = pipefd[0];
+    ctx->nv.len = 0;
+    ctx->nv.buf[0] = '\0';
+    ctx->nv.eof = 0;
+    ctx->nv.start_ms = monotonic_ms();
+}
+
+/*
+ * Advance the in-flight NVIDIA query without ever blocking: nonblocking pipe
+ * read + waitpid(WNOHANG), timeout abort via SIGKILL + deferred WNOHANG reap.
+ * Returns 1 when snapshot GPU fields changed (result, timeout or error).
+ */
+static int poll_nvidia_query(collectors_ctx_t *ctx, double now,
+                             metrics_snapshot_t *snap) {
+    (void)now;
+    nvidia_reap_nonblocking(ctx);
+    if (!ctx->gpu_detected || ctx->gpu_kind != GPU_KIND_NVIDIA) return 0;
+    if (!ctx->nv.active) return 0;
+    if (monotonic_ms() - ctx->nv.start_ms >= NVIDIA_QUERY_TIMEOUT_MS) {
+        nvidia_abort_query(ctx);
+        nvidia_clear_values(snap);
+        return 1;
+    }
+    if (ctx->nv.fd >= 0) {
+        for (;;) {
+            if (ctx->nv.len + 1 >= sizeof(ctx->nv.buf)) {
+                nvidia_abort_query(ctx);
+                nvidia_clear_values(snap);
+                return 1;
             }
-            ssize_t r = read(pipefd[0], buf + len, sizeof(buf) - 1 - len);
+            ssize_t r = read(ctx->nv.fd, ctx->nv.buf + ctx->nv.len,
+                             sizeof(ctx->nv.buf) - 1 - ctx->nv.len);
             if (r > 0) {
-                len += (size_t)r;
+                ctx->nv.len += (size_t)r;
                 continue;
             }
             if (r == 0) {
-                eof = 1;
+                close(ctx->nv.fd);
+                ctx->nv.fd = -1;
+                ctx->nv.eof = 1;
                 break;
             }
-            if (errno == EINTR) {
-                aborted = 1;
-                break;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            aborted = 1;
-            break;
-        }
-        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            if (len + 1 < sizeof(buf)) {
-                ssize_t r = read(pipefd[0], buf + len, sizeof(buf) - 1 - len);
-                if (r > 0) {
-                    len += (size_t)r;
-                    continue;
-                }
-                if (r == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
-                    eof = 1;
-                    break;
-                }
-                if (errno == EINTR) {
-                    aborted = 1;
-                    break;
-                }
-            }
-            aborted = 1;
-            break;
+            if (errno == EINTR) return 0;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            nvidia_abort_query(ctx);
+            nvidia_clear_values(snap);
+            return 1;
         }
     }
-    close(pipefd[0]);
-    buf[len] = '\0';
-    int status = 0;
-    if (aborted || !eof) {
-        terminate_child(pid);
-        return;
+    if (ctx->nv.eof && ctx->nv.fd < 0) {
+        int status = 0;
+        pid_t old_pid = ctx->nv.pid;
+        pid_t r = waitpid(old_pid, &status, WNOHANG);
+        if (r == 0) return 0; /* child still exiting; timeout handled next poll */
+        if (r < 0 && errno == EINTR) return 0;
+        ctx->nv.active = 0;
+        ctx->nv.pid = 0;
+        ctx->nv.eof = 0;
+        ctx->nv.start_ms = 0.0;
+        ctx->nv.buf[ctx->nv.len] = '\0';
+        if (r == old_pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            parse_nvidia_csv_first_line(ctx->nv.buf, snap);
+        } else {
+            nvidia_clear_values(snap);
+        }
+        ctx->nv.len = 0;
+        return 1;
     }
-    if (!wait_child_until(pid, &status, monotonic_ms() + 100.0)) {
-        terminate_child(pid);
-        return;
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return;
-    double util = NAN, used = NAN, total = NAN, temp = NAN;
-    int n = sscanf(buf, "%lf , %lf , %lf , %lf", &util, &used, &total, &temp);
-    if (n >= 1 && isfinite(util) && util >= 0.0) snap->gpu_util_pct = util;
-    if (n >= 2 && isfinite(used) && used >= 0.0) snap->gpu_mem_used_mb = used;
-    if (n >= 3 && isfinite(total) && total >= 0.0) snap->gpu_mem_total_mb = total;
-    if (n >= 4 && isfinite(temp) && temp >= 0.0) snap->gpu_temp_c = temp;
+    return 0;
 }
 
 static void query_amd_gpu(const char *card_path, metrics_snapshot_t *snap) {
-    snap->gpu_util_pct = NAN;
-    snap->gpu_mem_used_mb = NAN;
-    snap->gpu_mem_total_mb = NAN;
-    snap->gpu_temp_c = NAN;
+    nvidia_clear_values(snap);
     char path[COLLECTORS_PATH_MAX + 128];
     char buf[128];
     unsigned long long uv = 0;
@@ -1540,16 +1683,16 @@ static void sample_gpu(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
     if (!ctx->gpu_detected) detect_gpu(ctx);
     if (ctx->gpu_kind == GPU_KIND_NVIDIA) {
         snap->gpu_present = 1;
-        query_nvidia_gpu(ctx->paths.nvidia_smi_path, snap);
+        nvidia_reap_nonblocking(ctx);
+        if (!ctx->nv.active && ctx->nv.reap_pid <= 0) {
+            nvidia_start_query(ctx);
+        }
     } else if (ctx->gpu_kind == GPU_KIND_AMD) {
         snap->gpu_present = 1;
         query_amd_gpu(ctx->gpu_card_path, snap);
     } else {
         snap->gpu_present = 0;
-        snap->gpu_util_pct = NAN;
-        snap->gpu_mem_used_mb = NAN;
-        snap->gpu_mem_total_mb = NAN;
-        snap->gpu_temp_c = NAN;
+        nvidia_clear_values(snap);
     }
 }
 
@@ -1560,6 +1703,7 @@ collectors_ctx_t *collectors_ctx_create(const config_t *cfg) {
     collectors_ctx_t *ctx = (collectors_ctx_t *)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     ctx->cfg = *cfg;
+    ctx->nv.fd = -1;
     collectors_paths_default(&ctx->paths);
     metrics_snapshot_init(&ctx->last_snapshot);
     init_net_group(&ctx->net_public, ctx->cfg.public_interfaces);
@@ -1569,15 +1713,27 @@ collectors_ctx_t *collectors_ctx_create(const config_t *cfg) {
 }
 
 void collectors_ctx_destroy(collectors_ctx_t *ctx) {
+    if (!ctx) return;
+    nvidia_shutdown_query(ctx);
     free(ctx);
 }
 
 void collectors_ctx_set_paths(collectors_ctx_t *ctx, const collectors_paths_t *paths) {
     if (!ctx || !paths) return;
+    nvidia_shutdown_query(ctx);
     ctx->paths = *paths;
     ctx->gpu_detected = 0;
     ctx->gpu_kind = GPU_KIND_NONE;
     ctx->gpu_card_path[0] = '\0';
+    nvidia_clear_values(&ctx->last_snapshot);
+    ctx->last_snapshot.gpu_present = 0;
+}
+
+void collectors_ctx_set_clock(collectors_ctx_t *ctx, collectors_clock_fn fn,
+                              void *userdata) {
+    if (!ctx) return;
+    ctx->clock_fn = fn;
+    ctx->clock_userdata = userdata;
 }
 
 void collectors_ctx_reset(collectors_ctx_t *ctx) {
@@ -1586,9 +1742,17 @@ void collectors_ctx_reset(collectors_ctx_t *ctx) {
     collectors_paths_t paths = ctx->paths;
     char card_path[COLLECTORS_PATH_MAX];
     copy_str(card_path, sizeof(card_path), ctx->gpu_card_path);
+    collectors_clock_fn clock_fn = ctx->clock_fn;
+    void *clock_ud = ctx->clock_userdata;
+    nvidia_shutdown_query(ctx);
+    pid_t pending_reap = ctx->nv.reap_pid;
     memset(ctx, 0, sizeof(*ctx));
     ctx->cfg = cfg;
     ctx->paths = paths;
+    ctx->clock_fn = clock_fn;
+    ctx->clock_userdata = clock_ud;
+    ctx->nv.fd = -1;
+    ctx->nv.reap_pid = pending_reap;
     metrics_snapshot_init(&ctx->last_snapshot);
     init_net_group(&ctx->net_public, ctx->cfg.public_interfaces);
     init_net_group(&ctx->net_internal, ctx->cfg.internal_interfaces);
@@ -1626,6 +1790,13 @@ double collectors_ctx_next_due(const collectors_ctx_t *ctx) {
     if (ctx->gpu_detected && ctx->gpu_kind != GPU_KIND_NONE) {
         consider_due(&any, &best, ctx->has_gpu_time, ctx->gpu_time, 2);
     }
+    if (ctx->nv.active || ctx->nv.reap_pid > 0) {
+        double poll_due = collectors_monotonic_now() + NVIDIA_POLL_INTERVAL_S;
+        if (!any || poll_due < best) {
+            best = poll_due;
+            any = 1;
+        }
+    }
     return any ? best : 0.0;
 }
 
@@ -1635,29 +1806,49 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
     clear_err(errbuf, errbuf_sz);
     if (!ctx || !out || !isfinite(now)) return MTRTOOL_ERR_INVALID_ARG;
     metrics_snapshot_t *snap = &ctx->last_snapshot;
+    snap->updated = 0;
+
+    if (poll_nvidia_query(ctx, now, snap)) {
+        snap->gpu_timestamp = now;
+        snap->updated |= METRICS_UPDATE_GPU;
+    }
 
     if (is_due(ctx->has_fast_time, ctx->fast_time, now, ctx->cfg.interval_seconds)) {
         sample_cpu(ctx, now, snap);
         sample_memory(ctx, snap);
         sample_network(ctx, now, snap);
-        sample_disk_io(ctx, now, snap);
+        sample_disk_io(ctx, snap);
+        snap->fast_timestamp = now;
+        snap->updated |= METRICS_UPDATE_FAST;
         ctx->fast_time = now;
         ctx->has_fast_time = 1;
     }
     if (is_due(ctx->has_disk_usage_time, ctx->disk_usage_time, now,
                ctx->cfg.disk_usage_seconds)) {
         sample_disk_usage(ctx, snap);
+        snap->disk_usage_timestamp = now;
+        snap->updated |= METRICS_UPDATE_DISK_USAGE;
         ctx->disk_usage_time = now;
         ctx->has_disk_usage_time = 1;
     }
     if (is_due(ctx->has_services_time, ctx->services_time, now,
                ctx->cfg.services_seconds)) {
         sample_services(ctx, now, snap);
+        snap->services_timestamp = now;
+        snap->updated |= METRICS_UPDATE_SERVICES;
         ctx->services_time = now;
         ctx->has_services_time = 1;
     }
     if (is_due(ctx->has_gpu_time, ctx->gpu_time, now, 2)) {
         sample_gpu(ctx, snap);
+        if (poll_nvidia_query(ctx, now, snap)) {
+            snap->gpu_timestamp = now;
+            snap->updated |= METRICS_UPDATE_GPU;
+        }
+        if (ctx->gpu_kind == GPU_KIND_AMD) {
+            snap->gpu_timestamp = now;
+            snap->updated |= METRICS_UPDATE_GPU;
+        }
         ctx->gpu_time = now;
         ctx->has_gpu_time = 1;
     }

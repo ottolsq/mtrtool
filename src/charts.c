@@ -215,10 +215,70 @@ int braille_chart_render(const double *values, size_t n,
     return rc;
 }
 
-int braille_chart_render_timed(const double *timestamps, const double *values,
-                               size_t n, double start_time, double end_time,
-                               double max_gap, int width_chars,
-                               int height_chars, char *out, size_t outsz) {
+static void flags_set_cell(unsigned char *flags, int width, int px, int py,
+                           unsigned char bits) {
+    if (!flags) return;
+    int cx = px / 2;
+    int cy = py / 4;
+    if (cx < 0 || cy < 0 || cx >= width) return;
+    flags[(size_t)cy * (size_t)width + (size_t)cx] |= bits;
+}
+
+static void canvas_line_tracked(braille_canvas_t *canvas, int x0, int y0,
+                                int x1, int y1, unsigned char *flags,
+                                unsigned char bits) {
+    if (!canvas || !canvas->cells) return;
+    x0 = clamp_int(x0, 0, canvas->pixel_width - 1);
+    x1 = clamp_int(x1, 0, canvas->pixel_width - 1);
+    y0 = clamp_int(y0, 0, canvas->pixel_height - 1);
+    y1 = clamp_int(y1, 0, canvas->pixel_height - 1);
+    int dx = abs(x1 - x0);
+    int sx = (x0 < x1) ? 1 : -1;
+    int dy = -abs(y1 - y0);
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        braille_canvas_set(canvas, x0, y0, 1);
+        flags_set_cell(flags, canvas->width_chars, x0, y0, bits);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+static void draw_dashed_threshold(braille_canvas_t *canvas, int y,
+                                  unsigned char line_bit,
+                                  unsigned char *flags) {
+    if (!canvas || !canvas->cells) return;
+    if (y < 0) y = 0;
+    if (y >= canvas->pixel_height) y = canvas->pixel_height - 1;
+    for (int x = 0; x < canvas->pixel_width; x++) {
+        if ((x % 4) == 3) continue;
+        braille_canvas_set(canvas, x, y, 1);
+        flags_set_cell(flags, canvas->width_chars, x, y, line_bit);
+    }
+}
+
+static unsigned char breach_bits_for(double v, int has_warn, double warn,
+                                     int has_crit, double crit) {
+    if (has_crit && isfinite(crit) && v >= crit) return BRAILLE_CELL_BREACH_CRIT;
+    if (has_warn && isfinite(warn) && v >= warn) return BRAILLE_CELL_BREACH_WARN;
+    return 0;
+}
+
+static int render_timed_impl(const double *timestamps, const double *values,
+                             size_t n, double start_time, double end_time,
+                             double max_gap, int has_warn, double warn,
+                             int has_crit, double crit, int width_chars,
+                             int height_chars, char *out, size_t outsz,
+                             unsigned char *cell_flags) {
     if (!out || width_chars < 1 || height_chars < 1 ||
         width_chars > BRAILLE_CANVAS_MAX_WIDTH ||
         height_chars > BRAILLE_CANVAS_MAX_HEIGHT) {
@@ -234,9 +294,15 @@ int braille_chart_render_timed(const double *timestamps, const double *values,
 
     braille_canvas_t canvas;
     if (braille_canvas_init(&canvas, width_chars, height_chars) != 0) return -1;
+    if (cell_flags) {
+        memset(cell_flags, 0,
+               (size_t)width_chars * (size_t)height_chars);
+    }
+    int use_warn = has_warn && isfinite(warn);
+    int use_crit = has_crit && isfinite(crit);
 
     if (n > 0) {
-        double min_v = 0.0, max_v = 0.0;
+        double data_min = 0.0, data_max = 0.0;
         int have_finite = 0;
         for (size_t i = 0; i < n; i++) {
             double t = timestamps[i];
@@ -246,20 +312,56 @@ int braille_chart_render_timed(const double *timestamps, const double *values,
                 continue;
             }
             if (!have_finite) {
-                min_v = max_v = v;
+                data_min = data_max = v;
                 have_finite = 1;
             } else {
-                if (v < min_v) min_v = v;
-                if (v > max_v) max_v = v;
+                if (v < data_min) data_min = v;
+                if (v > data_max) data_max = v;
             }
         }
         if (have_finite) {
-            int flat = (max_v == min_v);
+            double scale_min = data_min;
+            double scale_max = data_max;
+            if (use_warn) {
+                if (warn < scale_min) scale_min = warn;
+                if (warn > scale_max) scale_max = warn;
+            }
+            if (use_crit) {
+                if (crit < scale_min) scale_min = crit;
+                if (crit > scale_max) scale_max = crit;
+            }
+            int flat = !(scale_max > scale_min);
             int pixel_w = canvas.pixel_width;
             int pixel_h = canvas.pixel_height;
+            if (use_warn) {
+                int wy = (pixel_h - 1) / 2;
+                if (!flat) {
+                    double ratio = (scale_max - warn) / (scale_max - scale_min);
+                    long ly = lround(ratio * (double)(pixel_h - 1));
+                    if (ly < 0) ly = 0;
+                    if (ly > pixel_h - 1) ly = pixel_h - 1;
+                    wy = (int)ly;
+                }
+                draw_dashed_threshold(&canvas, wy, BRAILLE_CELL_WARN_LINE,
+                                      cell_flags);
+            }
+            if (use_crit) {
+                int cy = (pixel_h - 1) / 2;
+                if (!flat) {
+                    double ratio = (scale_max - crit) / (scale_max - scale_min);
+                    long ly = lround(ratio * (double)(pixel_h - 1));
+                    if (ly < 0) ly = 0;
+                    if (ly > pixel_h - 1) ly = pixel_h - 1;
+                    cy = (int)ly;
+                }
+                draw_dashed_threshold(&canvas, cy, BRAILLE_CELL_CRIT_LINE,
+                                      cell_flags);
+            }
+
             int prev_valid = 0;
             int prev_x = 0, prev_y = 0;
             double prev_t = 0.0;
+            unsigned char prev_breach = 0;
             for (size_t i = 0; i < n; i++) {
                 double t = timestamps[i];
                 double v = values[i];
@@ -279,12 +381,14 @@ int braille_chart_render_timed(const double *timestamps, const double *values,
                 if (flat) {
                     y = (pixel_h - 1) / 2;
                 } else {
-                    double ratio = (max_v - v) / (max_v - min_v);
+                    double ratio = (scale_max - v) / (scale_max - scale_min);
                     long ly = lround(ratio * (double)(pixel_h - 1));
                     if (ly < 0) ly = 0;
                     if (ly > pixel_h - 1) ly = pixel_h - 1;
                     y = (int)ly;
                 }
+                unsigned char breach = breach_bits_for(v, use_warn, warn,
+                                                       use_crit, crit);
                 int connect = 0;
                 if (prev_valid) {
                     double gap = t - prev_t;
@@ -293,13 +397,26 @@ int braille_chart_render_timed(const double *timestamps, const double *values,
                     }
                 }
                 if (connect) {
-                    braille_canvas_line(&canvas, prev_x, prev_y, x, y);
+                    unsigned char seg = 0;
+                    if (prev_breach == BRAILLE_CELL_BREACH_CRIT ||
+                        breach == BRAILLE_CELL_BREACH_CRIT) {
+                        seg = BRAILLE_CELL_BREACH_CRIT;
+                    } else if (prev_breach == BRAILLE_CELL_BREACH_WARN ||
+                               breach == BRAILLE_CELL_BREACH_WARN) {
+                        seg = BRAILLE_CELL_BREACH_WARN;
+                    }
+                    canvas_line_tracked(&canvas, prev_x, prev_y, x, y,
+                                        cell_flags,
+                                        (unsigned char)(BRAILLE_CELL_DATA | seg));
                 } else {
                     braille_canvas_set(&canvas, x, y, 1);
+                    flags_set_cell(cell_flags, width_chars, x, y,
+                                   (unsigned char)(BRAILLE_CELL_DATA | breach));
                 }
                 prev_x = x;
                 prev_y = y;
                 prev_t = t;
+                prev_breach = breach;
                 prev_valid = 1;
             }
         }
@@ -308,4 +425,26 @@ int braille_chart_render_timed(const double *timestamps, const double *values,
     int rc = braille_canvas_render(&canvas, out, outsz);
     braille_canvas_free(&canvas);
     return rc;
+}
+
+int braille_chart_render_timed(const double *timestamps, const double *values,
+                               size_t n, double start_time, double end_time,
+                               double max_gap, int width_chars,
+                               int height_chars, char *out, size_t outsz) {
+    return render_timed_impl(timestamps, values, n, start_time, end_time,
+                             max_gap, 0, 0.0, 0, 0.0, width_chars, height_chars,
+                             out, outsz, NULL);
+}
+
+int braille_chart_render_timed_thresholds(const double *timestamps,
+                                          const double *values, size_t n,
+                                          double start_time, double end_time,
+                                          double max_gap, int has_warn,
+                                          double warn, int has_crit, double crit,
+                                          int width_chars, int height_chars,
+                                          char *out, size_t outsz,
+                                          unsigned char *cell_flags) {
+    return render_timed_impl(timestamps, values, n, start_time, end_time,
+                             max_gap, has_warn, warn, has_crit, crit,
+                             width_chars, height_chars, out, outsz, cell_flags);
 }

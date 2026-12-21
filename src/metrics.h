@@ -18,10 +18,18 @@ extern "C" {
 
 #define METRICS_MAX_MOUNTS 16
 #define METRICS_MAX_DISKS 16
-#define METRICS_MAX_SERVICES 128
+#define METRICS_MAX_SERVICES 512
+#define METRICS_MOUNT_KEY_MAX 4096
+
+/* Bitmask of collector groups updated in one sampling snapshot. */
+#define METRICS_UPDATE_FAST (1u << 0)
+#define METRICS_UPDATE_DISK_USAGE (1u << 1)
+#define METRICS_UPDATE_SERVICES (1u << 2)
+#define METRICS_UPDATE_GPU (1u << 3)
 
 typedef struct {
-    char mount[128];
+    char mount[128];       /* display label, truncated for narrow cells */
+    char mount_key[METRICS_MOUNT_KEY_MAX]; /* full unescaped identity key */
     char device[64];
     char fstype[32];
     double total_bytes;
@@ -64,6 +72,11 @@ typedef struct {
  */
 typedef struct {
     double timestamp; /* CLOCK_MONOTONIC seconds */
+    unsigned int updated; /* METRICS_UPDATE_* bitmask for this snapshot */
+    double fast_timestamp;
+    double disk_usage_timestamp;
+    double services_timestamp;
+    double gpu_timestamp;
 
     double cpu_util_pct;
     double mem_used_mb;
@@ -100,6 +113,9 @@ typedef struct {
 
 /* Initialize snapshot fields to NAN / zero counts (no fake values). */
 void metrics_snapshot_init(metrics_snapshot_t *snapshot);
+
+/* Mark all collector groups updated at snapshot->timestamp (test/legacy helper). */
+void metrics_snapshot_mark_all(metrics_snapshot_t *snapshot);
 
 /*
  * Fixed-capacity in-memory ring buffer for time-series charts.
@@ -203,7 +219,7 @@ typedef struct {
     metric_ring_t series[METRICS_SERIES_COUNT];
     metric_ring_t mount_use_pct[METRICS_MAX_MOUNTS];
     metric_ring_t mount_used_bytes[METRICS_MAX_MOUNTS];
-    char mount_names[METRICS_MAX_MOUNTS][128];
+    char mount_names[METRICS_MAX_MOUNTS][METRICS_MOUNT_KEY_MAX];
     metric_ring_t disk_series[METRICS_MAX_DISKS][METRICS_DISK_SERIES_COUNT];
     char disk_names[METRICS_MAX_DISKS][32];
     size_t capacity;
@@ -217,7 +233,7 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
 const metric_ring_t *metrics_store_series(const metrics_store_t *store,
                                           metrics_series_t id);
 const metric_ring_t *metrics_store_mount_series(const metrics_store_t *store,
-                                                const char *mount,
+                                                const char *mount_key,
                                                 int used_bytes);
 const metric_ring_t *metrics_store_disk_series(const metrics_store_t *store,
                                                const char *disk,

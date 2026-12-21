@@ -28,6 +28,12 @@
  * all text clipping/padding uses utf8_display_width so CJK columns align.
  */
 
+/* terminfo preflight declarations (libtinfo, linked via ncursesw). Including
+ * <term.h> would pollute identifiers like `lines` with macros. */
+extern int setupterm(const char *term, int fildes, int *errret);
+extern int del_curterm(void *oterm);
+extern void *cur_term;
+
 #define UI_COLOR_CYAN 1
 #define UI_COLOR_GREEN 2
 #define UI_COLOR_YELLOW 3
@@ -62,6 +68,7 @@ typedef struct {
     int has_threshold;
     double warn;
     double crit;
+    double gap_interval;
     int height;
 } chart_cell_t;
 
@@ -86,6 +93,8 @@ typedef struct {
     size_t chart_buf_cap;
     char *chart_text;
     size_t chart_text_cap;
+    unsigned char *chart_flags;
+    size_t chart_flags_cap;
     int colors;
 } ui_state_t;
 
@@ -241,6 +250,22 @@ static int value_pair(const chart_cell_t *cell) {
     return UI_COLOR_GREEN;
 }
 
+static int chart_flag_attr(const ui_state_t *st, unsigned char flags) {
+    if (flags & BRAILLE_CELL_BREACH_CRIT) {
+        return cp_attr(st, UI_COLOR_RED, A_BOLD);
+    }
+    if (flags & BRAILLE_CELL_BREACH_WARN) {
+        return cp_attr(st, UI_COLOR_YELLOW, A_BOLD);
+    }
+    if (flags & BRAILLE_CELL_CRIT_LINE) {
+        return cp_attr(st, UI_COLOR_RED, A_DIM);
+    }
+    if (flags & BRAILLE_CELL_WARN_LINE) {
+        return cp_attr(st, UI_COLOR_YELLOW, A_DIM);
+    }
+    return cp_attr(st, UI_COLOR_CYAN, 0);
+}
+
 static void draw_chart_cell(ui_state_t *st, const view_t *view, int vrow, int col,
                             int width, int height, const chart_cell_t *cell,
                             double window) {
@@ -275,8 +300,20 @@ static void draw_chart_cell(ui_state_t *st, const view_t *view, int vrow, int co
     }
     char max_s[32], min_s[32];
     if (finite_count > 0) {
-        format_axis_value(cell->fmt, max_v, max_s, sizeof(max_s));
-        format_axis_value(cell->fmt, min_v, min_s, sizeof(min_s));
+        double axis_max = max_v;
+        double axis_min = min_v;
+        if (cell->has_threshold) {
+            if (isfinite(cell->warn)) {
+                if (cell->warn > axis_max) axis_max = cell->warn;
+                if (cell->warn < axis_min) axis_min = cell->warn;
+            }
+            if (isfinite(cell->crit)) {
+                if (cell->crit > axis_max) axis_max = cell->crit;
+                if (cell->crit < axis_min) axis_min = cell->crit;
+            }
+        }
+        format_axis_value(cell->fmt, axis_max, max_s, sizeof(max_s));
+        format_axis_value(cell->fmt, axis_min, min_s, sizeof(min_s));
     } else {
         snprintf(max_s, sizeof(max_s), "--");
         snprintf(min_s, sizeof(min_s), "--");
@@ -313,28 +350,33 @@ static void draw_chart_cell(ui_state_t *st, const view_t *view, int vrow, int co
 
     size_t required = braille_chart_render_size(chart_w, chart_h);
     const char *canvas_out = NULL;
+    const unsigned char *cell_flags = NULL;
     if (required > 0 && st->chart_text && required <= st->chart_text_cap) {
-        double nominal = st->cfg.interval_seconds > 0
-                             ? (double)st->cfg.interval_seconds
-                             : 1.0;
-        if (st->cfg.services_seconds > 0 &&
-            (double)st->cfg.services_seconds < nominal) {
-            nominal = (double)st->cfg.services_seconds;
-        }
-        if (st->cfg.disk_usage_seconds > 0 &&
-            (double)st->cfg.disk_usage_seconds < nominal) {
-            nominal = (double)st->cfg.disk_usage_seconds;
-        }
-        double max_gap = nominal * 1.5;
+        double base_interval = cell->gap_interval > 0.0
+                                   ? cell->gap_interval
+                                   : (st->cfg.interval_seconds > 0
+                                          ? (double)st->cfg.interval_seconds
+                                          : 1.0);
+        double max_gap = base_interval * 1.5;
         if (max_gap < 1.0) max_gap = 1.0;
         double start_t = st->display_now - window;
         double end_t = st->display_now;
         const double *series = n > 0 ? vals : NULL;
         const double *series_ts = (n > 0 && ts) ? ts : NULL;
-        if (braille_chart_render_timed(series_ts, series, n, start_t, end_t,
-                                       max_gap, chart_w, chart_h,
-                                       st->chart_text,
-                                       st->chart_text_cap) == 0) {
+        size_t cells_needed = (size_t)chart_w * (size_t)chart_h;
+        int has_warn = cell->has_threshold && isfinite(cell->warn);
+        int has_crit = cell->has_threshold && isfinite(cell->crit);
+        if (cell->has_threshold && st->chart_flags &&
+            st->chart_flags_cap >= cells_needed &&
+            braille_chart_render_timed_thresholds(
+                series_ts, series, n, start_t, end_t, max_gap, has_warn,
+                cell->warn, has_crit, cell->crit, chart_w, chart_h,
+                st->chart_text, st->chart_text_cap, st->chart_flags) == 0) {
+            canvas_out = st->chart_text;
+            cell_flags = st->chart_flags;
+        } else if (braille_chart_render_timed(
+                       series_ts, series, n, start_t, end_t, max_gap, chart_w,
+                       chart_h, st->chart_text, st->chart_text_cap) == 0) {
             canvas_out = st->chart_text;
         }
     }
@@ -346,9 +388,31 @@ static void draw_chart_cell(ui_state_t *st, const view_t *view, int vrow, int co
         if (sr < 0) continue;
         size_t off = (size_t)r * (row_len + 1u);
         if (off + row_len > total_len) break;
-        attrset(cp_attr(st, UI_COLOR_CYAN, 0));
-        mvaddnstr(sr, chart_col, canvas_out + off, (int)row_len);
-        attrset(A_NORMAL);
+        if (cell_flags) {
+            int c = 0;
+            while (c < chart_w) {
+                unsigned char f = cell_flags[(size_t)r * (size_t)chart_w +
+                                             (size_t)c];
+                int attr = chart_flag_attr(st, f);
+                int end = c + 1;
+                while (end < chart_w &&
+                       chart_flag_attr(st, cell_flags[(size_t)r *
+                                                          (size_t)chart_w +
+                                                      (size_t)end]) == attr) {
+                    end++;
+                }
+                attrset(attr);
+                mvaddnstr(sr, chart_col + c,
+                          canvas_out + off + (size_t)c * 3u,
+                          (end - c) * 3);
+                attrset(A_NORMAL);
+                c = end;
+            }
+        } else {
+            attrset(cp_attr(st, UI_COLOR_CYAN, 0));
+            mvaddnstr(sr, chart_col, canvas_out + off, (int)row_len);
+            attrset(A_NORMAL);
+        }
     }
 }
 
@@ -381,6 +445,8 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
     chart_cell_t cells[UI_MAX_CELLS];
     char pub_label[192];
     char int_label[192];
+    int gpu_idx = -1;
+    int disk_usage_idx = -1;
     int n = 0;
     int cell_h = (LINES >= 28) ? 4 : 3;
     const metrics_snapshot_t *s = &st->snap;
@@ -388,46 +454,51 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
 
     set_cell(&cells[n++], "label.cpu", VF_PCT, s->cpu_util_pct,
              metrics_store_series(&st->store, METRICS_SERIES_CPU_PCT), cell_h,
-             1, rules[CONFIG_RULE_CPU].warn, rules[CONFIG_RULE_CPU].crit);
+             rules[CONFIG_RULE_CPU].enabled, rules[CONFIG_RULE_CPU].warn,
+             rules[CONFIG_RULE_CPU].crit);
     set_cell(&cells[n++], "label.mem_used", VF_MB, s->mem_used_mb,
              metrics_store_series(&st->store, METRICS_SERIES_MEM_USED_MB), cell_h,
              0, 0.0, 0.0);
     set_cell(&cells[n++], "label.mem_pct", VF_PCT, s->mem_util_pct,
              metrics_store_series(&st->store, METRICS_SERIES_MEM_PCT), cell_h,
-             1, rules[CONFIG_RULE_MEMORY].warn, rules[CONFIG_RULE_MEMORY].crit);
+             rules[CONFIG_RULE_MEMORY].enabled, rules[CONFIG_RULE_MEMORY].warn,
+             rules[CONFIG_RULE_MEMORY].crit);
     set_cell(&cells[n++], "label.swap_used", VF_MB, s->swap_used_mb,
              metrics_store_series(&st->store, METRICS_SERIES_SWAP_USED_MB), cell_h,
              0, 0.0, 0.0);
     set_cell(&cells[n++], "label.swap_pct", VF_PCT, s->swap_util_pct,
              metrics_store_series(&st->store, METRICS_SERIES_SWAP_PCT), cell_h,
-             1, rules[CONFIG_RULE_SWAP].warn, rules[CONFIG_RULE_SWAP].crit);
+             rules[CONFIG_RULE_SWAP].enabled, rules[CONFIG_RULE_SWAP].warn,
+             rules[CONFIG_RULE_SWAP].crit);
 
     if (s->gpu_present) {
+        gpu_idx = n;
         chart_cell_t *gc = &cells[n++];
         set_cell(gc, "label.gpu", VF_PCT, s->gpu_util_pct,
                  metrics_store_series(&st->store, METRICS_SERIES_GPU_UTIL_PCT),
                  cell_h, 0, 0.0, 0.0);
+        char util_s[32] = "--";
         char mem_s[96] = "--";
-        char temp_s[64] = "--";
+        char temp_s[32] = "--";
         char used_s[32], total_s[32];
+        if (isfinite(s->gpu_util_pct)) {
+            snprintf(util_s, sizeof(util_s), "%.0f%%", s->gpu_util_pct);
+        }
         if (isfinite(s->gpu_mem_used_mb) && isfinite(s->gpu_mem_total_mb)) {
             format_bytes(s->gpu_mem_used_mb * 1024.0 * 1024.0, used_s,
                          sizeof(used_s));
             format_bytes(s->gpu_mem_total_mb * 1024.0 * 1024.0, total_s,
                          sizeof(total_s));
-            snprintf(mem_s, sizeof(mem_s), "%s/%s", used_s, total_s);
+            snprintf(mem_s, sizeof(mem_s), "%.40s/%.40s", used_s, total_s);
         }
         if (isfinite(s->gpu_temp_c)) {
             snprintf(temp_s, sizeof(temp_s), "%.0fC", s->gpu_temp_c);
         }
-        if (isfinite(s->gpu_util_pct)) {
-            snprintf(gc->value, sizeof(gc->value), "%.0f%% %.40s %.20s",
-                     s->gpu_util_pct, mem_s, temp_s);
-        } else {
-            snprintf(gc->value, sizeof(gc->value), "%s",
-                     i18n_get("common.na"));
-        }
+        /* Each field is displayed independently; missing fields stay "--". */
+        snprintf(gc->value, sizeof(gc->value), "%.20s %.40s %.20s",
+                 util_s, mem_s, temp_s);
     } else {
+        gpu_idx = n;
         chart_cell_t *gc = &cells[n++];
         set_cell(gc, "label.gpu", VF_FLOAT1, NAN, NULL, 1, 0, 0.0, 0.0);
         snprintf(gc->value, sizeof(gc->value), "%s", i18n_get("label.gpu.none"));
@@ -452,11 +523,13 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
     /* Disk usage: text with used/total plus root usage chart. */
     {
         const metrics_disk_usage_t *du = pick_primary_mount(s);
+        disk_usage_idx = n;
         chart_cell_t *dc = &cells[n++];
         set_cell(dc, "label.disk.usage", VF_PCT, du ? du->use_pct : NAN,
-                 du ? metrics_store_mount_series(&st->store, du->mount, 0) : NULL,
-                 cell_h, 1, rules[CONFIG_RULE_DISK].warn,
-                 rules[CONFIG_RULE_DISK].crit);
+                 du ? metrics_store_mount_series(&st->store, du->mount_key, 0)
+                    : NULL,
+                 cell_h, rules[CONFIG_RULE_DISK].enabled,
+                 rules[CONFIG_RULE_DISK].warn, rules[CONFIG_RULE_DISK].crit);
         if (du && isfinite(du->use_pct)) {
             char used_s[32], total_s[32];
             format_bytes(du->used_bytes, used_s, sizeof(used_s));
@@ -476,14 +549,27 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
              cell_h, 0, 0.0, 0.0);
     set_cell(&cells[n++], "label.io.await", VF_MS, s->io_await_ms,
              metrics_store_series(&st->store, METRICS_SERIES_AWAIT_MS), cell_h,
-             1, rules[CONFIG_RULE_AWAIT].warn, rules[CONFIG_RULE_AWAIT].crit);
+             rules[CONFIG_RULE_AWAIT].enabled, rules[CONFIG_RULE_AWAIT].warn,
+             rules[CONFIG_RULE_AWAIT].crit);
     set_cell(&cells[n++], "label.io.svctm", VF_MS, s->io_svctm_ms,
              metrics_store_series(&st->store, METRICS_SERIES_SVCTM_MS), cell_h,
              0, 0.0, 0.0);
     set_cell(&cells[n++], "label.io.busy.overview", VF_PCT, s->io_busy_pct,
              metrics_store_series(&st->store, METRICS_SERIES_BUSY_PCT), cell_h,
-             1, rules[CONFIG_RULE_IO_BUSY].warn,
-             rules[CONFIG_RULE_IO_BUSY].crit);
+             rules[CONFIG_RULE_IO_BUSY].enabled,
+             rules[CONFIG_RULE_IO_BUSY].warn, rules[CONFIG_RULE_IO_BUSY].crit);
+
+    double fast_iv = st->cfg.interval_seconds > 0
+                         ? (double)st->cfg.interval_seconds
+                         : 1.0;
+    for (int i = 0; i < n; i++) cells[i].gap_interval = fast_iv;
+    if (gpu_idx >= 0) cells[gpu_idx].gap_interval = 2.0;
+    if (disk_usage_idx >= 0) {
+        cells[disk_usage_idx].gap_interval =
+            st->cfg.disk_usage_seconds > 0
+                ? (double)st->cfg.disk_usage_seconds
+                : 5.0;
+    }
 
     int content_h = view->bottom - view->top + 1;
     int cols = 2;
@@ -661,8 +747,8 @@ static void draw_disk_details(ui_state_t *st, view_t *view, double window) {
         set_cell(&cells[n++], "label.io.await", VF_MS, d->await_ms,
                  metrics_store_disk_series(&st->store, d->name,
                                            METRICS_DISK_SERIES_AWAIT),
-                 cell_h, 1, rules[CONFIG_RULE_AWAIT].warn,
-                 rules[CONFIG_RULE_AWAIT].crit);
+                 cell_h, rules[CONFIG_RULE_AWAIT].enabled,
+                 rules[CONFIG_RULE_AWAIT].warn, rules[CONFIG_RULE_AWAIT].crit);
         set_cell(&cells[n++], "label.io.svctm", VF_MS, d->svctm_ms,
                  metrics_store_disk_series(&st->store, d->name,
                                            METRICS_DISK_SERIES_SVCTM),
@@ -670,8 +756,8 @@ static void draw_disk_details(ui_state_t *st, view_t *view, double window) {
         set_cell(&cells[n++], "label.io.busy", VF_PCT, d->busy_pct,
                  metrics_store_disk_series(&st->store, d->name,
                                            METRICS_DISK_SERIES_BUSY),
-                 cell_h, 1, rules[CONFIG_RULE_IO_BUSY].warn,
-                 rules[CONFIG_RULE_IO_BUSY].crit);
+                 cell_h, rules[CONFIG_RULE_IO_BUSY].enabled,
+                 rules[CONFIG_RULE_IO_BUSY].warn, rules[CONFIG_RULE_IO_BUSY].crit);
         for (int r = 0; r < rows_per_disk; r++) {
             for (int c = 0; c < cols; c++) {
                 int idx = r * cols + c;
@@ -877,6 +963,32 @@ static int draw_wrapped_screen(int row, int col, int width, const char *text,
     return drawn;
 }
 
+static void format_i18n_1(const char *key, const char *arg, char *out,
+                          size_t outsz) {
+    if (!out || outsz == 0) return;
+    const char *fmt = i18n_get(key);
+    const char *mark = strstr(fmt, "%s");
+    if (!mark) {
+        snprintf(out, outsz, "%.*s", (int)(outsz - 1), fmt);
+        return;
+    }
+    size_t pre = (size_t)(mark - fmt);
+    if (pre >= outsz) pre = outsz - 1;
+    memcpy(out, fmt, pre);
+    size_t pos = pre;
+    const char *a = arg ? arg : "";
+    size_t alen = strlen(a);
+    if (pos + alen >= outsz) alen = outsz - 1 - pos;
+    memcpy(out + pos, a, alen);
+    pos += alen;
+    const char *tail = mark + 2;
+    size_t tlen = strlen(tail);
+    if (pos + tlen >= outsz) tlen = outsz - 1 - pos;
+    memcpy(out + pos, tail, tlen);
+    pos += tlen;
+    out[pos] = '\0';
+}
+
 static void draw_help(ui_state_t *st) {
     static const char *const k_hint_keys[] = {
         "help.key.page", "help.key.window", "help.key.scroll", "help.key.lang",
@@ -891,8 +1003,14 @@ static void draw_help(ui_state_t *st) {
     int text_w = box_w - 4;
     if (text_w < 1) return;
 
-    const char *texts[16];
-    int attrs[16];
+    char pub_list[CONFIG_STR_MAX + 128];
+    char int_list[CONFIG_STR_MAX + 128];
+    format_i18n_1("help.net.public_list", st->cfg.public_interfaces, pub_list,
+                  sizeof(pub_list));
+    format_i18n_1("help.net.internal_list", st->cfg.internal_interfaces,
+                  int_list, sizeof(int_list));
+    const char *texts[24];
+    int attrs[24];
     int entry_count = 0;
     texts[entry_count] = i18n_get("help.title");
     attrs[entry_count++] = cp_attr(st, UI_COLOR_CYAN, A_BOLD);
@@ -903,6 +1021,10 @@ static void draw_help(ui_state_t *st) {
     texts[entry_count] = i18n_get("help.source");
     attrs[entry_count++] = A_DIM;
     texts[entry_count] = i18n_get("help.net.note");
+    attrs[entry_count++] = A_DIM;
+    texts[entry_count] = pub_list;
+    attrs[entry_count++] = A_DIM;
+    texts[entry_count] = int_list;
     attrs[entry_count++] = A_DIM;
     texts[entry_count] = i18n_get("help.disk.note");
     attrs[entry_count++] = A_DIM;
@@ -997,11 +1119,22 @@ static void ensure_chart_text(ui_state_t *st, int cols, int lines) {
     if (lines < 2) lines = 2;
     size_t need = braille_chart_render_size(cols, lines);
     if (need == 0) need = 64;
-    if (need <= st->chart_text_cap) return;
-    char *buf = (char *)realloc(st->chart_text, need);
-    if (!buf) return;
-    st->chart_text = buf;
-    st->chart_text_cap = need;
+    if (need > st->chart_text_cap) {
+        char *buf = (char *)realloc(st->chart_text, need);
+        if (buf) {
+            st->chart_text = buf;
+            st->chart_text_cap = need;
+        }
+    }
+    size_t need_cells = (size_t)cols * (size_t)lines;
+    if (need_cells > st->chart_flags_cap) {
+        unsigned char *flags =
+            (unsigned char *)realloc(st->chart_flags, need_cells);
+        if (flags) {
+            st->chart_flags = flags;
+            st->chart_flags_cap = need_cells;
+        }
+    }
 }
 
 static void init_windows(ui_state_t *st) {
@@ -1042,6 +1175,7 @@ static void free_ui_state(ui_state_t *st) {
     free(st->chart_buf);
     free(st->chart_ts);
     free(st->chart_text);
+    free(st->chart_flags);
     free(st);
 }
 
@@ -1112,6 +1246,17 @@ int ui_run(const config_t *cfg) {
     sigaction(SIGTERM, &sa, &old_term);
     g_ui_stop = 0;
 
+    /* Preflight terminfo with setupterm/del_curterm: unlike a failed
+     * newterm(), this fails cleanly without ncurses internal leaks. */
+    int term_err = 0;
+    if (setupterm(term, STDOUT_FILENO, &term_err) != OK) {
+        sigaction(SIGINT, &old_int, NULL);
+        sigaction(SIGTERM, &old_term, NULL);
+        print_i18n_1("error.terminfo", term);
+        free_ui_state(st);
+        return MTRTOOL_ERR_TERM;
+    }
+    if (cur_term) (void)del_curterm(cur_term);
     SCREEN *screen = newterm(NULL, stdout, stdin);
     if (!screen) {
         sigaction(SIGINT, &old_int, NULL);
@@ -1148,10 +1293,16 @@ int ui_run(const config_t *cfg) {
             metrics_snapshot_t snap;
             if (collectors_ctx_collect_at(st->collectors, now, &snap, errbuf,
                                           sizeof(errbuf)) == MTRTOOL_OK) {
+                int changed = (snap.updated != 0) || !st->have_samples;
                 st->snap = snap;
-                st->display_now = now;
-                st->have_samples = 1;
-                metrics_store_push(&st->store, &snap);
+                if (changed) {
+                    st->display_now = now;
+                    st->have_samples = 1;
+                    if (snap.updated != 0) {
+                        metrics_store_push(&st->store, &snap);
+                    }
+                    dirty = 1;
+                }
             }
             next_sample = collectors_ctx_next_due(st->collectors);
             if (!isfinite(next_sample) || next_sample <= now) {

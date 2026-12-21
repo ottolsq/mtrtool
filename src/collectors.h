@@ -50,6 +50,23 @@ void collectors_ctx_destroy(collectors_ctx_t *ctx);
 void collectors_ctx_set_paths(collectors_ctx_t *ctx, const collectors_paths_t *paths);
 void collectors_ctx_reset(collectors_ctx_t *ctx);
 
+/* Optional monotonic clock override for tests (NULL resets to CLOCK_MONOTONIC). */
+typedef double (*collectors_clock_fn)(void *userdata);
+void collectors_ctx_set_clock(collectors_ctx_t *ctx, collectors_clock_fn fn,
+                              void *userdata);
+
+/*
+ * Pure disk-usage math: total keeps physical size, used = (blocks - bfree) *
+ * frsize, use_pct = used / (used + bavail * frsize) * 100 (df-compatible),
+ * matching "used + f_bavail" denominator; returns NAN for a zero denominator.
+ */
+void collectors_disk_usage_math(unsigned long long blocks,
+                                unsigned long long bfree,
+                                unsigned long long bavail,
+                                unsigned long long frsize,
+                                double *total_bytes, double *used_bytes,
+                                double *avail_bytes, double *use_pct);
+
 /*
  * Run all due collectors at the supplied monotonic timestamp (seconds) and
  * write a snapshot. Collector intervals come from cfg (CPU/memory/network/

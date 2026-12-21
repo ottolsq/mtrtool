@@ -1,0 +1,13 @@
+nfs:/export / nfs rw,vers=4 0 0
+/dev/vda2 / ext4 rw,relatime 0 0
+nfs4:/export /mnt/nfs4 nfs4 rw 0 0
+//server/share /mnt/cifs cifs rw 0 0
+//server/share /mnt/smb3 smb3 rw 0 0
+sshfs#user@host:/ /mnt/ssh fuse.sshfs rw 0 0
+user@host:/ /mnt/sshnative sshfs rw 0 0
+ceph /mnt/ceph ceph rw 0 0
+server:/vol /mnt/gluster glusterfs rw 0 0
+none /mnt/9p 9p rw 0 0
+afs:/cell /mnt/afs afs rw 0 0
+davs://host/ /mnt/dav davfs rw 0 0
+portal /mnt/portal fuse.portal rw 0 0
