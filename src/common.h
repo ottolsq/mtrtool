@@ -7,7 +7,7 @@
  * Architecture reference: docs/architecture.md (section 5 module layout).
  */
 
-#define MTRTOOL_VERSION "0.1.0"
+#define MTRTOOL_VERSION "0.2.0"
 
 /* Shared status codes. Negative values indicate errors. */
 typedef enum {
@@ -16,7 +16,10 @@ typedef enum {
     MTRTOOL_ERR_NOT_IMPLEMENTED = -2,
     MTRTOOL_ERR_IO = -3,
     MTRTOOL_ERR_PARSE = -4,
-    MTRTOOL_ERR_NOMEM = -5
+    MTRTOOL_ERR_NOMEM = -5,
+    MTRTOOL_ERR_NO_TTY = -6,
+    MTRTOOL_ERR_LOCALE = -7,
+    MTRTOOL_ERR_TERM = -8
 } mtrtool_status_t;
 
 /* Human-readable English description for diagnostics and stub messages. */

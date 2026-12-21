@@ -12,37 +12,119 @@ extern "C" {
 #endif
 
 /*
- * Collector API (v0.1 skeleton: documented stubs).
+ * Collector API (v0.2: direct /proc, /sys, statvfs and cgroup v2 reads).
  *
  * Architecture reference: docs/architecture.md sections 4 and 6.
- * Every function currently returns MTRTOOL_ERR_NOT_IMPLEMENTED and does not
- * fabricate metric values. Full /proc, /sys, statvfs and cgroup v2 collection
- * lands in v0.2.
+ * No subprocesses are spawned on the sampling hot path. The only subprocess
+ * is nvidia-smi, queried at 2 s intervals and only when an NVIDIA GPU is
+ * detected (/dev/nvidia* plus an executable nvidia-smi).
+ *
+ * Missing, unreadable or malformed data degrades to NAN ("--" in the UI) and
+ * never fabricates zero values.
  */
 
-/* /proc/stat first "cpu" line -> CPU utilization percent. TODO section 6. */
-int collectors_cpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
+#define COLLECTORS_PATH_MAX 512
 
-/* /proc/meminfo -> memory and Swap used MB and percent. TODO section 6. */
-int collectors_memory_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
+/* Overridable input paths; mainly for unit tests with fixtures. */
+typedef struct {
+    char proc_stat[COLLECTORS_PATH_MAX];
+    char proc_meminfo[COLLECTORS_PATH_MAX];
+    char proc_net_dev[COLLECTORS_PATH_MAX];
+    char proc_diskstats[COLLECTORS_PATH_MAX];
+    char proc_mounts[COLLECTORS_PATH_MAX];
+    char sys_block_root[COLLECTORS_PATH_MAX];
+    char cgroup_root[COLLECTORS_PATH_MAX];
+    char dev_root[COLLECTORS_PATH_MAX];
+    char sys_drm_root[COLLECTORS_PATH_MAX];
+    char nvidia_smi_path[COLLECTORS_PATH_MAX];
+    char mount_probe_helper[COLLECTORS_PATH_MAX]; /* default /proc/self/exe */
+} collectors_paths_t;
 
-/* /proc/net/dev configured interfaces -> public/internal TX Mbps. TODO section 6. */
-int collectors_network_sample(const config_t *cfg, metrics_snapshot_t *out,
+/* Fill paths with the real system locations (/proc, /sys, ...). */
+void collectors_paths_default(collectors_paths_t *paths);
+
+/* Stateful collector context (baselines, schedules, path overrides). */
+typedef struct collectors_ctx collectors_ctx_t;
+
+collectors_ctx_t *collectors_ctx_create(const config_t *cfg);
+void collectors_ctx_destroy(collectors_ctx_t *ctx);
+void collectors_ctx_set_paths(collectors_ctx_t *ctx, const collectors_paths_t *paths);
+void collectors_ctx_reset(collectors_ctx_t *ctx);
+
+/* Optional monotonic clock override for tests (NULL resets to CLOCK_MONOTONIC). */
+typedef double (*collectors_clock_fn)(void *userdata);
+void collectors_ctx_set_clock(collectors_ctx_t *ctx, collectors_clock_fn fn,
+                              void *userdata);
+
+/*
+ * Internal mount-probe helper entry point: invoked via fork/exec of
+ * `<exe> --mount-probe-helper <mount_path> <fstype> <device>` so
+ * stat()/statvfs()/statfs() path probing happens in a separate child process.
+ * The parent never joins/waits blocking; timeout/cancel sends SIGKILL and
+ * reaps with waitpid(WNOHANG). A child stuck in uninterruptible kernel wait
+ * therefore cannot keep the TUI process or shell prompt alive.
+ */
+int collectors_mount_probe_helper_main(int argc, char **argv);
+/*
+ * Nonblocking background work helpers for the UI:
+ *  - collectors_ctx_poll_async(): poll/reap in-flight NVIDIA child queries and
+ *    apply timeout cancellation without sampling or publishing rings; returns
+ *    1 when a GPU result/timeout was captured (published on resume).
+ *  - collectors_ctx_has_async_work(): 1 while an NVIDIA query or deferred
+ *    child reap is still pending (so the paused UI can keep polling).
+ */
+int collectors_ctx_poll_async(collectors_ctx_t *ctx);
+int collectors_ctx_has_async_work(const collectors_ctx_t *ctx);
+
+/*
+ * Pure disk-usage math: total keeps physical size, used = (blocks - bfree) *
+ * frsize, use_pct = used / (used + bavail * frsize) * 100 (df-compatible),
+ * matching "used + f_bavail" denominator; returns NAN for a zero denominator.
+ */
+void collectors_disk_usage_math(unsigned long long blocks,
+                                unsigned long long bfree,
+                                unsigned long long bavail,
+                                unsigned long long frsize,
+                                double *total_bytes, double *used_bytes,
+                                double *avail_bytes, double *use_pct);
+
+/*
+ * Run all due collectors at the supplied monotonic timestamp (seconds) and
+ * write a snapshot. Collector intervals come from cfg (CPU/memory/network/
+ * disk IO = interval_seconds, disk usage = disk_usage_seconds, services =
+ * services_seconds, GPU = 2 s when present).
+ */
+int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
+                              metrics_snapshot_t *out,
                               char *errbuf, size_t errbuf_sz);
 
-/* /proc/diskstats whole disks -> read/write KB/s, await, svctm, busy %. TODO section 6. */
+/* Same as collectors_ctx_collect_at using CLOCK_MONOTONIC. */
+int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
+                           char *errbuf, size_t errbuf_sz);
+
+/*
+ * Earliest monotonic deadline among all collectors in ctx (including slower
+ * disk-usage / services / GPU schedules), or 0 when nothing is scheduled yet.
+ * Used by the TUI to wake at the earliest due collector rather than only on
+ * interval_seconds ticks.
+ */
+double collectors_ctx_next_due(const collectors_ctx_t *ctx);
+
+/* Current CLOCK_MONOTONIC time in seconds. */
+double collectors_monotonic_now(void);
+
+/*
+ * Legacy single-sample entry points (v0.1 API kept for compatibility).
+ * They use a process-wide default context and the real monotonic clock.
+ */
+int collectors_cpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
+int collectors_memory_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
+int collectors_network_sample(const config_t *cfg, metrics_snapshot_t *out,
+                              char *errbuf, size_t errbuf_sz);
 int collectors_disk_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-
-/* statvfs real mounted filesystems -> usage bytes and percent. TODO section 6. */
 int collectors_disk_usage_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-
-/* cgroup v2 + systemd/Docker scopes -> service resource table. TODO section 6. */
 int collectors_services_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-
-/* Optional GPU detection/collection; no subprocess when no GPU is present. TODO sections 4 and 6. */
 int collectors_gpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-
-/* Run all due collectors for one sampling tick. TODO section 4 event loop. */
 int collectors_collect(const config_t *cfg, metrics_snapshot_t *out,
                        char *errbuf, size_t errbuf_sz);
 

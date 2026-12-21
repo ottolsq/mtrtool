@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 
 #include "alerts.h"
+#include "collectors.h"
 #include "common.h"
 #include "config.h"
 #include "feishu.h"
@@ -121,6 +122,9 @@ static int load_config_for_run(const char *explicit_path, config_t *cfg,
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--mount-probe-helper") == 0) {
+        return collectors_mount_probe_helper_main(argc, argv);
+    }
     setlocale(LC_ALL, "");
     i18n_set_lang(I18N_LANG_ZH);
     prescan_language(argc, argv);
@@ -250,6 +254,12 @@ int main(int argc, char **argv) {
         print_i18n_1(stderr, "stub.not_implemented", command);
         config_free(&cfg);
         return 2;
+    }
+    if (rc == MTRTOOL_ERR_NO_TTY || rc == MTRTOOL_ERR_LOCALE ||
+        rc == MTRTOOL_ERR_TERM) {
+        /* ui_run already printed the localized environment diagnostic. */
+        config_free(&cfg);
+        return 1;
     }
     if (rc != MTRTOOL_OK) {
         print_i18n_1(stderr, "error.runtime",

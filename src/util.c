@@ -1,5 +1,8 @@
 #include "util.h"
 
+#include <ctype.h>
+#include <langinfo.h>
+#include <locale.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,13 +18,19 @@ const char *mtrtool_status_str(mtrtool_status_t status) {
     case MTRTOOL_ERR_INVALID_ARG:
         return "invalid argument";
     case MTRTOOL_ERR_NOT_IMPLEMENTED:
-        return "not implemented in v0.1 skeleton";
+        return "not implemented";
     case MTRTOOL_ERR_IO:
         return "I/O error";
     case MTRTOOL_ERR_PARSE:
         return "parse error";
     case MTRTOOL_ERR_NOMEM:
         return "out of memory";
+    case MTRTOOL_ERR_NO_TTY:
+        return "interactive terminal required";
+    case MTRTOOL_ERR_LOCALE:
+        return "UTF-8 locale required";
+    case MTRTOOL_ERR_TERM:
+        return "terminal type unavailable";
     }
     return "unknown error";
 }
@@ -106,6 +115,44 @@ size_t utf8_display_width(const char *s) {
     return utf8_display_width_n(s, strlen(s));
 }
 
+size_t utf8_truncate_to_width(const char *src, size_t max_cols,
+                              char *out, size_t outsz) {
+    if (!out || outsz == 0) return 0;
+    out[0] = '\0';
+    if (!src) return 0;
+    const unsigned char *p = (const unsigned char *)src;
+    size_t remaining = strlen(src);
+    size_t width = 0;
+    size_t written = 0;
+    while (remaining > 0 && p[0] != '\0') {
+        uint32_t cp = 0;
+        size_t used = 0;
+        size_t char_width = 1;
+        if (decode_utf8(p, remaining, &cp, &used)) {
+            int w = wcwidth((wchar_t)cp);
+            if (w > 0) {
+                char_width = (size_t)w;
+            } else if (w < 0) {
+                char_width = 1;
+            } else {
+                char_width = 0;
+            }
+        } else {
+            used = 1;
+            char_width = 1;
+        }
+        if (width + char_width > max_cols) break;
+        if (written + used + 1 > outsz) break;
+        memcpy(out + written, p, used);
+        written += used;
+        width += char_width;
+        p += used;
+        remaining -= used;
+    }
+    out[written] = '\0';
+    return written;
+}
+
 static void format_scaled(double value, char *out, size_t outsz,
                           const char *suffix) {
     if (!out || outsz == 0) return;
@@ -146,4 +193,46 @@ void format_ms(double ms, char *out, size_t outsz) {
         return;
     }
     snprintf(out, outsz, "%.2f ms", ms);
+}
+
+static int codeset_is_utf8(const char *codeset) {
+    if (!codeset) return 0;
+    char compact[16];
+    size_t n = 0;
+    for (const char *p = codeset; *p && n + 1 < sizeof(compact); p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '-' || c == '_' || c == ' ') continue;
+        compact[n++] = (char)tolower(c);
+    }
+    compact[n] = '\0';
+    return strcmp(compact, "utf8") == 0;
+}
+
+int util_locale_is_utf8(void) {
+    return codeset_is_utf8(nl_langinfo(CODESET));
+}
+
+int util_locale_ensure_utf8_candidates(const char *const *candidates,
+                                       size_t count) {
+    if (!util_locale_is_utf8()) {
+        (void)setlocale(LC_CTYPE, "");
+    }
+    if (util_locale_is_utf8()) return 0;
+    if (!candidates) return -1;
+    for (size_t i = 0; i < count; i++) {
+        if (!candidates[i] || candidates[i][0] == '\0') continue;
+        if (setlocale(LC_CTYPE, candidates[i]) != NULL &&
+            util_locale_is_utf8()) {
+            return 0;
+        }
+    }
+    return util_locale_is_utf8() ? 0 : -1;
+}
+
+int util_locale_ensure_utf8(void) {
+    static const char *const k_candidates[] = {
+        "C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"
+    };
+    return util_locale_ensure_utf8_candidates(
+        k_candidates, sizeof(k_candidates) / sizeof(k_candidates[0]));
 }

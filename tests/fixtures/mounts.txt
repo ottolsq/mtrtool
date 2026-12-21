@@ -1,0 +1,5 @@
+/dev/vda2 / ext4 rw,relatime 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev 0 0
+overlay /var/lib/docker/overlay2/abc overlay rw 0 0
+proc /proc proc rw 0 0
+devpts /dev/pts devpts rw 0 0
