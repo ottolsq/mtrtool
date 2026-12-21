@@ -18,7 +18,9 @@ extern "C" {
 
 #define METRICS_MAX_MOUNTS 16
 #define METRICS_MAX_DISKS 16
-#define METRICS_MAX_SERVICES 512
+#define METRICS_SERVICE_TOP_K 512
+/* Snapshot keeps the deduplicated union of top-K by CPU, Memory and IO. */
+#define METRICS_MAX_SERVICES (3 * METRICS_SERVICE_TOP_K)
 #define METRICS_MOUNT_KEY_MAX 4096
 
 /* Bitmask of collector groups updated in one sampling snapshot. */
@@ -32,6 +34,7 @@ typedef struct {
     char mount_key[METRICS_MOUNT_KEY_MAX]; /* full unescaped identity key */
     char device[64];
     char fstype[32];
+    int stale; /* 1: probe failed/timed out/rejected; numeric fields are NAN */
     double total_bytes;
     double used_bytes;
     double avail_bytes;
@@ -259,6 +262,10 @@ typedef enum {
     METRICS_SORT_NAME
 } metrics_sort_mode_t;
 
+/* True when a should sort before b in mode (finite before non-finite, desc,
+ * then display name ascending). */
+int metrics_service_less(const metrics_service_t *a, const metrics_service_t *b,
+                         metrics_sort_mode_t mode);
 void metrics_sort_services(metrics_service_t *services, size_t count,
                            metrics_sort_mode_t mode);
 

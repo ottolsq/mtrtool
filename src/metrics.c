@@ -523,8 +523,9 @@ static double service_sort_key(const metrics_service_t *s,
     }
 }
 
-static int service_less(const metrics_service_t *a, const metrics_service_t *b,
-                        metrics_sort_mode_t mode) {
+int metrics_service_less(const metrics_service_t *a,
+                         const metrics_service_t *b,
+                         metrics_sort_mode_t mode) {
     if (mode == METRICS_SORT_NAME) {
         return strcmp(a->name, b->name) < 0;
     }
@@ -537,16 +538,19 @@ static int service_less(const metrics_service_t *a, const metrics_service_t *b,
     return strcmp(a->name, b->name) < 0;
 }
 
+static _Thread_local metrics_sort_mode_t g_service_sort_mode;
+
+static int service_qsort_cmp(const void *pa, const void *pb) {
+    const metrics_service_t *a = (const metrics_service_t *)pa;
+    const metrics_service_t *b = (const metrics_service_t *)pb;
+    if (metrics_service_less(a, b, g_service_sort_mode)) return -1;
+    if (metrics_service_less(b, a, g_service_sort_mode)) return 1;
+    return 0;
+}
+
 void metrics_sort_services(metrics_service_t *services, size_t count,
                            metrics_sort_mode_t mode) {
     if (!services || count < 2) return;
-    for (size_t i = 1; i < count; i++) {
-        metrics_service_t key = services[i];
-        size_t j = i;
-        while (j > 0 && service_less(&key, &services[j - 1], mode)) {
-            services[j] = services[j - 1];
-            j--;
-        }
-        services[j] = key;
-    }
+    g_service_sort_mode = mode;
+    qsort(services, count, sizeof(*services), service_qsort_cmp);
 }

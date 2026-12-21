@@ -152,6 +152,7 @@ static const i18n_entry_t k_entries[] = {
     {"disk.empty", "暂无磁盘 IO 数据", "No disk IO data available"},
     {"disk.label", "磁盘", "Disk"},
     {"mount.empty", "暂无挂载点数据", "No mount data available"},
+    {"mount.stale", "陈旧", "stale"},
     {"mount.header", "挂载点使用情况", "Mount Usage"},
     {"chart.no_data", "无数据", "No data"},
     {"screen.too_small", "终端窗口过小", "Terminal too small"}

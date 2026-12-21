@@ -28,6 +28,13 @@ int ui_run(const config_t *cfg);
 void ui_format_gpu_memory(double used_mb, double total_mb, char *out,
                           size_t outsz);
 
+/* Classify a Braille chart cell for coloring:
+ * 0 normal/data, 1 warn breach, 2 crit breach, 3 warn ref-line only,
+ * 4 crit ref-line only. Reference lines are neutral/dim; normal data cells
+ * stay normal even when a reference line shares the same Braille cell, and
+ * alert colors are reserved for cells containing actual breach samples. */
+int ui_chart_cell_class(unsigned char flags);
+
 #ifdef __cplusplus
 }
 #endif

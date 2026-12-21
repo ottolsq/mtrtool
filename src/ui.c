@@ -268,20 +268,32 @@ static int value_pair(const chart_cell_t *cell) {
     return UI_COLOR_GREEN;
 }
 
+int ui_chart_cell_class(unsigned char flags) {
+    if (flags & BRAILLE_CELL_BREACH_CRIT) return 2;
+    if (flags & BRAILLE_CELL_BREACH_WARN) return 1;
+    /* Normal data wins over reference lines sharing the cell: a threshold
+     * line must never recolor a non-breaching sample. */
+    if (flags & BRAILLE_CELL_DATA) return 0;
+    if (flags & BRAILLE_CELL_CRIT_LINE) return 4;
+    if (flags & BRAILLE_CELL_WARN_LINE) return 3;
+    return 0;
+}
+
 static int chart_flag_attr(const ui_state_t *st, unsigned char flags) {
-    if (flags & BRAILLE_CELL_BREACH_CRIT) {
+    switch (ui_chart_cell_class(flags)) {
+    case 2:
         return cp_attr(st, UI_COLOR_RED, A_BOLD);
-    }
-    if (flags & BRAILLE_CELL_BREACH_WARN) {
+    case 1:
         return cp_attr(st, UI_COLOR_YELLOW, A_BOLD);
+    case 4:
+    case 3:
+        /* Reference lines are neutral/dim; only actual breach data cells use
+         * alert red/yellow. */
+        return cp_attr(st, UI_COLOR_MAGENTA, A_DIM);
+    case 0:
+    default:
+        return cp_attr(st, UI_COLOR_CYAN, 0);
     }
-    if (flags & BRAILLE_CELL_CRIT_LINE) {
-        return cp_attr(st, UI_COLOR_RED, A_DIM);
-    }
-    if (flags & BRAILLE_CELL_WARN_LINE) {
-        return cp_attr(st, UI_COLOR_YELLOW, A_DIM);
-    }
-    return cp_attr(st, UI_COLOR_CYAN, 0);
 }
 
 static void draw_chart_cell(ui_state_t *st, const view_t *view, int vrow, int col,
@@ -542,7 +554,10 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
                     : NULL,
                  cell_h, rules[CONFIG_RULE_DISK].enabled,
                  rules[CONFIG_RULE_DISK].warn, rules[CONFIG_RULE_DISK].crit);
-        if (du && isfinite(du->use_pct)) {
+        if (du && du->stale) {
+            snprintf(dc->value, sizeof(dc->value), "%s [%s]",
+                     i18n_get("common.na"), i18n_get("mount.stale"));
+        } else if (du && isfinite(du->use_pct)) {
             char used_s[32], total_s[32];
             format_bytes(du->used_bytes, used_s, sizeof(used_s));
             format_bytes(du->total_bytes, total_s, sizeof(total_s));
@@ -802,9 +817,14 @@ static void draw_disk_details(ui_state_t *st, view_t *view, double window) {
         } else {
             snprintf(pct_s, sizeof(pct_s), "%s", i18n_get("common.na"));
         }
-        char prefix[384];
-        snprintf(prefix, sizeof(prefix), "%.24s %.10s %s / %s  %s ",
-                 u->mount, u->fstype, used_s, total_s, pct_s);
+        char stale_tag[40] = "";
+        if (u->stale) {
+            snprintf(stale_tag, sizeof(stale_tag), " [%s]",
+                     i18n_get("mount.stale"));
+        }
+        char prefix[448];
+        snprintf(prefix, sizeof(prefix), "%.24s %.10s %s / %s  %s%s ",
+                 u->mount, u->fstype, used_s, total_s, pct_s, stale_tag);
         int prefix_w = (int)utf8_display_width(prefix);
         int bar_w = COLS > 70 ? 16 : 8;
         int rem = COLS - prefix_w - 2;
@@ -828,14 +848,17 @@ static void draw_disk_details(ui_state_t *st, view_t *view, double window) {
             }
             bar[p++] = ']';
             bar[p] = '\0';
-            snprintf(line, sizeof(line), "%.24s %.10s %s / %s  %s %s",
-                     u->mount, u->fstype, used_s, total_s, pct_s, bar);
+            snprintf(line, sizeof(line), "%.24s %.10s %s / %s  %s%s %s",
+                     u->mount, u->fstype, used_s, total_s, pct_s, stale_tag,
+                     bar);
         } else {
-            snprintf(line, sizeof(line), "%.24s %.10s %s / %s  %s",
-                     u->mount, u->fstype, used_s, total_s, pct_s);
+            snprintf(line, sizeof(line), "%.24s %.10s %s / %s  %s%s",
+                     u->mount, u->fstype, used_s, total_s, pct_s, stale_tag);
         }
         int attr = cp_attr(st, UI_COLOR_CYAN, A_NORMAL);
-        if (rules[CONFIG_RULE_DISK].enabled && isfinite(u->use_pct)) {
+        if (u->stale) {
+            attr = cp_attr(st, UI_COLOR_YELLOW, A_NORMAL);
+        } else if (rules[CONFIG_RULE_DISK].enabled && isfinite(u->use_pct)) {
             if (u->use_pct >= rules[CONFIG_RULE_DISK].crit) {
                 attr = cp_attr(st, UI_COLOR_RED, A_BOLD);
             } else if (u->use_pct >= rules[CONFIG_RULE_DISK].warn) {

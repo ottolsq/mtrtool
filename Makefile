@@ -1,5 +1,5 @@
 CC ?= gcc
-CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -pthread -Isrc
+CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc
 LDLIBS = -lncursesw -lcrypto -lm
 
 # Use AddressSanitizer + UndefinedBehaviorSanitizer for unit tests when the

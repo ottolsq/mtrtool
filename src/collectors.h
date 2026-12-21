@@ -37,6 +37,7 @@ typedef struct {
     char dev_root[COLLECTORS_PATH_MAX];
     char sys_drm_root[COLLECTORS_PATH_MAX];
     char nvidia_smi_path[COLLECTORS_PATH_MAX];
+    char mount_probe_helper[COLLECTORS_PATH_MAX]; /* default /proc/self/exe */
 } collectors_paths_t;
 
 /* Fill paths with the real system locations (/proc, /sys, ...). */
@@ -56,26 +57,14 @@ void collectors_ctx_set_clock(collectors_ctx_t *ctx, collectors_clock_fn fn,
                               void *userdata);
 
 /*
- * Mount probe hook: returns 1 and fills *out when the mount path probe
- * succeeds. The default implementation performs stat()/statvfs(); it runs on
- * a detached background probe thread so a hung NFS/FUSE overmount can never
- * block the collector/UI event loop. Tests may inject a custom probe (e.g. a
- * never-returning hook) with collectors_ctx_set_mount_probe().
+ * Internal mount-probe helper entry point: invoked via fork/exec of
+ * `<exe> --mount-probe-helper <mount_path> <fstype> <device>` so
+ * stat()/statvfs()/statfs() path probing happens in a separate child process.
+ * The parent never joins/waits blocking; timeout/cancel sends SIGKILL and
+ * reaps with waitpid(WNOHANG). A child stuck in uninterruptible kernel wait
+ * therefore cannot keep the TUI process or shell prompt alive.
  */
-typedef struct {
-    unsigned long long dev;
-    unsigned long long blocks;
-    unsigned long long bfree;
-    unsigned long long bavail;
-    unsigned long long frsize;
-} collectors_mount_probe_result_t;
-typedef int (*collectors_mount_probe_fn)(const char *mount_path,
-                                         collectors_mount_probe_result_t *out,
-                                         void *userdata);
-void collectors_ctx_set_mount_probe(collectors_ctx_t *ctx,
-                                    collectors_mount_probe_fn fn,
-                                    void *userdata);
-
+int collectors_mount_probe_helper_main(int argc, char **argv);
 /*
  * Nonblocking background work helpers for the UI:
  *  - collectors_ctx_poll_async(): poll/reap in-flight NVIDIA child queries and

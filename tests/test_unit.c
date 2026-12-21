@@ -204,12 +204,37 @@ static int test_collect_at(collectors_ctx_t *ctx, double now,
 static int wait_disk_usage_update(collectors_ctx_t *ctx, double now,
                                   metrics_snapshot_t *snap, char *err,
                                   size_t errsz) {
-    for (int i = 0; i < 400; i++) {
+    for (int i = 0; i < 800; i++) {
         if (snap->updated & METRICS_UPDATE_DISK_USAGE) return 1;
         usleep(5000);
         if (test_collect_at(ctx, now, snap, err, errsz) != 0) return -1;
     }
     return (snap->updated & METRICS_UPDATE_DISK_USAGE) ? 1 : 0;
+}
+
+static void write_exec_script(const char *path, const char *content) {
+    CHECK(write_text_file(path, content) == 0);
+    CHECK(chmod(path, 0755) == 0);
+}
+
+static int count_file_lines(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    int lines = 0;
+    char buf[1024];
+    while (fgets(buf, sizeof(buf), fp)) lines++;
+    fclose(fp);
+    return lines;
+}
+
+static int read_text_file_test(const char *path, char *buf, size_t bufsz) {
+    if (!buf || bufsz == 0) return -1;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    size_t n = fread(buf, 1, bufsz - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    return (int)n;
 }
 
 static double test_mono_s(void) {
@@ -1192,146 +1217,358 @@ static void test_collectors_disk_read_clock(void) {
     collectors_ctx_destroy(ctx);
 }
 
-typedef struct {
-    unsigned int delay_ms;
-    unsigned long long dev;
-    unsigned long long blocks;
-    unsigned long long bfree;
-    unsigned long long bavail;
-    unsigned long long frsize;
-    int calls;
-    int hang;
-} test_mount_probe_ctx_t;
+static void test_collectors_disk_io_overflow_sum(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dpath[1024];
+    snprintf(dpath, sizeof(dpath), "%.900s/diskstats_overflow.txt", root);
+    write_text_file(
+        dpath,
+        " 8 0 vda 0 0 1000 100 0 0 100 10 0 100 0 0 0 0 0 0 0\n");
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 1;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.proc_diskstats, sizeof(paths.proc_diskstats), "%.500s",
+             dpath);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        /* Each delta passes its own rollback check but their unsigned sum
+         * overflows to exactly 0; await/svctm must use double addition. */
+        write_text_file(
+            dpath,
+            " 8 0 vda 18446744073709551615 0 2000 200 1 0 200 200 0 200 0 0 0 0 0 0 0\n");
+        CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
+        const metrics_disk_io_t *d = find_disk_io(&snap, "vda");
+        CHECK(d != NULL);
+        if (d) {
+            CHECK(isfinite(d->await_ms) && d->await_ms > 0.0);
+            CHECK(isfinite(d->svctm_ms) && d->svctm_ms > 0.0);
+            CHECK(near(d->busy_pct, 10.0));
+        }
+        CHECK(isfinite(snap.io_await_ms) && snap.io_await_ms > 0.0);
+        CHECK(isfinite(snap.io_svctm_ms) && snap.io_svctm_ms > 0.0);
+        collectors_ctx_destroy(ctx);
+        usleep(20000);
+    }
+    remove_tree(root);
+}
 
-static int test_mount_probe_fn(const char *mount_path,
-                               collectors_mount_probe_result_t *out,
-                               void *userdata) {
-    (void)mount_path;
-    test_mount_probe_ctx_t *p = (test_mount_probe_ctx_t *)userdata;
-    p->calls++;
-    if (p->hang) {
-        for (;;) pause(); /* cancellation point for nonblocking destroy */
+static const metrics_disk_usage_t *find_mount(const metrics_snapshot_t *snap,
+                                              const char *key) {
+    for (size_t i = 0; i < snap->disk_usage_count; i++) {
+        if (strcmp(snap->disk_usages[i].mount_key, key) == 0) {
+            return &snap->disk_usages[i];
+        }
     }
-    if (p->delay_ms > 0) usleep(p->delay_ms * 1000u);
-    if (out) {
-        out->dev = p->dev;
-        out->blocks = p->blocks;
-        out->bfree = p->bfree;
-        out->bavail = p->bavail;
-        out->frsize = p->frsize;
-    }
-    return 1;
+    return NULL;
 }
 
 static void test_collectors_mount_probe_async(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
     config_t cfg;
     config_set_defaults(&cfg);
     cfg.interval_seconds = 10;
     cfg.services_seconds = 10;
     cfg.disk_usage_seconds = 5;
     collectors_paths_t paths;
-    set_missing_paths(&paths);
-    fixture_path_into("mounts.txt", paths.proc_mounts, sizeof(paths.proc_mounts));
+    char mounts_one[1024], helper[1024], marker[1024], logpath[1024];
+    snprintf(mounts_one, sizeof(mounts_one), "%.900s/mounts_one.txt", root);
+    snprintf(helper, sizeof(helper), "%.900s/helper.sh", root);
+    snprintf(marker, sizeof(marker), "%.900s/hang_marker", root);
+    snprintf(logpath, sizeof(logpath), "%.900s/helper.log", root);
+    write_text_file(mounts_one, "/dev/vda2 / ext4 rw 0 0\n");
+    char script[2048];
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "if [ -f '%s' ]; then exec sleep 30; fi\n"
+             "sleep 0.12\n"
+             "printf 'OK 12345 1000 600 500 4096\\n'\n",
+             marker);
+    write_exec_script(helper, script);
 
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts_one);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
     collectors_ctx_t *ctx = test_ctx_create(&cfg);
     CHECK(ctx != NULL);
-    if (!ctx) return;
-    collectors_ctx_set_paths(ctx, &paths);
-    test_mount_probe_ctx_t pc;
-    memset(&pc, 0, sizeof(pc));
-    pc.delay_ms = 120;
-    pc.dev = 12345;
-    pc.blocks = 1000;
-    pc.bfree = 600;
-    pc.bavail = 500;
-    pc.frsize = 4096;
-    collectors_ctx_set_mount_probe(ctx, test_mount_probe_fn, &pc);
-    metrics_snapshot_t snap;
-    char err[128];
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
 
-    /* Starting a probe never waits for the delayed probe hook. */
-    double t0 = test_mono_s();
-    CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
-    double dur = test_mono_s() - t0;
-    CHECK(dur < 0.05);
-    CHECK(snap.disk_usage_count == 0);
-    CHECK((snap.updated & METRICS_UPDATE_DISK_USAGE) == 0);
-    CHECK(wait_disk_usage_update(ctx, 100.0, &snap, err, sizeof(err)) == 1);
-    CHECK(snap.disk_usage_count == 1);
-    CHECK(pc.calls == 2); /* "/" and /mnt/dup both reach the probe hook */
-    if (snap.disk_usage_count == 1) {
-        const metrics_disk_usage_t *u = &snap.disk_usages[0];
-        CHECK(strcmp(u->mount, "/") == 0);
-        CHECK(strcmp(u->mount_key, "/") == 0);
-        CHECK(near(u->total_bytes, 1000.0 * 4096.0));
-        CHECK(near(u->used_bytes, 400.0 * 4096.0));
-        CHECK(near(u->avail_bytes, 500.0 * 4096.0));
-        CHECK(near(u->use_pct, 400.0 / 900.0 * 100.0));
-    }
-
-    /* A never-returning probe retains the previous result, never stalls the
-     * event loop, and destroy returns without waiting for the blocked hook. */
-    test_mount_probe_ctx_t hang;
-    memset(&hang, 0, sizeof(hang));
-    hang.hang = 1;
-    collectors_ctx_set_mount_probe(ctx, test_mount_probe_fn, &hang);
-    CHECK(test_collect_at(ctx, 105.0, &snap, err, sizeof(err)) == 0);
-    CHECK((snap.updated & METRICS_UPDATE_DISK_USAGE) == 0);
-    CHECK(snap.disk_usage_count == 1); /* last published result retained */
-    for (int i = 0; i < 5; i++) {
-        t0 = test_mono_s();
-        CHECK(test_collect_at(ctx, 105.1 + (double)i * 0.01, &snap, err,
-                              sizeof(err)) == 0);
+        double t0 = test_mono_s();
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
         CHECK(test_mono_s() - t0 < 0.05);
-        CHECK(snap.disk_usage_count == 1);
+        CHECK(snap.disk_usage_count == 0);
         CHECK((snap.updated & METRICS_UPDATE_DISK_USAGE) == 0);
-    }
-    t0 = test_mono_s();
-    collectors_ctx_destroy(ctx);
-    CHECK(test_mono_s() - t0 < 0.05);
-    usleep(30000); /* allow canceled detached worker cleanup */
+        CHECK(wait_disk_usage_update(ctx, 100.0, &snap, err, sizeof(err)) == 1);
+        CHECK(snap.disk_usage_count == 1);
+        if (snap.disk_usage_count == 1) {
+            const metrics_disk_usage_t *u = &snap.disk_usages[0];
+            CHECK(strcmp(u->mount, "/") == 0);
+            CHECK(strcmp(u->mount_key, "/") == 0);
+            CHECK(u->stale == 0);
+            CHECK(near(u->total_bytes, 1000.0 * 4096.0));
+            CHECK(near(u->used_bytes, 400.0 * 4096.0));
+            CHECK(near(u->avail_bytes, 500.0 * 4096.0));
+            CHECK(near(u->use_pct, 400.0 / 900.0 * 100.0));
+        }
 
-    /* Decoded mount path overflow (> PATH_MAX-1) must be skipped before the
-     * probe hook is called; never probe a truncated prefix. */
+        /* Helper hangs on next probe: event loop never waits, previous fresh
+         * result stays until timeout marks the entry stale/unavailable. */
+        write_text_file(marker, "1\n");
+        t0 = test_mono_s();
+        CHECK(test_collect_at(ctx, 105.0, &snap, err, sizeof(err)) == 0);
+        CHECK(test_mono_s() - t0 < 0.05);
+        CHECK((snap.updated & METRICS_UPDATE_DISK_USAGE) == 0);
+        CHECK(snap.disk_usage_count == 1 && snap.disk_usages[0].stale == 0);
+        for (int i = 0; i < 5; i++) {
+            t0 = test_mono_s();
+            CHECK(test_collect_at(ctx, 105.1 + (double)i * 0.01, &snap, err,
+                                  sizeof(err)) == 0);
+            CHECK(test_mono_s() - t0 < 0.05);
+            CHECK(snap.disk_usage_count == 1 &&
+                  snap.disk_usages[0].stale == 0);
+        }
+        int stale_seen = 0;
+        for (int i = 0; i < 150; i++) {
+            usleep(10000);
+            CHECK(test_collect_at(ctx, 105.4, &snap, err, sizeof(err)) == 0);
+            if ((snap.updated & METRICS_UPDATE_DISK_USAGE) != 0 &&
+                snap.disk_usage_count == 1 && snap.disk_usages[0].stale) {
+                stale_seen = 1;
+                break;
+            }
+        }
+        CHECK(stale_seen == 1);
+        if (snap.disk_usage_count == 1) {
+            CHECK(strcmp(snap.disk_usages[0].mount_key, "/") == 0);
+            CHECK(isnan(snap.disk_usages[0].total_bytes));
+            CHECK(isnan(snap.disk_usages[0].use_pct));
+        }
+        t0 = test_mono_s();
+        collectors_ctx_destroy(ctx);
+        CHECK(test_mono_s() - t0 < 0.05);
+        usleep(30000);
+    }
+
+    /* Decoded mount path overflow (> PATH_MAX-1) is skipped before any
+     * helper is spawned; healthy path still publishes normally. */
+    char mounts_over[1024], over_script[2048];
+    snprintf(mounts_over, sizeof(mounts_over), "%.900s/mounts_over.txt", root);
+    char over_text[PATH_MAX + 128];
+    int pos = snprintf(over_text, sizeof(over_text), "none /");
+    for (int i = 0; i < PATH_MAX + 4 && pos < (int)sizeof(over_text) - 32;
+         i++) {
+        over_text[pos++] = 'a';
+    }
+    snprintf(over_text + pos, sizeof(over_text) - (size_t)pos,
+             " ext4 rw 0 0\n/dev/vda2 / ext4 rw 0 0\n");
+    write_text_file(mounts_over, over_text);
+    snprintf(over_script, sizeof(over_script),
+             "#!/bin/sh\n"
+             "echo \"$2\" >> '%s'\n"
+             "printf 'OK 7 100 50 40 4096\\n'\n",
+             logpath);
+    write_exec_script(helper, over_script);
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts_over);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
+    collectors_ctx_t *ctx2 = test_ctx_create(&cfg);
+    CHECK(ctx2 != NULL);
+    if (ctx2) {
+        collectors_ctx_set_paths(ctx2, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx2, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(wait_disk_usage_update(ctx2, 100.0, &snap, err, sizeof(err)) == 1);
+        CHECK(snap.disk_usage_count == 1);
+        CHECK(find_mount(&snap, "/") != NULL);
+        CHECK(count_file_lines(logpath) == 1);
+        char logtext[2048];
+        CHECK(read_text_file_test(logpath, logtext, sizeof(logtext)) >= 0);
+        CHECK(strstr(logtext, "aaaa") == NULL);
+        collectors_ctx_destroy(ctx2);
+        usleep(20000);
+    }
+
+    /* Magic mismatch: /proc recorded as ext4; real helper must reject it and
+     * publish a stale/unavailable entry instead of procfs capacity. */
+    char mounts_mismatch[1024];
+    snprintf(mounts_mismatch, sizeof(mounts_mismatch),
+             "%.900s/mounts_mismatch.txt", root);
+    write_text_file(mounts_mismatch, "none /proc ext4 rw 0 0\n");
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s",
+             mounts_mismatch);
+    collectors_ctx_t *ctx3 = test_ctx_create(&cfg);
+    CHECK(ctx3 != NULL);
+    if (ctx3) {
+        collectors_ctx_set_paths(ctx3, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx3, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(wait_disk_usage_update(ctx3, 100.0, &snap, err, sizeof(err)) == 1);
+        CHECK(snap.disk_usage_count == 1);
+        if (snap.disk_usage_count == 1) {
+            CHECK(strcmp(snap.disk_usages[0].mount_key, "/proc") == 0);
+            CHECK(snap.disk_usages[0].stale == 1);
+            CHECK(isnan(snap.disk_usages[0].total_bytes));
+            CHECK(isnan(snap.disk_usages[0].use_pct));
+        }
+        collectors_ctx_destroy(ctx3);
+        usleep(20000);
+    }
+
+    /* One hung mount must not block publication of healthy mounts; after
+     * timeout the bad entry becomes stale while the healthy one stays fresh. */
+    char mounts_two[1024], indep_script[2048];
+    snprintf(mounts_two, sizeof(mounts_two), "%.900s/mounts_two.txt", root);
+    write_text_file(mounts_two,
+                    "/dev/vda2 / ext4 rw 0 0\n"
+                    "/dev/vdb2 /mnt/ok ext4 rw 0 0\n");
+    snprintf(indep_script, sizeof(indep_script),
+             "#!/bin/sh\n"
+             "case \"$2\" in\n"
+             "  /) exec sleep 30 ;;\n"
+             "  *) printf 'OK 222 2000 500 500 4096\\n' ;;\n"
+             "esac\n");
+    write_exec_script(helper, indep_script);
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts_two);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
+    collectors_ctx_t *ctx4 = test_ctx_create(&cfg);
+    CHECK(ctx4 != NULL);
+    if (ctx4) {
+        collectors_ctx_set_paths(ctx4, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        CHECK(test_collect_at(ctx4, 100.0, &snap, err, sizeof(err)) == 0);
+        int healthy = 0;
+        for (int i = 0; i < 100; i++) {
+            usleep(5000);
+            CHECK(test_collect_at(ctx4, 100.1, &snap, err, sizeof(err)) == 0);
+            const metrics_disk_usage_t *ok = find_mount(&snap, "/mnt/ok");
+            if (ok && !ok->stale && isfinite(ok->use_pct)) {
+                healthy = 1;
+                break;
+            }
+        }
+        CHECK(healthy == 1);
+        const metrics_disk_usage_t *ok = find_mount(&snap, "/mnt/ok");
+        CHECK(ok != NULL && ok->stale == 0 &&
+              near(ok->total_bytes, 2000.0 * 4096.0));
+        int stale_seen = 0;
+        for (int i = 0; i < 150; i++) {
+            usleep(10000);
+            CHECK(test_collect_at(ctx4, 100.2, &snap, err, sizeof(err)) == 0);
+            const metrics_disk_usage_t *bad = find_mount(&snap, "/");
+            ok = find_mount(&snap, "/mnt/ok");
+            if (bad && bad->stale && ok && !ok->stale &&
+                isfinite(ok->use_pct)) {
+                stale_seen = 1;
+                break;
+            }
+        }
+        CHECK(stale_seen == 1);
+        collectors_ctx_destroy(ctx4);
+        usleep(30000);
+    }
+    remove_tree(root);
+}
+
+static void test_collectors_mount_probe_slots(void) {
     char tmpdir[512];
     char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
     CHECK(root != NULL);
-    if (root) {
-        char mfile[1024];
-        snprintf(mfile, sizeof(mfile), "%.900s/mounts_overflow.txt", root);
-        char content[PATH_MAX + 128];
-        int pos = snprintf(content, sizeof(content), "none /");
-        for (int i = 0; i < PATH_MAX + 4 && pos < (int)sizeof(content) - 32;
-             i++) {
-            content[pos++] = 'a';
-        }
-        snprintf(content + pos, sizeof(content) - (size_t)pos,
-                 " ext4 rw 0 0\n");
-        write_text_file(mfile, content);
-        set_missing_paths(&paths);
-        snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mfile);
-        test_mount_probe_ctx_t overflow_probe;
-        memset(&overflow_probe, 0, sizeof(overflow_probe));
-        overflow_probe.dev = 7;
-        overflow_probe.blocks = 100;
-        overflow_probe.bfree = 50;
-        overflow_probe.bavail = 40;
-        overflow_probe.frsize = 4096;
-        collectors_ctx_t *ctx2 = test_ctx_create(&cfg);
-        CHECK(ctx2 != NULL);
-        if (ctx2) {
-            collectors_ctx_set_paths(ctx2, &paths);
-            collectors_ctx_set_mount_probe(ctx2, test_mount_probe_fn,
-                                           &overflow_probe);
-            CHECK(test_collect_at(ctx2, 100.0, &snap, err, sizeof(err)) == 0);
-            CHECK(wait_disk_usage_update(ctx2, 100.0, &snap, err,
-                                         sizeof(err)) == 1);
-            CHECK(snap.disk_usage_count == 0);
-            CHECK(overflow_probe.calls == 0);
-            collectors_ctx_destroy(ctx2);
-        }
+    if (!root) return;
+    char mounts_one[1024], helper[1024], logpath[1024], script[2048];
+    snprintf(mounts_one, sizeof(mounts_one), "%.900s/mounts_one.txt", root);
+    snprintf(helper, sizeof(helper), "%.900s/slow_helper.sh", root);
+    snprintf(logpath, sizeof(logpath), "%.900s/slow.log", root);
+    write_text_file(mounts_one, "/dev/vda2 / ext4 rw 0 0\n");
+    /* Ignores SIGTERM so reset/'r' must keep the occupied slot and not spawn
+     * a second helper until timeout SIGKILL reaps the first one. */
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "echo \"$2\" >> '%s'\n"
+             "trap '' TERM\n"
+             "while :; do :; done\n",
+             logpath);
+    write_exec_script(helper, script);
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 10;
+    cfg.disk_usage_seconds = 1;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.proc_mounts, sizeof(paths.proc_mounts), "%.500s", mounts_one);
+    snprintf(paths.mount_probe_helper, sizeof(paths.mount_probe_helper),
+             "%.500s", helper);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (!ctx) {
         remove_tree(root);
+        return;
     }
+    collectors_ctx_set_paths(ctx, &paths);
+    metrics_snapshot_t snap;
+    char err[128];
+    CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+    for (int i = 0; i < 100 && count_file_lines(logpath) == 0; i++) {
+        usleep(2000);
+    }
+    CHECK(count_file_lines(logpath) == 1);
+    /* Next due while helper still running (before timeout) must not spawn a
+     * second helper for the same mount. */
+    CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
+    usleep(30000);
+    CHECK(count_file_lines(logpath) == 1);
+    double t0 = test_mono_s();
+    collectors_ctx_reset(ctx);
+    CHECK(test_mono_s() - t0 < 0.05);
+    /* Reset sent SIGTERM only and did not wait; helper ignores TERM, so the
+     * slot stays occupied and another due cycle still spawns nothing new. */
+    CHECK(test_collect_at(ctx, 102.0, &snap, err, sizeof(err)) == 0);
+    usleep(30000);
+    CHECK(count_file_lines(logpath) == 1);
+    /* Wait past the probe timeout: SIGKILL + nonblocking reap kills the
+     * TERM-ignoring helper; the occupied slot still did not spawn a second
+     * helper before the next due tick. */
+    usleep(600000);
+    CHECK(test_collect_at(ctx, 102.5, &snap, err, sizeof(err)) == 0);
+    CHECK(count_file_lines(logpath) == 1);
+    const metrics_disk_usage_t *u = find_mount(&snap, "/");
+    CHECK(u != NULL && u->stale == 1);
+    usleep(30000);
+    /* After the reaped slot becomes free, a later due tick may retry. */
+    for (int i = 0; i < 100 && count_file_lines(logpath) < 2; i++) {
+        CHECK(test_collect_at(ctx, 104.0 + (double)i, &snap, err,
+                              sizeof(err)) == 0);
+        usleep(5000);
+    }
+    CHECK(count_file_lines(logpath) == 2);
+    t0 = test_mono_s();
+    collectors_ctx_destroy(ctx);
+    CHECK(test_mono_s() - t0 < 0.05);
+    usleep(30000);
+    remove_tree(root);
 }
 
 static void test_collectors_disk_usage(void) {
@@ -1798,6 +2035,24 @@ static void test_collectors_services_many(void) {
     remove_tree(root);
 }
 
+static size_t read_service_dir_order(const char *root, char names[][64],
+                                      size_t max) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%.1000s/system.slice", root);
+    DIR *dir = opendir(path);
+    if (!dir) return 0;
+    size_t count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL && count < max) {
+        if (ent->d_name[0] == '.') continue;
+        if (!strstr(ent->d_name, ".service")) continue;
+        snprintf(names[count], 64, "%.63s", ent->d_name);
+        count++;
+    }
+    closedir(dir);
+    return count;
+}
+
 static void test_collectors_services_beyond_512(void) {
     char tmpdir[512];
     char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
@@ -1807,13 +2062,22 @@ static void test_collectors_services_beyond_512(void) {
     char rel[128];
     for (int i = 0; i < count; i++) {
         snprintf(rel, sizeof(rel), "system.slice/svc%03d.service", i);
-        if (i == count - 1) {
-            write_cgroup_files(root, rel, "1\n", "2048\n",
-                               "usage_usec 100000\n",
-                               "8:0 rbytes=100 wbytes=200\n");
-        } else {
-            write_cgroup_files(root, rel, "1\n", "1024\n", NULL, NULL);
-        }
+        write_cgroup_files(root, rel, "1\n", "1024\n", NULL, NULL);
+    }
+    /* Pick the 513th entry in the actual readdir traversal order: the old
+     * implementation truncated candidates at scan position 512, so choosing
+     * by lexicographic name (e.g. svc519) was not guaranteed to catch it. */
+    char names[520][64];
+    size_t ordered = read_service_dir_order(root, names, count);
+    CHECK(ordered == (size_t)count);
+    char target[128] = "";
+    if (ordered > 512) snprintf(target, sizeof(target), "%s", names[512]);
+    CHECK(target[0] != '\0');
+    if (target[0] != '\0') {
+        snprintf(rel, sizeof(rel), "system.slice/%s", target);
+        write_cgroup_files(root, rel, NULL, "2048\n",
+                           "usage_usec 100000\n",
+                           "8:0 rbytes=100 wbytes=200\n");
     }
     config_t cfg;
     config_set_defaults(&cfg);
@@ -1831,19 +2095,114 @@ static void test_collectors_services_beyond_512(void) {
     metrics_snapshot_t snap;
     char err[128];
     CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
-    CHECK(snap.service_count == METRICS_MAX_SERVICES);
-    /* Only the last-scanned service (beyond old 512 candidate cap) becomes
-     * busy on sample 2; all 520 must be computed/sorted before display cap. */
-    write_cgroup_files(root, "system.slice/svc519.service", NULL, NULL,
-                       "usage_usec 300000\n", NULL);
+    CHECK(snap.service_count >= METRICS_SERVICE_TOP_K &&
+          snap.service_count <= METRICS_MAX_SERVICES);
+    if (target[0] != '\0') {
+        snprintf(rel, sizeof(rel), "system.slice/%s", target);
+        write_cgroup_files(root, rel, NULL, NULL, "usage_usec 300000\n", NULL);
+    }
     CHECK(test_collect_at(ctx, 102.0, &snap, err, sizeof(err)) == 0);
-    CHECK(snap.service_count == METRICS_MAX_SERVICES);
-    const metrics_service_t *busy = find_service(&snap, "svc519.service");
+    CHECK(snap.service_count >= METRICS_SERVICE_TOP_K &&
+          snap.service_count <= METRICS_MAX_SERVICES);
+    const metrics_service_t *busy = find_service(&snap, target);
     CHECK(busy != NULL);
     if (busy) CHECK(near(busy->cpu_pct, 10.0));
-    CHECK(snap.services[0].name[0] != '\0' &&
-          strcmp(snap.services[0].name, "svc519.service") == 0);
-    CHECK(find_service(&snap, "svc000.service") != NULL);
+    CHECK(snap.service_count > 0 &&
+          strcmp(snap.services[0].name, target) == 0);
+    collectors_ctx_destroy(ctx);
+    remove_tree(root);
+}
+
+static void test_collectors_services_topk_union(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    const int count = 520;
+    char rel[128];
+    for (int i = 0; i < count; i++) {
+        snprintf(rel, sizeof(rel), "system.slice/svc%03d.service", i);
+        write_cgroup_files(root, rel, "1\n", "1024\n", NULL, NULL);
+    }
+    char names[520][64];
+    size_t ordered = read_service_dir_order(root, names, count);
+    CHECK(ordered == (size_t)count && ordered >= 515);
+    if (ordered < 515) {
+        remove_tree(root);
+        return;
+    }
+    char cpu_name[64], mem_name[64], io_name[64];
+    snprintf(cpu_name, sizeof(cpu_name), "%.63s", names[512]);
+    snprintf(mem_name, sizeof(mem_name), "%.63s", names[513]);
+    snprintf(io_name, sizeof(io_name), "%.63s", names[514]);
+    snprintf(rel, sizeof(rel), "system.slice/%s", cpu_name);
+    write_cgroup_files(root, rel, NULL, NULL, "usage_usec 100000\n",
+                       "8:0 rbytes=1000000 wbytes=1000000\n");
+    snprintf(rel, sizeof(rel), "system.slice/%s", mem_name);
+    write_cgroup_files(root, rel, NULL, "1073741824\n",
+                       "usage_usec 100000\n",
+                       "8:0 rbytes=1000000 wbytes=1000000\n");
+    snprintf(rel, sizeof(rel), "system.slice/%s", io_name);
+    write_cgroup_files(root, rel, NULL, NULL, "usage_usec 100000\n",
+                       "8:0 rbytes=1000000 wbytes=1000000\n");
+
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.services_seconds = 2;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.cgroup_root, sizeof(paths.cgroup_root), "%s", root);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (!ctx) {
+        remove_tree(root);
+        return;
+    }
+    collectors_ctx_set_paths(ctx, &paths);
+    metrics_snapshot_t snap;
+    char err[128];
+    CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+    /* Second sample: CPU-heavy gets +10% CPU, IO-heavy +1 MB/s each way,
+     * memory-heavy stays 1 GiB at 0% CPU and 0 IO/s. All three are beyond
+     * readdir position 512 and must be retained via the per-key top-K union. */
+    snprintf(rel, sizeof(rel), "system.slice/%s", cpu_name);
+    write_cgroup_files(root, rel, NULL, NULL, "usage_usec 300000\n", NULL);
+    snprintf(rel, sizeof(rel), "system.slice/%s", io_name);
+    write_cgroup_files(root, rel, NULL, NULL, NULL,
+                       "8:0 rbytes=3000000 wbytes=3000000\n");
+    CHECK(test_collect_at(ctx, 102.0, &snap, err, sizeof(err)) == 0);
+    const metrics_service_t *c = find_service(&snap, cpu_name);
+    const metrics_service_t *m = find_service(&snap, mem_name);
+    const metrics_service_t *o = find_service(&snap, io_name);
+    CHECK(c != NULL);
+    CHECK(m != NULL);
+    CHECK(o != NULL);
+    if (c) CHECK(near(c->cpu_pct, 10.0));
+    if (m) CHECK(near(m->memory_bytes, 1073741824.0));
+    if (o) {
+        CHECK(near(o->input_bps, 1000000.0));
+        CHECK(near(o->output_bps, 1000000.0));
+    }
+    CHECK(snap.service_count >= METRICS_SERVICE_TOP_K &&
+          snap.service_count <= METRICS_MAX_SERVICES);
+    metrics_service_t *copy = (metrics_service_t *)malloc(
+        snap.service_count * sizeof(metrics_service_t));
+    CHECK(copy != NULL);
+    if (copy) {
+        memcpy(copy, snap.services,
+               snap.service_count * sizeof(metrics_service_t));
+        metrics_sort_services(copy, snap.service_count, METRICS_SORT_CPU);
+        CHECK(strcmp(copy[0].name, cpu_name) == 0);
+        memcpy(copy, snap.services,
+               snap.service_count * sizeof(metrics_service_t));
+        metrics_sort_services(copy, snap.service_count, METRICS_SORT_MEMORY);
+        CHECK(strcmp(copy[0].name, mem_name) == 0);
+        memcpy(copy, snap.services,
+               snap.service_count * sizeof(metrics_service_t));
+        metrics_sort_services(copy, snap.service_count, METRICS_SORT_IO);
+        CHECK(strcmp(copy[0].name, io_name) == 0);
+        free(copy);
+    }
     collectors_ctx_destroy(ctx);
     remove_tree(root);
 }
@@ -2708,18 +3067,143 @@ static void test_collectors_gpu_pause_async(void) {
         double elapsed = test_mono_s() - t0;
         CHECK(captured == 1);
         CHECK(elapsed >= 0.4 && elapsed < 1.5);
+        double completion_seen = test_mono_s();
         for (int i = 0; i < 50 && collectors_ctx_has_async_work(ctx); i++) {
             usleep(10000);
             (void)collectors_ctx_poll_async(ctx);
         }
         CHECK(collectors_ctx_has_async_work(ctx) == 0);
+        usleep(120000);
+        double resume_at = collectors_monotonic_now();
+        CHECK(resume_at > completion_seen + 0.1);
 
-        /* Resume: captured timeout result publishes as a GPU update. */
-        CHECK(test_collect_at(ctx, base + 0.1, &snap, err, sizeof(err)) == 0);
+        /* Resume: captured timeout result publishes as a GPU update stamped
+         * with the completion/timeout time, not the resume time. */
+        CHECK(test_collect_at(ctx, resume_at, &snap, err, sizeof(err)) == 0);
         CHECK((snap.updated & METRICS_UPDATE_GPU) != 0);
         CHECK(isnan(snap.gpu_util_pct));
         CHECK(isnan(snap.gpu_mem_used_mb));
-        CHECK(near(snap.gpu_timestamp, base + 0.1));
+        CHECK(snap.gpu_timestamp <= completion_seen + 0.05);
+        CHECK(snap.gpu_timestamp >= base + 0.4);
+        CHECK(snap.gpu_timestamp < resume_at - 0.1);
+        CHECK(near(snap.timestamp, resume_at));
+        collectors_ctx_destroy(ctx);
+    }
+    remove_tree(root);
+}
+
+static void test_collectors_gpu_pause_timestamp(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dev_dir[1024], drm_dir[1024], devnode[1024], script[1024];
+    snprintf(dev_dir, sizeof(dev_dir), "%.900s/dev", root);
+    snprintf(drm_dir, sizeof(drm_dir), "%.900s/drm", root);
+    snprintf(devnode, sizeof(devnode), "%.900s/dev/nvidia0", root);
+    snprintf(script, sizeof(script), "%.900s/slow_smi.sh", root);
+    CHECK(write_nested_file(devnode, "1\n") == 0);
+    CHECK(mkdir(drm_dir, 0755) == 0 || errno == EEXIST);
+    CHECK(write_text_file(script,
+                          "#!/bin/sh\nsleep 0.15\n"
+                          "printf '42, 1024, 4096, 55\\n'\n") == 0);
+    CHECK(chmod(script, 0755) == 0);
+    config_t cfg;
+    config_set_defaults(&cfg);
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.dev_root, sizeof(paths.dev_root), "%.500s", dev_dir);
+    snprintf(paths.sys_drm_root, sizeof(paths.sys_drm_root), "%.500s", drm_dir);
+    snprintf(paths.nvidia_smi_path, sizeof(paths.nvidia_smi_path), "%.500s",
+             script);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_store_t store;
+        CHECK(metrics_store_init(&store, 16) == 0);
+        metrics_snapshot_t snap;
+        char err[128];
+        double base = collectors_monotonic_now();
+        CHECK(test_collect_at(ctx, base, &snap, err, sizeof(err)) == 0);
+        CHECK(snap.gpu_present == 1);
+        int captured = 0;
+        for (int i = 0; i < 100; i++) {
+            usleep(10000);
+            if (collectors_ctx_poll_async(ctx)) {
+                captured = 1;
+                break;
+            }
+        }
+        CHECK(captured == 1);
+        double completion_seen = test_mono_s();
+        usleep(220000);
+        double resume_at = collectors_monotonic_now();
+        CHECK(test_collect_at(ctx, resume_at, &snap, err, sizeof(err)) == 0);
+        CHECK((snap.updated & METRICS_UPDATE_GPU) != 0);
+        CHECK(near(snap.gpu_util_pct, 42.0));
+        CHECK(near(snap.gpu_mem_used_mb, 1024.0));
+        CHECK(snap.gpu_timestamp >= base + 0.1);
+        CHECK(snap.gpu_timestamp <= completion_seen + 0.05);
+        CHECK(snap.gpu_timestamp < resume_at - 0.15);
+        CHECK(near(snap.timestamp, resume_at));
+        metrics_store_push(&store, &snap);
+        const metric_ring_t *gpu =
+            metrics_store_series(&store, METRICS_SERIES_GPU_UTIL_PCT);
+        CHECK(gpu != NULL && metric_ring_count(gpu) >= 1);
+        double val = 0.0, ts = 0.0;
+        if (gpu && metric_ring_count(gpu) >= 1) {
+            CHECK(metric_ring_get(gpu, metric_ring_count(gpu) - 1, &val,
+                                  &ts) == 0);
+            CHECK(near(ts, snap.gpu_timestamp));
+            CHECK(fabs(ts - resume_at) > 0.15);
+        }
+        metrics_store_free(&store);
+        collectors_ctx_destroy(ctx);
+    }
+    remove_tree(root);
+}
+
+static void test_collectors_gpu_flood(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dev_dir[1024], drm_dir[1024], devnode[1024], script[1024];
+    snprintf(dev_dir, sizeof(dev_dir), "%.900s/dev", root);
+    snprintf(drm_dir, sizeof(drm_dir), "%.900s/drm", root);
+    snprintf(devnode, sizeof(devnode), "%.900s/dev/nvidia0", root);
+    snprintf(script, sizeof(script), "%.900s/flood_smi.sh", root);
+    CHECK(write_nested_file(devnode, "1\n") == 0);
+    CHECK(mkdir(drm_dir, 0755) == 0 || errno == EEXIST);
+    CHECK(write_text_file(script,
+                          "#!/bin/sh\nexec yes '7, 8, 9, 10'\n") == 0);
+    CHECK(chmod(script, 0755) == 0);
+    config_t cfg;
+    config_set_defaults(&cfg);
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.dev_root, sizeof(paths.dev_root), "%.500s", dev_dir);
+    snprintf(paths.sys_drm_root, sizeof(paths.sys_drm_root), "%.500s", drm_dir);
+    snprintf(paths.nvidia_smi_path, sizeof(paths.nvidia_smi_path), "%.500s",
+             script);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        double base = collectors_monotonic_now();
+        double max_call = 0.0;
+        double t0 = test_mono_s();
+        int got = pump_gpu_until_update(ctx, base, &snap, err, sizeof(err),
+                                        1.5, &max_call);
+        double elapsed = test_mono_s() - t0;
+        CHECK(got == 1);
+        CHECK(elapsed >= 0.4 && elapsed < 1.5);
+        CHECK(max_call < 0.2);
+        CHECK(isnan(snap.gpu_util_pct));
+        CHECK(isnan(snap.gpu_mem_used_mb));
         collectors_ctx_destroy(ctx);
     }
     remove_tree(root);
@@ -3129,6 +3613,7 @@ static void test_i18n_extra_keys(void) {
         "help.key.quit", "services.empty", "disk.empty", "mount.header",
         "label.gpu.none", "error.notty", "error.term_dumb",
         "label.io.busy.overview", "help.net.note", "help.disk.note",
+        "mount.stale",
         "help.net.public_list", "help.net.internal_list",
         "error.no_utf8", "error.terminfo"
     };
@@ -3445,6 +3930,39 @@ static void test_braille_chart_threshold_split(void) {
            (BRAILLE_CELL_BREACH_WARN | BRAILLE_CELL_BREACH_CRIT)) == 0);
 }
 
+static void test_chart_reference_line_class(void) {
+    const int w = 24, h = 2;
+    unsigned char flags[24 * 2];
+    char out[4096];
+    int dots = 0;
+    const double ts[2] = {100.0, 105.0};
+    const double vals[2] = {0.0, 84.0};
+    /* With warn=85/crit=95 and a 2-row chart, the normal 84 sample endpoint
+     * and the critical reference line land in the same Braille cell. */
+    CHECK(braille_chart_render_timed_thresholds(
+              ts, vals, 2, 100.0, 105.0, 10.0, 1, 85.0, 1, 95.0, w, h, out,
+              sizeof(out), flags) == 0);
+    CHECK(validate_chart(out, w, h, &dots) == 1);
+    CHECK(dots == 1);
+    unsigned char endpoint = flags[0 * w + (w - 1)];
+    CHECK((endpoint & BRAILLE_CELL_DATA) != 0);
+    CHECK((endpoint & BRAILLE_CELL_CRIT_LINE) != 0);
+    CHECK((endpoint & (BRAILLE_CELL_BREACH_WARN |
+                       BRAILLE_CELL_BREACH_CRIT)) == 0);
+    /* Normal data in a reference-line cell must stay normal-colored. */
+    CHECK(ui_chart_cell_class(endpoint) == 0);
+    CHECK(ui_chart_cell_class(BRAILLE_CELL_WARN_LINE) == 3);
+    CHECK(ui_chart_cell_class(BRAILLE_CELL_CRIT_LINE) == 4);
+    CHECK(ui_chart_cell_class(BRAILLE_CELL_DATA | BRAILLE_CELL_WARN_LINE) == 0);
+    CHECK(ui_chart_cell_class(BRAILLE_CELL_DATA |
+                              BRAILLE_CELL_BREACH_WARN) == 1);
+    CHECK(ui_chart_cell_class(BRAILLE_CELL_DATA |
+                              BRAILLE_CELL_BREACH_WARN |
+                              BRAILLE_CELL_CRIT_LINE) == 1);
+    CHECK(ui_chart_cell_class(BRAILLE_CELL_DATA |
+                              BRAILLE_CELL_BREACH_CRIT) == 2);
+}
+
 /* ---------------- stubs ---------------- */
 
 static void test_stubs_not_implemented(void) {
@@ -3480,7 +3998,12 @@ static void test_stubs_not_implemented(void) {
     config_free(&cfg);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--mount-probe-helper") == 0) {
+        return collectors_mount_probe_helper_main(argc, argv);
+    }
+    (void)argc;
+    (void)argv;
     /* Enable UTF-8 wcwidth behaviour for CJK width checks. */
     const char *loc = setlocale(LC_ALL, "C.UTF-8");
     if (!loc) loc = setlocale(LC_ALL, "C.utf8");
@@ -3511,14 +4034,19 @@ int main(void) {
     run_test("collectors_memory", test_collectors_memory);
     run_test("collectors_network", test_collectors_network);
     run_test("collectors_disk_io", test_collectors_disk_io);
+    run_test("collectors_disk_io_overflow_sum",
+             test_collectors_disk_io_overflow_sum);
     run_test("collectors_disk_read_clock", test_collectors_disk_read_clock);
     run_test("collectors_mount_probe_async", test_collectors_mount_probe_async);
+    run_test("collectors_mount_probe_slots", test_collectors_mount_probe_slots);
     run_test("collectors_disk_usage", test_collectors_disk_usage);
     run_test("collectors_mount_filter", test_collectors_mount_filter);
     run_test("collectors_services", test_collectors_services);
     run_test("collectors_services_many", test_collectors_services_many);
     run_test("collectors_services_beyond_512",
              test_collectors_services_beyond_512);
+    run_test("collectors_services_topk_union",
+             test_collectors_services_topk_union);
     run_test("collectors_services_io_stat_large",
              test_collectors_services_io_stat_large);
     run_test("collectors_gpu_absent", test_collectors_gpu_absent);
@@ -3531,6 +4059,9 @@ int main(void) {
     run_test("collectors_schedule", test_collectors_schedule);
     run_test("collectors_gpu_nvidia_fake", test_collectors_gpu_nvidia_fake);
     run_test("collectors_gpu_pause_async", test_collectors_gpu_pause_async);
+    run_test("collectors_gpu_pause_timestamp",
+             test_collectors_gpu_pause_timestamp);
+    run_test("collectors_gpu_flood", test_collectors_gpu_flood);
     run_test("metrics_store_window_reset", test_metrics_store_window_reset);
     run_test("metrics_store_recycling", test_metrics_store_recycling);
     run_test("metrics_store_identity_and_group_masks",
@@ -3546,6 +4077,8 @@ int main(void) {
     run_test("braille_chart_thresholds", test_braille_chart_thresholds);
     run_test("braille_chart_threshold_split",
              test_braille_chart_threshold_split);
+    run_test("chart_reference_line_class",
+             test_chart_reference_line_class);
     run_test("stubs_not_implemented", test_stubs_not_implemented);
 
     printf("\n------------------------------------------------------------\n");
