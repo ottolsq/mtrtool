@@ -42,7 +42,7 @@ build/test_obj/test_unit.o: tests/test_unit.c | build/test_obj
 build/test_obj:
 	mkdir -p $@
 
-test: $(TEST_BIN)
+test: $(TEST_BIN) mtrtool
 	./$(TEST_BIN)
 
 clean:

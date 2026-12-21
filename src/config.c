@@ -599,6 +599,15 @@ static int apply_env_overrides(config_t *cfg, char *errbuf, size_t errbuf_sz) {
     return 0;
 }
 
+int config_apply_env_overrides(config_t *cfg, char *errbuf, size_t errbuf_sz) {
+    if (errbuf && errbuf_sz > 0) errbuf[0] = '\0';
+    if (!cfg) {
+        set_error(errbuf, errbuf_sz, "invalid argument to config_apply_env_overrides");
+        return -1;
+    }
+    return apply_env_overrides(cfg, errbuf, errbuf_sz);
+}
+
 static int validate_config(const config_t *cfg, const char *path,
                            char *errbuf, size_t errbuf_sz) {
     if (strcmp(cfg->language, "zh") != 0 && strcmp(cfg->language, "en") != 0) {

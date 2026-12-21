@@ -96,6 +96,15 @@ static int default_config_path(char *out, size_t outsz) {
     return 0;
 }
 
+static int load_defaults_with_env(config_t *cfg, char *errbuf,
+                                  size_t errbuf_sz) {
+    config_set_defaults(cfg);
+    /* Default-config fallback still honors MTRTOOL_FEISHU_WEBHOOK / _SECRET,
+     * matching config_load() so a secrets-only environment works without a
+     * config file (e.g. mtrtool test-feishu). */
+    return config_apply_env_overrides(cfg, errbuf, errbuf_sz);
+}
+
 static int load_config_for_run(const char *explicit_path, config_t *cfg,
                                char *errbuf, size_t errbuf_sz) {
     if (errbuf && errbuf_sz > 0) errbuf[0] = '\0';
@@ -105,15 +114,13 @@ static int load_config_for_run(const char *explicit_path, config_t *cfg,
 
     char path[4096];
     if (default_config_path(path, sizeof(path)) != 0) {
-        /* No usable HOME: fall back to built-in defaults. */
-        config_set_defaults(cfg);
-        return 0;
+        /* No usable HOME: fall back to built-in defaults + env overrides. */
+        return load_defaults_with_env(cfg, errbuf, errbuf_sz);
     }
     struct stat st;
     if (stat(path, &st) != 0) {
         if (errno == ENOENT) {
-            config_set_defaults(cfg);
-            return 0;
+            return load_defaults_with_env(cfg, errbuf, errbuf_sz);
         }
         set_err(errbuf, errbuf_sz, "%s: %s", path, strerror(errno));
         return -1;
@@ -234,27 +241,36 @@ int main(int argc, char **argv) {
 
     if (explicit_lang) {
         i18n_lang_t lang;
-        if (i18n_lang_from_string(explicit_lang, &lang) == 0) i18n_set_lang(lang);
+        if (i18n_lang_from_string(explicit_lang, &lang) == 0) {
+            i18n_set_lang(lang);
+            /* Keep runtime cfg.language in sync with --lang so alerts/watch
+             * and Feishu payloads use the same explicit language. */
+            snprintf(cfg.language, sizeof(cfg.language), "%s",
+                     i18n_lang_code(lang));
+        }
     } else {
         i18n_lang_t lang;
         if (i18n_lang_from_string(cfg.language, &lang) == 0) i18n_set_lang(lang);
     }
 
     int rc = MTRTOOL_OK;
-    char runtime_err[256] = {0};
+    char runtime_err[512] = {0};
     if (strcmp(command, "tui") == 0) {
         rc = ui_run(&cfg);
     } else if (strcmp(command, "watch") == 0) {
+        /* alerts_watch_run prints its own localized diagnostics (including
+         * precondition failures); avoid a duplicate error.runtime line. */
         rc = alerts_watch_run(&cfg);
+        if (rc != MTRTOOL_OK) {
+            config_free(&cfg);
+            return 1;
+        }
+        config_free(&cfg);
+        return 0;
     } else {
         rc = feishu_send_test(&cfg, runtime_err, sizeof(runtime_err));
     }
 
-    if (rc == MTRTOOL_ERR_NOT_IMPLEMENTED) {
-        print_i18n_1(stderr, "stub.not_implemented", command);
-        config_free(&cfg);
-        return 2;
-    }
     if (rc == MTRTOOL_ERR_NO_TTY || rc == MTRTOOL_ERR_LOCALE ||
         rc == MTRTOOL_ERR_TERM) {
         /* ui_run already printed the localized environment diagnostic. */

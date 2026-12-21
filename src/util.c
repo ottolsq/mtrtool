@@ -17,8 +17,6 @@ const char *mtrtool_status_str(mtrtool_status_t status) {
         return "ok";
     case MTRTOOL_ERR_INVALID_ARG:
         return "invalid argument";
-    case MTRTOOL_ERR_NOT_IMPLEMENTED:
-        return "not implemented";
     case MTRTOOL_ERR_IO:
         return "I/O error";
     case MTRTOOL_ERR_PARSE:
@@ -31,6 +29,10 @@ const char *mtrtool_status_str(mtrtool_status_t status) {
         return "UTF-8 locale required";
     case MTRTOOL_ERR_TERM:
         return "terminal type unavailable";
+    case MTRTOOL_ERR_BUFFER:
+        return "output buffer too small";
+    case MTRTOOL_ERR_BUSY:
+        return "resource busy";
     }
     return "unknown error";
 }
