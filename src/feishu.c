@@ -467,6 +467,8 @@ typedef struct {
     size_t payload_off;
     char output[FEISHU_RESPONSE_MAX];
     size_t output_len;
+    int output_overflow; /* response exceeded the capture buffer / truncated */
+    int output_has_nul;  /* response contained an embedded NUL byte */
     int killed;
     double start_time;
     double kill_deadline;
@@ -918,6 +920,9 @@ static void job_drain_output(void) {
         char buf[1024];
         ssize_t n = read(g_job.out_fd, buf, sizeof(buf));
         if (n > 0) {
+            if (memchr(buf, '\0', (size_t)n) != NULL) {
+                g_job.output_has_nul = 1;
+            }
             size_t space = sizeof(g_job.output) - 1 - g_job.output_len;
             size_t take = (size_t)n < space ? (size_t)n : space;
             if (take > 0) {
@@ -925,6 +930,7 @@ static void job_drain_output(void) {
                 g_job.output_len += take;
                 g_job.output[g_job.output_len] = '\0';
             }
+            if (take < (size_t)n) g_job.output_overflow = 1;
             reads++;
             continue;
         }
@@ -954,7 +960,13 @@ static void job_evaluate(int status) {
         i18n_format_for(lang, msg, sizeof(msg), "feishu.err.timeout",
                          g_job.timeout_int);
     } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        if (response_has_success(g_job.output)) {
+        if (g_job.output_has_nul) {
+            snprintf(msg, sizeof(msg), "%s",
+                     i18n_get_for(lang, "feishu.err.response_nul"));
+        } else if (g_job.output_overflow) {
+            snprintf(msg, sizeof(msg), "%s",
+                     i18n_get_for(lang, "feishu.err.response_truncated"));
+        } else if (response_has_success(g_job.output)) {
             success = 1;
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.result.ok"));

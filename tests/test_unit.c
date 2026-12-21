@@ -582,6 +582,14 @@ static int extract_body_from_log(const char *log, char *out, size_t outsz) {
     return 1;
 }
 
+static int write_binary_file(const char *path, const void *data, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    size_t w = fwrite(data, 1, len, fp);
+    int close_rc = fclose(fp);
+    return (w == len && close_rc == 0) ? 0 : -1;
+}
+
 static void write_fake_curl_script(const char *path) {
     write_exec_script(path,
         "#!/bin/sh\n"
@@ -4477,6 +4485,7 @@ static void test_i18n_extra_keys(void) {
         "feishu.err.sign", "feishu.err.payload_buffer",
         "feishu.err.curl_signal", "feishu.err.curl_exit_snippet",
         "feishu.err.curl_exit", "feishu.err.response_empty",
+        "feishu.err.response_truncated", "feishu.err.response_nul",
         "feishu.err.response_not_ok", "feishu.err.timeout",
         "feishu.err.redacted",
         "watch.err.alerts_disabled", "watch.err.webhook_missing",
@@ -5366,10 +5375,13 @@ static void test_feishu_send_fake_curl(void) {
         return;
     }
     char script[1024], log[1024], pidlog[1024], outfile[1024];
+    char binscript[1024], binfile[1024];
     snprintf(script, sizeof(script), "%.900s/fake_curl.sh", root);
     snprintf(log, sizeof(log), "%.900s/curl.log", root);
     snprintf(pidlog, sizeof(pidlog), "%.900s/curl.pids", root);
     snprintf(outfile, sizeof(outfile), "%.900s/stdout.txt", root);
+    snprintf(binscript, sizeof(binscript), "%.900s/fake_curl_bin.sh", root);
+    snprintf(binfile, sizeof(binfile), "%.900s/response.bin", root);
     write_fake_curl_script(script);
     configure_fake_curl_env(script, log);
 
@@ -5520,6 +5532,103 @@ static void test_feishu_send_fake_curl(void) {
         }
     }
     capture_stdout_end(saved_stdout);
+
+    /* Response capture limits and embedded NUL bytes: truncated/oversized or
+     * NUL-containing responses must fail even when the captured prefix is
+     * complete valid JSON such as {"code":0}. */
+    write_exec_script(binscript,
+        "#!/bin/sh\n"
+        "cat >/dev/null\n"
+        "cat \"${FAKE_CURL_BIN_FILE}\"\n");
+    setenv("MTRTOOL_CURL_PATH", binscript, 1);
+    setenv("FAKE_CURL_BIN_FILE", binfile, 1);
+    char bigbody[6000];
+    const char prefix[] = "{\"code\":0}";
+    size_t plen = strlen(prefix);
+    memcpy(bigbody, prefix, plen);
+    /* Under capture cap: 10 + 4000 spaces = 4010 bytes -> complete JSON + ws */
+    memset(bigbody + plen, ' ', 4000);
+    CHECK(write_binary_file(binfile, bigbody, plen + 4000) == 0);
+    CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
+    rc = feishu_send_test(&cfg, err, sizeof(err));
+    capture_stdout_end(saved_stdout);
+    CHECK(rc == MTRTOOL_OK);
+    /* Exact captured maximum 4095 bytes (10 + 4085 spaces) -> complete */
+    memset(bigbody + plen, ' ', 4085);
+    CHECK(write_binary_file(binfile, bigbody, plen + 4085) == 0);
+    CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
+    rc = feishu_send_test(&cfg, err, sizeof(err));
+    capture_stdout_end(saved_stdout);
+    CHECK(rc == MTRTOOL_OK);
+    /* 4096 bytes (10 + 4086 spaces) -> truncated; prefix is valid JSON but
+     * must not be parsed as success. */
+    memset(bigbody + plen, ' ', 4086);
+    CHECK(write_binary_file(binfile, bigbody, plen + 4086) == 0);
+    err[0] = '\0';
+    CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "truncated") != NULL);
+    CHECK(strstr(err, "topsecret123") == NULL);
+    CHECK(strstr(err, "example.invalid") == NULL);
+    /* {"code":0} followed by >4096 bytes of trailing data -> fail */
+    memset(bigbody + plen, ' ', 5000);
+    CHECK(write_binary_file(binfile, bigbody, plen + 5000) == 0);
+    CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "truncated") != NULL);
+    /* >4096-byte complete-looking padded JSON is truncated -> fail */
+    {
+        char jsonbody[5200];
+        int jn = snprintf(jsonbody, sizeof(jsonbody), "{\"code\":0,\"pad\":\"");
+        CHECK(jn > 0 && jn < 100);
+        memset(jsonbody + jn, 'a', 5000);
+        jsonbody[jn + 5000] = '"';
+        jsonbody[jn + 5001] = '}';
+        CHECK(write_binary_file(binfile, jsonbody, (size_t)jn + 5002) == 0);
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "truncated") != NULL);
+    }
+    /* Embedded NUL after valid {"code":0} must fail (no prefix parsing). */
+    {
+        const char nulbody[] = "{\"code\":0}\0{\"code\":0}";
+        CHECK(write_binary_file(binfile, nulbody, sizeof(nulbody) - 1) == 0);
+        err[0] = '\0';
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "NUL") != NULL);
+        CHECK(strstr(err, "topsecret123") == NULL);
+    }
+    /* Embedded NUL inside a JSON string followed by code:0 -> fail. */
+    {
+        const char nulbody2[] = "{\"msg\":\"a\0b\",\"code\":0}";
+        CHECK(write_binary_file(binfile, nulbody2, sizeof(nulbody2) - 1) == 0);
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "NUL") != NULL);
+    }
+    /* Leading NUL before valid JSON -> fail. */
+    {
+        const char nulbody3[] = "\0{\"code\":0}";
+        CHECK(write_binary_file(binfile, nulbody3, sizeof(nulbody3) - 1) == 0);
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "NUL") != NULL);
+    }
+    /* Async path applies the same overflow/NUL rejection. */
+    {
+        memset(bigbody + plen, ' ', 5000);
+        CHECK(write_binary_file(binfile, bigbody, plen + 5000) == 0);
+        err[0] = '\0';
+        CHECK(feishu_send_alert(&cfg, &alert, err, sizeof(err)) == MTRTOOL_OK);
+        int adone = 0;
+        for (int i = 0; i < 300; i++) {
+            if (feishu_poll_async() == 1) {
+                adone = 1;
+                break;
+            }
+            usleep(10000);
+        }
+        CHECK(adone == 1);
+        CHECK(feishu_async_state() == FEISHU_ASYNC_FAILED);
+        CHECK(strstr(feishu_async_message(), "truncated") != NULL);
+    }
+    setenv("MTRTOOL_CURL_PATH", script, 1);
+    unsetenv("FAKE_CURL_BIN_FILE");
 
     /* Empty response with exit 0 is a failure. */
     setenv("FAKE_CURL_BODY", "", 1);
