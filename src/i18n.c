@@ -1,6 +1,8 @@
 #include "i18n.h"
 
+#include <stdarg.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 /*
@@ -20,10 +22,10 @@ static const i18n_entry_t k_entries[] = {
     {"help.usage", "用法：mtrtool [选项] [子命令]", "Usage: mtrtool [options] [command]"},
     {"help.commands", "子命令：", "Commands:"},
     {"help.cmd.tui", "启动终端仪表盘（默认）", "Start the terminal dashboard (default)"},
-    {"help.cmd.watch", "以常驻告警模式运行（v0.3 实现；可由 systemd 用户服务托管）",
-     "Run as a background alert daemon (v0.3; for a systemd user service)"},
-    {"help.cmd.test_feishu", "向已配置的飞书 webhook 发送测试消息（v0.3 实现）",
-     "Send a test message to the configured Feishu webhook (v0.3)"},
+    {"help.cmd.watch", "以常驻告警模式运行（需要启用告警与飞书 webhook；可由 systemd 用户服务托管）",
+     "Run as a background alert daemon (alerts and Feishu webhook required; for a systemd user service)"},
+    {"help.cmd.test_feishu", "向已配置的飞书 webhook 发送测试消息",
+     "Send a test message to the configured Feishu webhook"},
     {"help.options", "选项：", "Options:"},
     {"help.opt.help", "显示本帮助并退出", "Show this help and exit"},
     {"help.opt.version", "显示版本并退出", "Show version and exit"},
@@ -41,7 +43,7 @@ static const i18n_entry_t k_entries[] = {
     {"help.ex.4", "mtrtool test-feishu          # 测试飞书 webhook",
      "mtrtool test-feishu          # test Feishu webhook"},
 
-    /* CLI errors and stub messages */
+    /* CLI errors */
     {"error.unknown_option", "mtrtool: 未知选项：%s\n", "mtrtool: unknown option: %s\n"},
     {"error.missing_value", "mtrtool: 选项缺少参数：%s\n",
      "mtrtool: option requires a value: %s\n"},
@@ -65,9 +67,93 @@ static const i18n_entry_t k_entries[] = {
     {"error.terminfo",
      "mtrtool: 无法加载终端类型 '%s' 的 terminfo，请检查 TERM 设置。\n",
      "mtrtool: cannot load terminfo for terminal type '%s'; check TERM.\n"},
-    {"stub.not_implemented",
-     "mtrtool: 子命令 '%s' 尚未实现（计划于 v0.3 实现）。\n",
-     "mtrtool: subcommand '%s' is not implemented yet (planned for v0.3).\n"},
+
+    /* Alert / watch / Feishu strings (v0.3) */
+    {"alert.rule.cpu", "CPU", "CPU"},
+    {"alert.rule.memory", "内存", "Memory"},
+    {"alert.rule.swap", "Swap", "Swap"},
+    {"alert.rule.disk", "磁盘", "Disk"},
+    {"alert.rule.io_busy", "IO 繁忙", "IO Busy"},
+    {"alert.rule.await", "IO 等待", "IO Await"},
+    {"alert.level.ok", "正常 (OK)", "OK"},
+    {"alert.level.warn", "警告 (WARN)", "WARN"},
+    {"alert.level.crit", "严重 (CRIT)", "CRIT"},
+    {"alert.event.pending", "待定 (PENDING)", "PENDING"},
+    {"alert.event.firing", "触发 (FIRING)", "FIRING"},
+    {"alert.event.escalated", "升级 (ESCALATED)", "ESCALATED"},
+    {"alert.event.recovered", "恢复 (RECOVERED)", "RECOVERED"},
+    {"alert.msg.title", "[mtrtool 告警]", "[mtrtool ALERT]"},
+    {"alert.msg.host", "主机", "Host"},
+    {"alert.msg.rule", "规则", "Rule"},
+    {"alert.msg.level", "级别", "Level"},
+    {"alert.msg.event", "事件", "Event"},
+    {"alert.msg.value", "当前值", "Value"},
+    {"alert.msg.threshold", "阈值", "Threshold"},
+    {"alert.msg.duration", "持续时长", "Duration"},
+    {"alert.msg.duration_fmt", "%.2f 秒", "%.2f s"},
+    {"alert.msg.time", "时间", "Time"},
+    {"alert.msg.time_fmt", "%s (epoch=%.0f)", "%s (epoch=%.0f)"},
+    {"alert.msg.note", "说明", "Note"},
+    {"alert.msg.none", "无", "none"},
+    {"feishu.test.title", "mtrtool 测试消息", "mtrtool test message"},
+    {"feishu.test.success", "mtrtool: 飞书测试消息发送成功（主机 %s）。\n",
+     "mtrtool: Feishu test message sent successfully (host %s).\n"},
+    {"feishu.result.ok", "发送成功", "sent successfully"},
+    {"feishu.err.webhook_missing",
+     "飞书 webhook 未配置（请设置 [alerts.feishu] webhook 或环境变量 MTRTOOL_FEISHU_WEBHOOK）",
+     "Feishu webhook is not configured (set [alerts.feishu] webhook or MTRTOOL_FEISHU_WEBHOOK)"},
+    {"feishu.err.webhook_invalid",
+     "飞书 webhook 地址无效（仅支持 http/https，且不能包含空白或控制字符）",
+     "invalid Feishu webhook URL (http/https only, no whitespace or control characters)"},
+    {"feishu.err.timeout_invalid", "飞书 timeout_seconds 必须为正整数",
+     "Feishu timeout_seconds must be positive"},
+    {"feishu.err.busy", "已有飞书发送任务在进行中",
+     "a Feishu send is already in progress"},
+    {"feishu.err.curl_missing", "找不到可执行的 curl：%s",
+     "curl executable not found: %s"},
+    {"feishu.err.launch_failed", "无法启动 curl 子进程：%s",
+     "failed to launch curl child process: %s"},
+    {"feishu.err.sign", "签名失败（参数或缓冲区无效）",
+     "signature failed (invalid arguments or buffer too small)"},
+    {"feishu.err.payload_buffer", "消息缓冲区不足", "message buffer too small"},
+    {"feishu.err.curl_signal", "curl 被信号 %d 终止",
+     "curl terminated by signal %d"},
+    {"feishu.err.curl_exit_snippet", "curl 退出码 %d；响应：%s",
+     "curl exit code %d; response: %s"},
+    {"feishu.err.curl_exit", "curl 退出码 %d", "curl exit code %d"},
+    {"feishu.err.response_empty", "响应为空，无法确认发送成功",
+     "empty response; delivery not confirmed"},
+    {"feishu.err.response_not_ok", "响应未确认成功：%s",
+     "response did not confirm success: %s"},
+    {"feishu.err.timeout", "发送超时（%d 秒）", "send timed out after %d s"},
+    {"feishu.err.redacted", "[已脱敏]", "[redacted]"},
+    {"watch.err.alerts_disabled",
+     "mtrtool: 告警未启用：请先设置 [alerts] enabled = true 再运行 watch。\n",
+     "mtrtool: alerts are disabled; set [alerts] enabled = true before running watch.\n"},
+    {"watch.err.webhook_missing",
+     "mtrtool: 未配置飞书 webhook（[alerts.feishu] webhook 或 MTRTOOL_FEISHU_WEBHOOK），无法运行 watch。\n",
+     "mtrtool: Feishu webhook is not configured ([alerts.feishu] webhook or MTRTOOL_FEISHU_WEBHOOK); cannot run watch.\n"},
+    {"watch.err.webhook_invalid",
+     "mtrtool: 飞书 webhook 地址无效（仅支持 http/https），无法运行 watch。\n",
+     "mtrtool: invalid Feishu webhook URL (http/https only); cannot run watch.\n"},
+    {"watch.err.timeout_invalid",
+     "mtrtool: 飞书 timeout_seconds 必须为正整数，无法运行 watch。\n",
+     "mtrtool: Feishu timeout_seconds must be positive; cannot run watch.\n"},
+    {"watch.err.no_rules",
+     "mtrtool: 所有告警规则均已禁用，无法运行 watch。\n",
+     "mtrtool: all alert rules are disabled; cannot run watch.\n"},
+    {"watch.err.init_failed", "mtrtool: watch 初始化失败：%s\n",
+     "mtrtool: failed to initialize watch: %s\n"},
+    {"watch.err.oom", "内存不足", "out of memory"},
+    {"watch.started",
+     "mtrtool watch 已启动：主机=%s 规则=%d（发送 SIGINT/SIGTERM 退出）\n",
+     "mtrtool watch started: host=%s rules=%d (send SIGINT/SIGTERM to stop)\n"},
+    {"watch.event.sent",
+     "mtrtool watch: 已发送告警：规则=%s 事件=%s 级别=%s\n",
+     "mtrtool watch: alert sent: rule=%s event=%s level=%s\n"},
+    {"watch.event.failed",
+     "mtrtool watch: 告警发送失败：规则=%s 事件=%s 级别=%s 原因：%s\n",
+     "mtrtool watch: alert send failed: rule=%s event=%s level=%s reason: %s\n"},
 
     /* Basic labels */
     {"common.na", "--", "--"},
@@ -168,14 +254,39 @@ i18n_lang_t i18n_get_lang(void) {
     return g_lang;
 }
 
-const char *i18n_get(const char *key) {
+const char *i18n_get_for(i18n_lang_t lang, const char *key) {
     if (!key) return "";
     for (size_t i = 0; i < sizeof(k_entries) / sizeof(k_entries[0]); i++) {
         if (strcmp(k_entries[i].key, key) == 0) {
-            return (g_lang == I18N_LANG_EN) ? k_entries[i].en : k_entries[i].zh;
+            return (lang == I18N_LANG_EN) ? k_entries[i].en : k_entries[i].zh;
         }
     }
     return key;
+}
+
+const char *i18n_get(const char *key) {
+    return i18n_get_for(g_lang, key);
+}
+
+void i18n_format_for(i18n_lang_t lang, char *out, size_t outsz,
+                      const char *key, ...) {
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    const char *fmt = i18n_get_for(lang, key);
+    va_list ap;
+    va_start(ap, key);
+    vsnprintf(out, outsz, fmt, ap);
+    va_end(ap);
+}
+
+void i18n_format(char *out, size_t outsz, const char *key, ...) {
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    const char *fmt = i18n_get_for(g_lang, key);
+    va_list ap;
+    va_start(ap, key);
+    vsnprintf(out, outsz, fmt, ap);
+    va_end(ap);
 }
 
 int i18n_lang_from_string(const char *code, i18n_lang_t *out_lang) {

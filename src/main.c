@@ -241,20 +241,23 @@ int main(int argc, char **argv) {
     }
 
     int rc = MTRTOOL_OK;
-    char runtime_err[256] = {0};
+    char runtime_err[512] = {0};
     if (strcmp(command, "tui") == 0) {
         rc = ui_run(&cfg);
     } else if (strcmp(command, "watch") == 0) {
+        /* alerts_watch_run prints its own localized diagnostics (including
+         * precondition failures); avoid a duplicate error.runtime line. */
         rc = alerts_watch_run(&cfg);
+        if (rc != MTRTOOL_OK) {
+            config_free(&cfg);
+            return 1;
+        }
+        config_free(&cfg);
+        return 0;
     } else {
         rc = feishu_send_test(&cfg, runtime_err, sizeof(runtime_err));
     }
 
-    if (rc == MTRTOOL_ERR_NOT_IMPLEMENTED) {
-        print_i18n_1(stderr, "stub.not_implemented", command);
-        config_free(&cfg);
-        return 2;
-    }
     if (rc == MTRTOOL_ERR_NO_TTY || rc == MTRTOOL_ERR_LOCALE ||
         rc == MTRTOOL_ERR_TERM) {
         /* ui_run already printed the localized environment diagnostic. */

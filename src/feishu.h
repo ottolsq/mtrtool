@@ -12,39 +12,118 @@ extern "C" {
 #endif
 
 /*
- * Feishu custom bot webhook sender (v0.1 skeleton: documented stubs).
+ * Feishu custom bot webhook sender (v0.3).
  *
  * Architecture reference: docs/architecture.md section 9.
- * Planned implementation: build JSON text payload, optional HMAC-SHA256
- * signature over timestamp + "\n" + secret using libcrypto, and send via
- * fork/exec /usr/bin/curl with --max-time. No secrets are logged in full.
+ * JSON text payload, optional HMAC-SHA256 Base64 signature via libcrypto,
+ * and delivery through fork/exec /usr/bin/curl (overridable with the
+ * MTRTOOL_CURL_PATH environment variable for tests; never set in production).
+ * Webhooks and secrets are never printed in full and are scrubbed from error
+ * diagnostics.
  */
 
 typedef struct {
     char hostname[128];
-    char rule_name[64];
+    char rule_name[64]; /* raw rule name: cpu/memory/swap/disk/io_busy/await */
     alert_level_t level;
     double value;
     double threshold;
     double duration_seconds;
-    double timestamp;
-    char message[512];
+    double timestamp; /* Unix epoch seconds used for display */
+    char message[512]; /* optional note / event type */
 } feishu_alert_t;
 
-/* Build JSON payload (TODO section 9). */
+/*
+ * Build a JSON payload using the current time for signing when
+ * cfg->feishu_secret is non-empty; when the secret is empty the payload is
+ * unsigned and never contains "timestamp"/"sign". Use
+ * feishu_build_signed_payload() when an explicit signing timestamp is needed.
+ *
+ * The text includes hostname, localized rule name, level, value, threshold,
+ * duration, readable time + epoch, and alert->message when non-empty.
+ * Returns MTRTOOL_OK, MTRTOOL_ERR_INVALID_ARG or MTRTOOL_ERR_BUFFER.
+ */
 int feishu_build_payload(const feishu_alert_t *alert, const config_t *cfg,
                          char *out, size_t outsz);
 
-/* Compute Base64(HMAC-SHA256(timestamp + "\n" + secret)) (TODO section 9). */
+/*
+ * Build a signed JSON payload with an explicit timestamp string (Unix epoch
+ * seconds, e.g. "1700000000"): adds top-level "timestamp" and "sign" fields.
+ * Requires cfg->feishu_secret to be non-empty. Returns MTRTOOL_OK,
+ * MTRTOOL_ERR_INVALID_ARG, MTRTOOL_ERR_BUFFER or MTRTOOL_ERR_IO.
+ */
+int feishu_build_signed_payload(const feishu_alert_t *alert, const config_t *cfg,
+                                const char *timestamp_str, char *out,
+                                size_t outsz);
+
+/* Build the localized test message payload (signed when secret is set). */
+int feishu_build_test_payload(const config_t *cfg, char *out, size_t outsz);
+
+/*
+ * Compute Base64(HMAC-SHA256(key=secret, msg=timestamp + "\n" + secret)).
+ * Empty timestamp/secret, NULL arguments or too small an output buffer return
+ * MTRTOOL_ERR_INVALID_ARG. Output is NUL-terminated.
+ */
 int feishu_sign(const char *timestamp, const char *secret,
                 char *out_base64, size_t outsz);
 
-/* Send a test message with /usr/bin/curl and report the result (TODO section 9). */
+/*
+ * Validate that a webhook looks like an http(s) URL with a non-empty host and
+ * no whitespace/control characters. Returns 1 when valid, 0 otherwise.
+ */
+int feishu_validate_webhook(const char *url);
+
+/*
+ * Redact a webhook URL to scheme://host (plus "/..." when a path exists), or
+ * "[redacted]" when it cannot be parsed. Returns 0 on success.
+ */
+int feishu_redact_webhook(const char *url, char *out, size_t outsz);
+
+/*
+ * Synchronous test-message send. On success prints a localized message to
+ * stdout and returns MTRTOOL_OK. On failure writes a localized, redacted
+ * diagnostic to errbuf and returns a negative status.
+ */
 int feishu_send_test(const config_t *cfg, char *errbuf, size_t errbuf_sz);
 
-/* Send an alert message; returns MTRTOOL_ERR_NOT_IMPLEMENTED in v0.1 (TODO section 9). */
+/*
+ * Start an asynchronous alert send (used by watch). At most one send may be
+ * in flight; while one is active this returns MTRTOOL_ERR_BUSY. The child is
+ * launched immediately and returns without waiting; the caller drives
+ * completion with feishu_poll_async(). On validation/launch failure a
+ * localized, redacted diagnostic is written to errbuf and a negative status
+ * is returned.
+ */
 int feishu_send_alert(const config_t *cfg, const feishu_alert_t *alert,
                       char *errbuf, size_t errbuf_sz);
+
+/* Async single in-flight send coordination (watch loop). */
+typedef enum {
+    FEISHU_ASYNC_IDLE = 0,
+    FEISHU_ASYNC_RUNNING,
+    FEISHU_ASYNC_SUCCESS,
+    FEISHU_ASYNC_FAILED
+} feishu_async_state_t;
+
+/* 1 while a child curl process is in flight (not yet reaped). */
+int feishu_has_async(void);
+
+/*
+ * Advance the in-flight send without blocking: nonblocking stdin write,
+ * bounded stdout/stderr read, waitpid(WNOHANG), and SIGKILL on timeout
+ * (timeout_seconds + 0.5 s grace) with bounded reaping. Returns 1 when the
+ * send completed during this call (see feishu_async_state()/message), 0
+ * otherwise.
+ */
+int feishu_poll_async(void);
+
+feishu_async_state_t feishu_async_state(void);
+
+/* Localized result detail for the last completed send (never contains secrets). */
+const char *feishu_async_message(void);
+
+/* Cancel and reap any in-flight send (SIGKILL + bounded waitpid loop). */
+void feishu_cancel_async(void);
 
 #ifdef __cplusplus
 }
