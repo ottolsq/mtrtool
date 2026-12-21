@@ -17,7 +17,8 @@ extern "C" {
  */
 
 #define METRICS_MAX_MOUNTS 16
-#define METRICS_MAX_SERVICES 64
+#define METRICS_MAX_DISKS 16
+#define METRICS_MAX_SERVICES 128
 
 typedef struct {
     char mount[128];
@@ -27,6 +28,15 @@ typedef struct {
     double used_bytes;
     double use_pct;
 } metrics_disk_usage_t;
+
+typedef struct {
+    char name[32]; /* whole-disk name, e.g. "vda" */
+    double read_kbps;
+    double write_kbps;
+    double await_ms;
+    double svctm_ms;
+    double busy_pct;
+} metrics_disk_io_t;
 
 typedef struct {
     char name[128];      /* systemd unit, Docker cgroup scope, or 12-char ID */
@@ -47,6 +57,9 @@ typedef struct {
  *   disk_read_kbps/disk_write_kbps KB/s from /proc/diskstats
  *   io_await_ms, io_svctm_ms      milliseconds
  *   io_busy_pct                   percent, iostat %util equivalent
+ *
+ * The aggregate disk_* / io_* fields cover all physical disks; per-device
+ * values are in disks[0..disk_io_count-1].
  */
 typedef struct {
     double timestamp; /* CLOCK_MONOTONIC seconds */
@@ -73,6 +86,9 @@ typedef struct {
     double io_await_ms;
     double io_svctm_ms;
     double io_busy_pct;
+
+    metrics_disk_io_t disks[METRICS_MAX_DISKS];
+    size_t disk_io_count;
 
     metrics_disk_usage_t disk_usages[METRICS_MAX_MOUNTS];
     size_t disk_usage_count;
@@ -110,6 +126,14 @@ int metric_ring_get(const metric_ring_t *ring, size_t index,
 size_t metric_ring_to_array(const metric_ring_t *ring, double *out, size_t max_n);
 
 /*
+ * Copy samples with timestamp >= now - window_seconds into out (oldest to
+ * newest). If more than max_n samples fall inside the window, the newest
+ * max_n are copied. Returns the number of values copied (0 when empty).
+ */
+size_t metric_ring_window(const metric_ring_t *ring, double now,
+                          double window_seconds, double *out, size_t max_n);
+
+/*
  * Counter baseline for delta calculations. A first sample, a non-finite
  * sample, a negative delta (counter reset/rollback), or a non-positive delta t
  * is discarded (returns 0) and the baseline is rebuilt from the current sample.
@@ -127,6 +151,79 @@ int counter_delta(counter_baseline_t *baseline, double value, double timestamp,
 /* Same as counter_delta but returns delta / dt as a per-second rate. */
 int counter_rate(counter_baseline_t *baseline, double value, double timestamp,
                  double *rate);
+
+/* ---------------- time-series store ---------------- */
+
+/* Scalar metric series kept for the TUI charts. */
+typedef enum {
+    METRICS_SERIES_CPU_PCT = 0,
+    METRICS_SERIES_MEM_USED_MB,
+    METRICS_SERIES_MEM_PCT,
+    METRICS_SERIES_SWAP_USED_MB,
+    METRICS_SERIES_SWAP_PCT,
+    METRICS_SERIES_GPU_UTIL_PCT,
+    METRICS_SERIES_GPU_MEM_USED_MB,
+    METRICS_SERIES_GPU_TEMP_C,
+    METRICS_SERIES_NET_PUBLIC_MBPS,
+    METRICS_SERIES_NET_INTERNAL_MBPS,
+    METRICS_SERIES_DISK_READ_KBPS,
+    METRICS_SERIES_DISK_WRITE_KBPS,
+    METRICS_SERIES_AWAIT_MS,
+    METRICS_SERIES_SVCTM_MS,
+    METRICS_SERIES_BUSY_PCT,
+    METRICS_SERIES_COUNT
+} metrics_series_t;
+
+/* Per-disk series kept for the Disk Details page. */
+typedef enum {
+    METRICS_DISK_SERIES_READ = 0,
+    METRICS_DISK_SERIES_WRITE,
+    METRICS_DISK_SERIES_AWAIT,
+    METRICS_DISK_SERIES_SVCTM,
+    METRICS_DISK_SERIES_BUSY,
+    METRICS_DISK_SERIES_COUNT
+} metrics_disk_series_t;
+
+/*
+ * Fixed-size collection of rings for all charted metrics. Rings are all
+ * allocated once in metrics_store_init; push/clear do no dynamic allocation.
+ * Mount and disk slots are matched by name across snapshots; missing items
+ * receive NAN samples so charts show gaps instead of fabricated values.
+ */
+typedef struct {
+    metric_ring_t series[METRICS_SERIES_COUNT];
+    metric_ring_t mount_use_pct[METRICS_MAX_MOUNTS];
+    metric_ring_t mount_used_bytes[METRICS_MAX_MOUNTS];
+    char mount_names[METRICS_MAX_MOUNTS][128];
+    metric_ring_t disk_series[METRICS_MAX_DISKS][METRICS_DISK_SERIES_COUNT];
+    char disk_names[METRICS_MAX_DISKS][32];
+    size_t capacity;
+} metrics_store_t;
+
+int metrics_store_init(metrics_store_t *store, size_t capacity);
+void metrics_store_free(metrics_store_t *store);
+void metrics_store_clear(metrics_store_t *store);
+void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapshot);
+
+const metric_ring_t *metrics_store_series(const metrics_store_t *store,
+                                          metrics_series_t id);
+const metric_ring_t *metrics_store_mount_series(const metrics_store_t *store,
+                                                const char *mount,
+                                                int used_bytes);
+const metric_ring_t *metrics_store_disk_series(const metrics_store_t *store,
+                                               const char *disk,
+                                               metrics_disk_series_t id);
+
+/* Service table sorting modes (descending; non-finite values sort last). */
+typedef enum {
+    METRICS_SORT_CPU = 0,
+    METRICS_SORT_MEMORY,
+    METRICS_SORT_IO,
+    METRICS_SORT_NAME
+} metrics_sort_mode_t;
+
+void metrics_sort_services(metrics_service_t *services, size_t count,
+                           metrics_sort_mode_t mode);
 
 #ifdef __cplusplus
 }

@@ -251,6 +251,11 @@ int main(int argc, char **argv) {
         config_free(&cfg);
         return 2;
     }
+    if (rc == MTRTOOL_ERR_NO_TTY) {
+        /* ui_run already printed the localized TTY/TERM diagnostic. */
+        config_free(&cfg);
+        return 1;
+    }
     if (rc != MTRTOOL_OK) {
         print_i18n_1(stderr, "error.runtime",
                      runtime_err[0] ? runtime_err : mtrtool_status_str((mtrtool_status_t)rc));

@@ -16,14 +16,14 @@ typedef struct {
 
 static const i18n_entry_t k_entries[] = {
     /* Version / help */
-    {"version.suffix", "（v0.1 架构与骨架）", " (v0.1 architecture + skeleton)"},
+    {"version.suffix", "", ""},
     {"help.usage", "用法：mtrtool [选项] [子命令]", "Usage: mtrtool [options] [command]"},
     {"help.commands", "子命令：", "Commands:"},
     {"help.cmd.tui", "启动终端仪表盘（默认）", "Start the terminal dashboard (default)"},
-    {"help.cmd.watch", "以常驻告警模式运行（可由 systemd 用户服务托管）",
-     "Run as a background alert daemon (for a systemd user service)"},
-    {"help.cmd.test_feishu", "向已配置的飞书 webhook 发送测试消息",
-     "Send a test message to the configured Feishu webhook"},
+    {"help.cmd.watch", "以常驻告警模式运行（v0.3 实现；可由 systemd 用户服务托管）",
+     "Run as a background alert daemon (v0.3; for a systemd user service)"},
+    {"help.cmd.test_feishu", "向已配置的飞书 webhook 发送测试消息（v0.3 实现）",
+     "Send a test message to the configured Feishu webhook (v0.3)"},
     {"help.options", "选项：", "Options:"},
     {"help.opt.help", "显示本帮助并退出", "Show this help and exit"},
     {"help.opt.version", "显示版本并退出", "Show version and exit"},
@@ -41,7 +41,7 @@ static const i18n_entry_t k_entries[] = {
     {"help.ex.4", "mtrtool test-feishu          # 测试飞书 webhook",
      "mtrtool test-feishu          # test Feishu webhook"},
 
-    /* CLI errors and skeleton stub messages */
+    /* CLI errors and stub messages */
     {"error.unknown_option", "mtrtool: 未知选项：%s\n", "mtrtool: unknown option: %s\n"},
     {"error.missing_value", "mtrtool: 选项缺少参数：%s\n",
      "mtrtool: option requires a value: %s\n"},
@@ -54,15 +54,24 @@ static const i18n_entry_t k_entries[] = {
     {"error.config_load", "mtrtool: 配置加载失败：%s\n",
      "mtrtool: failed to load config: %s\n"},
     {"error.runtime", "mtrtool: 执行失败：%s\n", "mtrtool: execution failed: %s\n"},
+    {"error.notty", "mtrtool: 交互式 TUI 需要在真实终端（TTY）中运行。\n",
+     "mtrtool: the interactive TUI must run in a real terminal (TTY).\n"},
+    {"error.term_dumb",
+     "mtrtool: 当前 TERM=dumb 不受支持，请使用支持 ANSI/UTF-8 的终端。\n",
+     "mtrtool: TERM=dumb is not supported; use a terminal supporting ANSI/UTF-8.\n"},
     {"stub.not_implemented",
-     "mtrtool: 子命令 '%s' 在 v0.1 骨架中尚未实现（计划于后续里程碑实现）。\n",
-     "mtrtool: subcommand '%s' is not implemented in the v0.1 skeleton (planned for a later milestone).\n"},
+     "mtrtool: 子命令 '%s' 尚未实现（计划于 v0.3 实现）。\n",
+     "mtrtool: subcommand '%s' is not implemented yet (planned for v0.3).\n"},
 
-    /* Basic labels (future TUI pages / tables) */
+    /* Basic labels */
     {"common.na", "--", "--"},
     {"label.cpu", "CPU 利用率", "CPU Usage"},
     {"label.memory", "内存", "Memory"},
+    {"label.mem_used", "内存使用量", "Memory Used"},
+    {"label.mem_pct", "内存利用率", "Memory Usage"},
     {"label.swap", "Swap", "Swap"},
+    {"label.swap_used", "Swap 使用量", "Swap Used"},
+    {"label.swap_pct", "Swap 利用率", "Swap Usage"},
     {"label.gpu", "GPU", "GPU"},
     {"label.gpu.none", "未检测到 GPU", "No GPU detected"},
     {"label.net.public_tx", "公网出带宽", "Public TX"},
@@ -81,7 +90,55 @@ static const i18n_entry_t k_entries[] = {
     {"table.cpu", "%CPU", "%CPU"},
     {"table.memory", "内存", "Memory"},
     {"table.input", "输入/s", "Input/s"},
-    {"table.output", "输出/s", "Output/s"}
+    {"table.output", "输出/s", "Output/s"},
+
+    /* TUI status, footer and help */
+    {"status.lang", "语言", "Lang"},
+    {"status.window", "窗口", "Window"},
+    {"status.state", "状态", "State"},
+    {"status.running", "运行中", "Running"},
+    {"status.paused", "已暂停", "PAUSED"},
+    {"status.sort", "排序", "Sort"},
+    {"status.page", "页", "Page"},
+    {"lang.zh", "中文 (zh)", "中文 (zh)"},
+    {"lang.en", "English (en)", "English (en)"},
+    {"sort.cpu", "%CPU", "%CPU"},
+    {"sort.memory", "内存", "Memory"},
+    {"sort.io", "IO", "IO"},
+    {"keys.hint",
+     "1/2/3 页面  ←/→ 窗口  l 语言  p 暂停  r 重置  ? 帮助  q 退出",
+     "1/2/3 Page  ←/→ Window  l Lang  p Pause  r Reset  ? Help  q Quit"},
+    {"help.title", "mtrtool 帮助", "mtrtool Help"},
+    {"help.key.page", "1/2/3  切换页面（总览 / 服务 / 磁盘详情）",
+     "1/2/3  Switch page (Overview / Services / Disk Details)"},
+    {"help.key.window", "←/→  切换时间窗口（60s / 5min / 15min）",
+     "←/→  Switch time window (60s / 5min / 15min)"},
+    {"help.key.scroll", "↑/↓  滚动或选择条目（服务页选择行）",
+     "↑/↓  Scroll or select (services row)"},
+    {"help.key.lang", "l  切换界面语言（中文 / English）",
+     "l  Toggle interface language (Chinese / English)"},
+    {"help.key.pause", "p  暂停 / 恢复采样与刷新",
+     "p  Pause / resume sampling and refresh"},
+    {"help.key.reset", "r  清空历史并重建采样基线",
+     "r  Clear history and rebuild sampling baselines"},
+    {"help.key.sort", "c/m/i  服务按 %CPU / 内存 / IO 排序",
+     "c/m/i  Sort services by %CPU / Memory / IO"},
+    {"help.key.help", "?  显示本帮助（任意键关闭）",
+     "?  Show this help (any key closes)"},
+    {"help.key.quit", "q  退出并恢复终端", "q  Quit and restore the terminal"},
+    {"help.source", "数据来源：/proc、/sys、/sys/fs/cgroup（cgroup v2）",
+     "Data sources: /proc, /sys, /sys/fs/cgroup (cgroup v2)"},
+    {"help.close", "按任意键关闭", "Press any key to close"},
+
+    /* Page placeholders */
+    {"services.empty", "暂无活跃服务（cgroup v2 无数据或不可读）",
+     "No active services (cgroup v2 unavailable or empty)"},
+    {"disk.empty", "暂无磁盘 IO 数据", "No disk IO data available"},
+    {"disk.label", "磁盘", "Disk"},
+    {"mount.empty", "暂无挂载点数据", "No mount data available"},
+    {"mount.header", "挂载点使用情况", "Mount Usage"},
+    {"chart.no_data", "无数据", "No data"},
+    {"screen.too_small", "终端窗口过小", "Terminal too small"}
 };
 
 static i18n_lang_t g_lang = I18N_LANG_ZH;

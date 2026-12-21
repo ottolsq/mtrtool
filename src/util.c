@@ -15,13 +15,15 @@ const char *mtrtool_status_str(mtrtool_status_t status) {
     case MTRTOOL_ERR_INVALID_ARG:
         return "invalid argument";
     case MTRTOOL_ERR_NOT_IMPLEMENTED:
-        return "not implemented in v0.1 skeleton";
+        return "not implemented";
     case MTRTOOL_ERR_IO:
         return "I/O error";
     case MTRTOOL_ERR_PARSE:
         return "parse error";
     case MTRTOOL_ERR_NOMEM:
         return "out of memory";
+    case MTRTOOL_ERR_NO_TTY:
+        return "interactive terminal required";
     }
     return "unknown error";
 }
@@ -104,6 +106,44 @@ size_t utf8_display_width_n(const char *s, size_t n) {
 size_t utf8_display_width(const char *s) {
     if (!s) return 0;
     return utf8_display_width_n(s, strlen(s));
+}
+
+size_t utf8_truncate_to_width(const char *src, size_t max_cols,
+                              char *out, size_t outsz) {
+    if (!out || outsz == 0) return 0;
+    out[0] = '\0';
+    if (!src) return 0;
+    const unsigned char *p = (const unsigned char *)src;
+    size_t remaining = strlen(src);
+    size_t width = 0;
+    size_t written = 0;
+    while (remaining > 0 && p[0] != '\0') {
+        uint32_t cp = 0;
+        size_t used = 0;
+        size_t char_width = 1;
+        if (decode_utf8(p, remaining, &cp, &used)) {
+            int w = wcwidth((wchar_t)cp);
+            if (w > 0) {
+                char_width = (size_t)w;
+            } else if (w < 0) {
+                char_width = 1;
+            } else {
+                char_width = 0;
+            }
+        } else {
+            used = 1;
+            char_width = 1;
+        }
+        if (width + char_width > max_cols) break;
+        if (written + used + 1 > outsz) break;
+        memcpy(out + written, p, used);
+        written += used;
+        width += char_width;
+        p += used;
+        remaining -= used;
+    }
+    out[written] = '\0';
+    return written;
 }
 
 static void format_scaled(double value, char *out, size_t outsz,

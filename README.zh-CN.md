@@ -9,26 +9,38 @@
 
 ## 项目简介与当前状态
 
-`mtrtool` 面向 2 vCPU / 3.6 GiB RAM 的 Ubuntu 24.04 单机场景，目标是在低开销下提供 CPU、内存/Swap、GPU（如有）、公网/内网出带宽、磁盘使用与 IO、服务资源表的终端仪表盘，并支持阈值告警与飞书通知。
+`mtrtool` 面向 2 vCPU / 3.6 GiB RAM 的 Ubuntu 24.04 单机场景，提供低开销的终端仪表盘，展示 CPU、内存/Swap、GPU（如有）、公网/内网出带宽、磁盘使用与 IO、服务资源表，并计划支持阈值告警与飞书通知。
 
-**当前阶段：v0.1 架构 + 仓库骨架（skeleton only）。** 采集器、TUI、告警与飞书发送尚未实现，不会伪造数据。
+**当前阶段：v0.2 —— 全部真实采集器、内存环形缓冲、三页 ncursesw TUI 折线图与中英实时切换已实现。** `watch`、`test-feishu` 与飞书告警发送仍为占位，计划在 v0.3 实现。
 
 已经可用：
 
 - `Makefile`：`make` 构建仓库根目录的 `mtrtool`（`build/obj/*.o`），`-std=c11 -O2 -Wall -Wextra -Werror` 零警告；`make test` 在工具链支持时使用 ASan + UBSan 构建并运行单元测试；`make clean`。
-- CLI 解析：`--help`/`-h`、`--version`、`--lang zh|en`、`--config <path>`、子命令 `tui`（默认）/`watch`/`test-feishu`；帮助与版本不需要 TTY，退出码 0；错误提示双语。
-- 配置解析：`src/config.c` 实现 INI 解析（`[section]`、`key = value`、`#`/`;` 整行注释与安全行尾注释、空白裁剪、成对单/双引号、行号错误、未知键/未知段警告）、默认值、范围校验、`MTRTOOL_FEISHU_WEBHOOK`/`MTRTOOL_FEISHU_SECRET` 覆盖，以及含密钥配置文件权限过宽的警告（不建议自动改权限，仅提示）。
-- 双语字符串表：`src/i18n.c`（`i18n_set_lang` / `i18n_get`，默认 zh，未知 key 返回 key 本身）。
-- 基础工具：UTF-8 显示宽度（`wcwidth`，CJK=2，非法字节安全处理）；`format_bytes` / `format_rate` / `format_ms`。
+- CLI 解析：`--help`/`-h`、`--version`（输出 `mtrtool 0.2.0`）、`--lang zh|en`、`--config <path>`、子命令 `tui`（默认）/`watch`/`test-feishu`；帮助与版本不需要 TTY，退出码 0；错误提示双语。
+- 配置解析：`src/config.c` 实现 INI 解析（`[section]`、`key = value`、`#`/`;` 整行注释与安全行尾注释、空白裁剪、成对单/双引号、行号错误、未知键/未知段警告）、默认值、范围校验、`MTRTOOL_FEISHU_WEBHOOK`/`MTRTOOL_FEISHU_SECRET` 覆盖，以及含密钥配置文件权限过宽的警告（仅提示，不自动改权限）。
+- 双语字符串表：`src/i18n.c`（`i18n_set_lang` / `i18n_get`，默认 zh，未知 key 返回 key 本身）；CLI、TUI 标签、帮助、占位、状态与错误提示均为双语。
+- 基础工具：UTF-8 显示宽度与按宽度安全截断（`wcwidth`，CJK=2，非法字节安全处理）；`format_bytes` / `format_rate` / `format_ms`。
 - Braille 画布与折线图：`src/charts.c` 提供 2×4 子像素 Braille 画布与 `braille_chart_render`，自动缩放、空/单点/平线/NaN 安全处理。
-- 指标数据结构与辅助：`src/metrics.h/.c` 定义快照、磁盘、服务记录、环形缓冲 `metric_ring_*` 与计数器 `counter_delta`（计数回退时丢弃样本并重建基线）。
-- 单元测试：`tests/test_unit.c` 覆盖配置解析/默认值/环境变量/行号错误、i18n 切换、UTF-8 宽度、格式化、Braille 画布与折线、环形缓冲与 Δ 公式、占位模块返回未实现。
+- 指标数据结构与辅助：`src/metrics.h/.c` 定义快照、逐盘 IO 记录、磁盘使用、服务记录、固定大小的环形缓冲 `metric_ring_*`、时间窗口提取 `metric_ring_window`、为所有标量/磁盘/挂载序列预分配固定环形缓冲的 `metrics_store_t`、计数器 `counter_delta`（计数回退时丢弃样本并重建基线），以及服务排序（CPU / 内存 / IO / 名称）。
+- 采集器（`src/collectors.c/.h`，直读 `/proc`、`/sys`、`statvfs`、cgroup v2；1 s 热路径不 fork/exec/subprocess）：
+  - CPU 利用率：`/proc/stat` 首行（`busy = total - idle - iowait`）。
+  - 内存与 Swap：`/proc/meminfo` 的已用 MB / 百分比（`MemTotal - MemAvailable`、`SwapTotal - SwapFree`）。
+  - 网络出带宽 Mbps：`/proc/net/dev`，按配置的逗号分隔公网/内网接口列表累加；忽略 `lo`，接口缺失显示 `--`。
+  - 磁盘使用：对 `/proc/mounts` 中真实挂载点调用 `statvfs`，跳过伪文件系统、overlay/tmpfs 及重复设备。
+  - 磁盘 IO：`/proc/diskstats` 仅统计整盘（通过 `/sys/class/block/<dev>/partition` 加名称规则跳过分区，跳过 loop/ram/sr/zram/fd）：读/写 KB/s、await ms、svctm ms、busy%；按设备维护基线并输出聚合值；分母为 0 显示 `--`。
+  - 服务资源：cgroup v2（`/sys/fs/cgroup`），仅收集活跃 cgroup（`pids.current > 0`）；覆盖 systemd 系统/用户 `.service` 单元、`.scope` 单元（如 `orca-daemon.scope`）与 Docker cgroup（`docker-<id>.scope` 显示为 `docker:<12位ID>`）；排除 `.slice` 中间节点、`init.scope`、非服务单元类型（`.socket`、`.mount` 等）与普通非单元 cgroup 目录。列：Tasks、%CPU（`Δusage_usec`）、Memory（`memory.current`）、Input/s（`Δio.stat rbytes`）、Output/s（`Δio.stat wbytes`）；首样本与缺失字段显示 `--`，消失的 cgroup 清理状态，新出现的 cgroup 首样本只建基线。
+  - GPU：启动时探测 NVIDIA（`/dev/nvidia*` 加可执行 `nvidia-smi`，仅存在时查询）或 AMD sysfs（`gpu_busy_percent` / 显存 / hwmon 温度）。本机无 GPU 时不产生任何子进程，界面显示本地化“未检测到 GPU”提示。
+  - 所有速率使用单调时钟真实 `Δt`；首样本与计数器回退丢弃样本并重建基线；缺失/不可读数据降级为 `--`，不会崩溃。
+- TUI（`src/ui.c/.h`，ncursesw）：
+  - 三个页面：**1 总览**（CPU、内存使用量/利用率、Swap 使用量/利用率、GPU（有则折线，无则本地化提示）、公网/内网出带宽、磁盘使用、磁盘读/写、await、svctm、busy；每项均有折线图、当前值与 Y 轴 min/max 标注）、**2 服务**（实时表格，`c/m/i` 分别按 %CPU/内存/IO 排序，`↑/↓` 选择与滚动，无服务时本地化占位）、**3 磁盘详情**（按物理盘显示更大的读/写/await/svctm/busy 折线图及挂载点使用条形图；支持多盘/多挂载点纵向滚动）。
+  - 按键：`1/2/3` 切页；`←/→` 时间窗口 60s / 5min / 15min（超过 `history_seconds` 自动截断）；`l` 实时切换中英；`p` 暂停/恢复采样与刷新（显示暂停标记，不产生假 Δt 尖峰）；`r` 清空历史并重建基线；`↑/↓` 滚动/选择；`c/m/i` 服务排序；`?` 帮助浮层（任意键关闭）；`q` 退出。
+  - 顶栏显示主机名、本地时间与页面指示；底部显示当前语言、时间窗口、运行/暂停状态、服务页排序方式及按键提示；颜色按 warn/crit 阈值着色，无颜色终端自动退化单色。
+  - 进入 alternate screen，处理 `KEY_RESIZE`，`q`/`SIGINT`/`SIGTERM` 退出时恢复终端与光标；非 TTY 或 `TERM=dumb` 输出本地化错误并非零退出。
+- 单元测试（`tests/test_unit.c` 与 `tests/fixtures/`）：配置解析/默认值/环境变量/行号错误、i18n 切换与新增 TUI 文案、UTF-8 宽度与截断、格式化、Braille 画布与折线（空/单点/平线/NaN 断点/缩放）、环形缓冲与 Δ 公式、指标存储窗口/提取/重置与挂载/磁盘槽位、服务排序、使用注入 fixture 路径的采集公式测试（CPU、内存/Swap、网络 Mbps、磁盘 IO await/svctm/busy、分母为 0、计数器回退、缺失数据、磁盘使用过滤/去重、cgroup v2 解析/过滤/增量/新 cgroup 首样本/回退、无 GPU 行为），以及剩余告警/飞书占位测试。
 - 示例与配置：`config.example.ini`、`systemd/mtrtool.service`、`LICENSE`、`docs/architecture.md`（架构文档原文副本）。
 
-仍为占位（stub，调用返回 `MTRTOOL_ERR_NOT_IMPLEMENTED`，CLI 子命令向 stderr 输出本地化“v0.1 骨架尚未实现”并以非零码 2 退出）：
+仍为占位（调用返回 `MTRTOOL_ERR_NOT_IMPLEMENTED`；`watch` 与 `test-feishu` 向 stderr 输出本地化“尚未实现（计划于 v0.3 实现）”并以退出码 2 结束）：
 
-- `src/collectors.c`：CPU/内存/网络/磁盘/磁盘使用/服务/GPU 采集器。
-- `src/ui.c`：ncursesw TUI 三页面与按键交互。
 - `src/alerts.c`：告警状态机与 `watch` 常驻循环。
 - `src/feishu.c`：飞书 JSON 构造、HMAC 签名、`curl` 发送、`test-feishu`。
 
@@ -36,7 +48,7 @@
 
 - 构建工具：`gcc`（本机 13.3）、`make`。
 - 头文件/库：`libncurses-dev`（Ubuntu 官方包，提供 `/usr/include/ncurses.h` 与 `-lncursesw`）、libcrypto（`libssl-dev` 已存在，链接 `-lcrypto`）。
-- 运行时：使用系统已有的 `libncursesw6`、`libcrypto3` 与 `/usr/bin/curl`（飞书 webhook 发送用），**不新增运行时依赖**。本阶段不安装任何包、不修改系统文件。
+- 运行时：使用系统已有的 `libncursesw6`、`libcrypto3` 与 `/usr/bin/curl`（未来飞书 webhook 发送用），**不新增运行时依赖**。
 
 ## 构建、测试与运行
 
@@ -46,9 +58,11 @@ make test
 ./mtrtool --help
 ./mtrtool --version
 ./mtrtool --lang en --help
+./mtrtool                 # 启动 TUI（需要真实 TTY 且 TERM != dumb）
+./mtrtool tui --lang en   # 英文界面
 ```
 
-说明：`make test` 需要从仓库根目录执行（测试读取 `tests/fixtures/`）。默认子命令为 `tui`，当前版本会输出“未实现”提示并以退出码 2 结束。
+说明：`make test` 需要从仓库根目录执行（测试读取 `tests/fixtures/`）。默认子命令为 `tui`；非 TTY 输入/输出或 `TERM=dumb` 会输出本地化错误并非零退出。`watch` 与 `test-feishu` 仍为 v0.3 占位，退出码 2。
 
 ## 配置
 
@@ -57,35 +71,35 @@ make test
 - 环境变量：`MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`（非空时覆盖配置文件中的 `webhook` / `secret`）。
 - **切勿把真实 webhook 或 secret 提交到仓库。** 推荐用环境变量或权限为 `0600` 的配置文件；若配置文件含非空 webhook/secret 且对 group/other 可读，程序只打印风险警告，不自动修改权限。
 - 默认配置文件不存在时回退到内置默认值；显式传入的 `--config` 文件不存在或解析失败会报错并退出非零。
-- 配置项覆盖：`[general] language`；`[sampling]` 四项采样间隔；`[network]` 公网/内网接口列表（逗号分隔，默认 `eth0` / `tailscale0`）；`[alerts] enabled`；`[alerts.feishu] webhook/secret/timeout_seconds`；六条规则 `[rules.cpu]`、`[rules.memory]`、`[rules.swap]`、`[rules.disk]`、`[rules.io_busy]`、`[rules.await]` 的 `enabled/warn/crit/for_seconds/cooldown_seconds`。
+- 配置项覆盖：`[general] language`；`[sampling]` 的 `interval_seconds`、`history_seconds`（每个序列的历史点数与图表最大窗口）、`disk_usage_seconds`、`services_seconds`；`[network]` 公网/内网接口列表（逗号分隔，默认 `eth0` / `tailscale0`）；`[alerts] enabled`；`[alerts.feishu]` 的 `webhook`/`secret`/`timeout_seconds`；六条规则 `[rules.cpu]`、`[rules.memory]`、`[rules.swap]`、`[rules.disk]`、`[rules.io_busy]`、`[rules.await]` 的 `enabled/warn/crit/for_seconds/cooldown_seconds`（阈值同时用于 TUI 着色；规则判定本身在 v0.3 实现）。
 
-## 指标口径摘要（计划于 v0.2 实现）
+## 指标口径摘要（v0.2 已实现）
 
-所有速率均用单调时钟真实间隔 `Δt` 计算；计数器回退（Δ<0）丢弃该样本并重建基线。
+所有速率均用单调时钟真实间隔 `Δt` 计算；计数器回退（Δ<0）丢弃该样本并重建基线；不可用数据显示 `--`。
 
 | 指标 | 数据源 | 口径 |
 |---|---|---|
 | CPU 利用率 % | `/proc/stat` 首行 `cpu` | `busy = total - idle - iowait`；`Δbusy / Δtotal × 100` |
 | 内存 / Swap | `/proc/meminfo` | 内存 `used = MemTotal - MemAvailable`（MB 与 %）；Swap 单独计算 `SwapTotal - SwapFree` |
-| GPU | `/dev/nvidia*` + `nvidia-smi` 或 AMD sysfs | 存在才采集；本机无 GPU，不产生子进程 |
-| 公网 / 内网出带宽 Mbps | `/proc/net/dev` | 配置接口的 `Δtx_bytes × 8 / 1_000_000 / Δt`；默认 public=`eth0`、internal=`tailscale0`（单网卡口径误差已在架构文档标注） |
-| 磁盘使用 | `statvfs` | 真实挂载文件系统已用/总量/百分比，跳过伪文件系统 |
+| GPU | `/dev/nvidia*` + `nvidia-smi` 或 AMD sysfs | 存在 GPU 才采集（2 s）；无 GPU 不产生子进程并显示本地化提示 |
+| 公网 / 内网出带宽 Mbps | `/proc/net/dev` | 配置接口的 `Δtx_bytes × 8 / 1_000_000 / Δt`；默认 public=`eth0`、internal=`tailscale0`；多个逗号分隔接口求和；忽略 `lo`；单网卡口径误差已在架构文档标注 |
+| 磁盘使用 | `statvfs` | 真实挂载文件系统已用/总量/百分比，跳过伪文件系统、overlay/tmpfs 及重复设备（默认 5 s） |
 | 磁盘读/写 KB/s | `/proc/diskstats` | 整盘 `Δsectors × 512 / 1024 / Δt` |
-| IO await ms | `/proc/diskstats` | `(Δms_reading + Δms_writing) / Δ(reads + writes)` |
-| IO svctm ms | `/proc/diskstats` | `Δms_doing_IO / Δ(reads + writes)`（近似口径） |
+| IO await ms | `/proc/diskstats` | `(Δms_reading + Δms_writing) / Δ(reads + writes)`（分母为 0 显示 `--`） |
+| IO svctm ms | `/proc/diskstats` | `Δms_doing_IO / Δ(reads + writes)`（近似口径；分母为 0 显示 `--`） |
 | IO busy % | `/proc/diskstats` | `Δms_doing_IO / Δwall_ms × 100` |
-| 服务表 | cgroup v2 | Service / Tasks (`pids.current`) / %CPU (`Δusage_usec`) / Memory (`memory.current`) / Input/s (`Δrbytes`) / Output/s (`Δwbytes`)；覆盖活跃 systemd 系统/用户服务与 Docker cgroup scope |
+| 服务表 | cgroup v2 | Service / Tasks (`pids.current`) / %CPU（`Δusage_usec / (Δt×1e6) × 100`，可 >100）/ Memory (`memory.current`) / Input/s（`Δrbytes / Δt`）/ Output/s（`Δwbytes / Δt`）；覆盖活跃 systemd 系统/用户服务、`.scope` 与 Docker scope；排除 `.slice` 中间节点及非服务 cgroup；采样间隔 2 s |
 
-## TUI 计划按键
+## TUI 按键（v0.2 已实现）
 
-页面：`1` 总览（Overview）、`2` 服务（Services）、`3` 磁盘详情（Disk Details）。每项指标显示当前值 + Braille 折线 + min/max，无数据显示 `--`。
+页面：`1` 总览、`2` 服务、`3` 磁盘详情。每项折线指标显示当前值 + Braille 折线图 + Y 轴 min/max 标注；无数据显示 `--`；窗口内无数据时显示空坐标。
 
-按键：`1/2/3` 切页；`←/→` 切换时间窗口（60s / 5min / 15min）；`l` 中英切换；`p` 暂停采集显示；`r` 清空当前窗口；`?` 帮助；`q` 退出。
+按键：`1/2/3` 切页；`←/→` 切换时间窗口（60s / 5min / 15min，超过 `history_seconds` 自动截断）；`↑/↓` 滚动或选择服务行；`l` 中英切换；`p` 暂停/恢复采样与显示刷新；`r` 清空历史并重建基线；`c/m/i` 服务按 %CPU / 内存 / IO 排序；`?` 帮助浮层（任意键关闭）；`q` 退出。
 
-## 飞书告警与 `watch` 概述
+## 飞书告警与 `watch` 概述（计划于 v0.3 实现）
 
 - 告警规则：`enabled`、`warn`、`crit`、`for_seconds`（持续越线后触发）、`cooldown_seconds`（同级冷却）、滞回恢复（`value <= warn` 恢复；CRIT 降回 WARN 用 `value <= crit`）、级别升级、恢复通知。
-- 由 `mtrtool watch` 常驻进程负责采集、判定与发送；TUI 默认只读展示，不重复发告警。
+- 由 `mtrtool watch` 常驻进程负责采集、判定与发送；TUI 默认只读，不重复发告警。
 - 飞书自定义机器人 webhook：JSON `msg_type: "text"`，消息含主机名、规则名（按语言）、级别、当前值、阈值、持续时长、时间戳；可选签名按 `timestamp + "\n" + secret` 做 HMAC-SHA256 后 Base64，附 `timestamp`/`sign`；通过 `fork` + `exec /usr/bin/curl` 发送，不链接 libcurl。`mtrtool test-feishu` 发送测试消息并打印结果（v0.3 实现）。
 
 `mtrtool watch` 与 `systemd/mtrtool.service` 使用步骤（v0.3 起可用）：
@@ -99,8 +113,8 @@ make test
 
 ## 路线图
 
-- **v0.1（当前）**：架构文档 + 仓库骨架（Makefile、配置示例、systemd 单元、README、LICENSE、CLI/i18n/配置解析/Braille 画布/环形缓冲与单元测试；采集/TUI/告警/飞书为占位）。
-- **v0.2**：全部采集器 + `metrics` 环形缓冲接入 + TUI 三页折线图 + 中英切换。
+- **v0.1**：架构文档 + 仓库骨架（Makefile、配置示例、systemd 单元、README、LICENSE、CLI/i18n/配置解析/Braille 画布/环形缓冲与单元测试）。
+- **v0.2（当前）**：全部采集器 + `metrics` 环形缓冲接入 + TUI 三页折线图 + 中英实时切换 + 扩充 fixture/单元测试与 PTY 集成验证。
 - **v0.3**：告警状态机 + 飞书发送/签名 + `watch` + `test-feishu` + systemd 用户服务实测。
 - **后续**：事件日志持久化、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。
 

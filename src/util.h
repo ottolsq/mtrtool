@@ -20,6 +20,14 @@ size_t utf8_display_width(const char *s);
 /* Display width of the first n bytes of s (does not read past s + n). */
 size_t utf8_display_width_n(const char *s, size_t n);
 
+/*
+ * Copy at most max_cols terminal cells of src into out (UTF-8 boundaries are
+ * preserved; the result is always NUL-terminated when outsz > 0). Returns the
+ * number of bytes written excluding the NUL terminator.
+ */
+size_t utf8_truncate_to_width(const char *src, size_t max_cols,
+                              char *out, size_t outsz);
+
 /* Format a byte count using B / KB / MB / GB / TB (1024-based). */
 void format_bytes(double bytes, char *out, size_t outsz);
 
