@@ -82,6 +82,7 @@ typedef struct {
     int selected;
     int scroll[3];
     double *chart_buf;
+    double *chart_ts;
     size_t chart_buf_cap;
     char *chart_text;
     size_t chart_text_cap;
@@ -253,9 +254,11 @@ static void draw_chart_cell(ui_state_t *st, const view_t *view, int vrow, int co
 
     size_t n = 0;
     double *vals = st->chart_buf;
-    if (cell->ring && st->have_samples && st->chart_buf && st->chart_buf_cap > 0) {
-        n = metric_ring_window(cell->ring, st->display_now, window, vals,
-                               st->chart_buf_cap);
+    double *ts = st->chart_ts;
+    if (cell->ring && st->have_samples && st->chart_buf && st->chart_ts &&
+        st->chart_buf_cap > 0) {
+        n = metric_ring_window_timed(cell->ring, st->display_now, window, vals,
+                                     ts, st->chart_buf_cap);
     }
     double min_v = NAN, max_v = NAN;
     int finite_count = 0;
@@ -311,9 +314,27 @@ static void draw_chart_cell(ui_state_t *st, const view_t *view, int vrow, int co
     size_t required = braille_chart_render_size(chart_w, chart_h);
     const char *canvas_out = NULL;
     if (required > 0 && st->chart_text && required <= st->chart_text_cap) {
+        double nominal = st->cfg.interval_seconds > 0
+                             ? (double)st->cfg.interval_seconds
+                             : 1.0;
+        if (st->cfg.services_seconds > 0 &&
+            (double)st->cfg.services_seconds < nominal) {
+            nominal = (double)st->cfg.services_seconds;
+        }
+        if (st->cfg.disk_usage_seconds > 0 &&
+            (double)st->cfg.disk_usage_seconds < nominal) {
+            nominal = (double)st->cfg.disk_usage_seconds;
+        }
+        double max_gap = nominal * 1.5;
+        if (max_gap < 1.0) max_gap = 1.0;
+        double start_t = st->display_now - window;
+        double end_t = st->display_now;
         const double *series = n > 0 ? vals : NULL;
-        if (braille_chart_render(series, n, chart_w, chart_h, st->chart_text,
-                                 st->chart_text_cap) == 0) {
+        const double *series_ts = (n > 0 && ts) ? ts : NULL;
+        if (braille_chart_render_timed(series_ts, series, n, start_t, end_t,
+                                       max_gap, chart_w, chart_h,
+                                       st->chart_text,
+                                       st->chart_text_cap) == 0) {
             canvas_out = st->chart_text;
         }
     }
@@ -358,6 +379,8 @@ static const metrics_disk_usage_t *pick_primary_mount(const metrics_snapshot_t *
 
 static void draw_overview(ui_state_t *st, view_t *view, double window) {
     chart_cell_t cells[UI_MAX_CELLS];
+    char pub_label[192];
+    char int_label[192];
     int n = 0;
     int cell_h = (LINES >= 28) ? 4 : 3;
     const metrics_snapshot_t *s = &st->snap;
@@ -410,12 +433,21 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
         snprintf(gc->value, sizeof(gc->value), "%s", i18n_get("label.gpu.none"));
     }
 
-    set_cell(&cells[n++], "label.net.public_tx", VF_MBPS, s->net_public_tx_mbps,
+    int pub_idx = n++;
+    set_cell(&cells[pub_idx], "label.net.public_tx", VF_MBPS, s->net_public_tx_mbps,
              metrics_store_series(&st->store, METRICS_SERIES_NET_PUBLIC_MBPS),
              cell_h, 0, 0.0, 0.0);
-    set_cell(&cells[n++], "label.net.internal_tx", VF_MBPS, s->net_internal_tx_mbps,
+    snprintf(pub_label, sizeof(pub_label), "%s (%.48s)",
+             i18n_get("label.net.public_tx"), st->cfg.public_interfaces);
+    cells[pub_idx].label = pub_label;
+    int int_idx = n++;
+    set_cell(&cells[int_idx], "label.net.internal_tx", VF_MBPS,
+             s->net_internal_tx_mbps,
              metrics_store_series(&st->store, METRICS_SERIES_NET_INTERNAL_MBPS),
              cell_h, 0, 0.0, 0.0);
+    snprintf(int_label, sizeof(int_label), "%s (%.48s)",
+             i18n_get("label.net.internal_tx"), st->cfg.internal_interfaces);
+    cells[int_idx].label = int_label;
 
     /* Disk usage: text with used/total plus root usage chart. */
     {
@@ -448,7 +480,7 @@ static void draw_overview(ui_state_t *st, view_t *view, double window) {
     set_cell(&cells[n++], "label.io.svctm", VF_MS, s->io_svctm_ms,
              metrics_store_series(&st->store, METRICS_SERIES_SVCTM_MS), cell_h,
              0, 0.0, 0.0);
-    set_cell(&cells[n++], "label.io.busy", VF_PCT, s->io_busy_pct,
+    set_cell(&cells[n++], "label.io.busy.overview", VF_PCT, s->io_busy_pct,
              metrics_store_series(&st->store, METRICS_SERIES_BUSY_PCT), cell_h,
              1, rules[CONFIG_RULE_IO_BUSY].warn,
              rules[CONFIG_RULE_IO_BUSY].crit);
@@ -786,6 +818,65 @@ static void draw_footer(const ui_state_t *st) {
                      cp_attr(st, UI_COLOR_CYAN, A_DIM));
 }
 
+static size_t wrap_next_bytes(const char *s, int width, int *cols_out) {
+    if (cols_out) *cols_out = 0;
+    if (!s || s[0] == '\0' || width <= 0) return 0;
+    char tmp[1024];
+    size_t take = utf8_truncate_to_width(s, (size_t)width, tmp, sizeof(tmp));
+    size_t len = strlen(s);
+    if (take == 0) {
+        take = 1;
+        while (s[take] != '\0' && ((unsigned char)s[take] & 0xC0) == 0x80) take++;
+    }
+    if (take < len) {
+        size_t br = 0;
+        for (size_t i = 0; i < take; i++) {
+            if (s[i] == ' ') br = i;
+        }
+        if (br > 0) take = br;
+    }
+    if (cols_out) *cols_out = (int)utf8_display_width_n(s, take);
+    return take;
+}
+
+static int count_wrapped_lines(const char *text, int width) {
+    if (!text || width <= 0) return 1;
+    int lines = 0;
+    const char *p = text;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        int cols = 0;
+        size_t take = wrap_next_bytes(p, width, &cols);
+        if (take == 0) break;
+        lines++;
+        p += take;
+    }
+    return lines > 0 ? lines : 1;
+}
+
+static int draw_wrapped_screen(int row, int col, int width, const char *text,
+                               int attr, int max_rows) {
+    if (!text || width <= 0 || max_rows <= 0) return 0;
+    int drawn = 0;
+    const char *p = text;
+    while (*p != '\0' && drawn < max_rows) {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        int cols = 0;
+        size_t take = wrap_next_bytes(p, width, &cols);
+        if (take == 0) break;
+        char chunk[1024];
+        if (take >= sizeof(chunk)) take = sizeof(chunk) - 1;
+        memcpy(chunk, p, take);
+        chunk[take] = '\0';
+        draw_text_screen(row + drawn, col, width, chunk, attr);
+        drawn++;
+        p += take;
+    }
+    return drawn;
+}
+
 static void draw_help(ui_state_t *st) {
     static const char *const k_hint_keys[] = {
         "help.key.page", "help.key.window", "help.key.scroll", "help.key.lang",
@@ -793,12 +884,36 @@ static void draw_help(ui_state_t *st) {
         "help.key.quit"
     };
     const int hint_count = (int)(sizeof(k_hint_keys) / sizeof(k_hint_keys[0]));
-    int line_count = 1 + hint_count + 2;
     int box_w = COLS - 2;
-    if (box_w > 66) box_w = 66;
+    if (box_w > 76) box_w = 76;
     if (box_w < 10) box_w = COLS;
     if (box_w < 4) return;
-    int box_h = line_count + 2;
+    int text_w = box_w - 4;
+    if (text_w < 1) return;
+
+    const char *texts[16];
+    int attrs[16];
+    int entry_count = 0;
+    texts[entry_count] = i18n_get("help.title");
+    attrs[entry_count++] = cp_attr(st, UI_COLOR_CYAN, A_BOLD);
+    for (int i = 0; i < hint_count; i++) {
+        texts[entry_count] = i18n_get(k_hint_keys[i]);
+        attrs[entry_count++] = A_NORMAL;
+    }
+    texts[entry_count] = i18n_get("help.source");
+    attrs[entry_count++] = A_DIM;
+    texts[entry_count] = i18n_get("help.net.note");
+    attrs[entry_count++] = A_DIM;
+    texts[entry_count] = i18n_get("help.disk.note");
+    attrs[entry_count++] = A_DIM;
+    texts[entry_count] = i18n_get("help.close");
+    attrs[entry_count++] = cp_attr(st, UI_COLOR_YELLOW, A_BOLD);
+
+    int total_lines = 0;
+    for (int i = 0; i < entry_count; i++) {
+        total_lines += count_wrapped_lines(texts[i], text_w);
+    }
+    int box_h = total_lines + 2;
     if (box_h > LINES - 1) box_h = LINES - 1;
     if (box_h < 3) return;
     int top = (LINES - box_h) / 2;
@@ -824,26 +939,12 @@ static void draw_help(ui_state_t *st) {
         draw_text_screen(top + r, left, 1, "|", border_attr);
         draw_text_screen(top + r, left + box_w - 1, 1, "|", border_attr);
     }
-    int interior_w = box_w - 4;
-    int text_w = interior_w > 0 ? interior_w : 0;
     int max_lines = box_h - 2;
-    for (int i = 0; i < line_count && i < max_lines; i++) {
-        const char *text;
-        int attr;
-        if (i == 0) {
-            text = i18n_get("help.title");
-            attr = cp_attr(st, UI_COLOR_CYAN, A_BOLD);
-        } else if (i <= hint_count) {
-            text = i18n_get(k_hint_keys[i - 1]);
-            attr = A_NORMAL;
-        } else if (i == hint_count + 1) {
-            text = i18n_get("help.source");
-            attr = A_DIM;
-        } else {
-            text = i18n_get("help.close");
-            attr = cp_attr(st, UI_COLOR_YELLOW, A_BOLD);
-        }
-        draw_text_screen(top + 1 + i, left + 2, text_w, text, attr);
+    int used = 0;
+    for (int i = 0; i < entry_count && used < max_lines; i++) {
+        int drawn = draw_wrapped_screen(top + 1 + used, left + 2, text_w,
+                                        texts[i], attrs[i], max_lines - used);
+        used += drawn;
     }
 }
 
@@ -876,15 +977,18 @@ static void draw_ui(ui_state_t *st) {
 
 static void init_colors(ui_state_t *st) {
     st->colors = 0;
-    if (!has_colors() || COLORS < 8) return;
-    start_color();
+    if (!has_colors()) return;
+    if (start_color() != OK) return;
+    if (COLORS < 8) return;
     short bg = -1;
     if (use_default_colors() != OK) bg = COLOR_BLACK;
-    init_pair(UI_COLOR_CYAN, COLOR_CYAN, bg);
-    init_pair(UI_COLOR_GREEN, COLOR_GREEN, bg);
-    init_pair(UI_COLOR_YELLOW, COLOR_YELLOW, bg);
-    init_pair(UI_COLOR_RED, COLOR_RED, bg);
-    init_pair(UI_COLOR_MAGENTA, COLOR_MAGENTA, bg);
+    if (init_pair(UI_COLOR_CYAN, COLOR_CYAN, bg) != OK ||
+        init_pair(UI_COLOR_GREEN, COLOR_GREEN, bg) != OK ||
+        init_pair(UI_COLOR_YELLOW, COLOR_YELLOW, bg) != OK ||
+        init_pair(UI_COLOR_RED, COLOR_RED, bg) != OK ||
+        init_pair(UI_COLOR_MAGENTA, COLOR_MAGENTA, bg) != OK) {
+        return;
+    }
     st->colors = 1;
 }
 
@@ -936,13 +1040,30 @@ static void free_ui_state(ui_state_t *st) {
     if (st->collectors) collectors_ctx_destroy(st->collectors);
     metrics_store_free(&st->store);
     free(st->chart_buf);
+    free(st->chart_ts);
     free(st->chart_text);
     free(st);
 }
 
+static void print_i18n_1(const char *key, const char *arg) {
+    const char *fmt = i18n_get(key);
+    const char *mark = strstr(fmt, "%s");
+    if (!mark) {
+        fputs(fmt, stderr);
+        return;
+    }
+    fwrite(fmt, 1, (size_t)(mark - fmt), stderr);
+    fputs(arg ? arg : "", stderr);
+    fputs(mark + 2, stderr);
+}
+
 int ui_run(const config_t *cfg) {
-    setlocale(LC_ALL, "");
     if (!cfg) return MTRTOOL_ERR_INVALID_ARG;
+    setlocale(LC_ALL, "");
+    if (util_locale_ensure_utf8() != 0) {
+        fputs(i18n_get("error.no_utf8"), stderr);
+        return MTRTOOL_ERR_LOCALE;
+    }
 
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
         fputs(i18n_get("error.notty"), stderr);
@@ -972,7 +1093,8 @@ int ui_run(const config_t *cfg) {
     }
     st->chart_buf_cap = cap;
     st->chart_buf = (double *)calloc(cap, sizeof(double));
-    if (!st->chart_buf) {
+    st->chart_ts = (double *)calloc(cap, sizeof(double));
+    if (!st->chart_buf || !st->chart_ts) {
         free_ui_state(st);
         return MTRTOOL_ERR_NOMEM;
     }
@@ -990,12 +1112,13 @@ int ui_run(const config_t *cfg) {
     sigaction(SIGTERM, &sa, &old_term);
     g_ui_stop = 0;
 
-    initscr();
-    if (!stdscr) {
+    SCREEN *screen = newterm(NULL, stdout, stdin);
+    if (!screen) {
         sigaction(SIGINT, &old_int, NULL);
         sigaction(SIGTERM, &old_term, NULL);
+        print_i18n_1("error.terminfo", term);
         free_ui_state(st);
-        return MTRTOOL_ERR_IO;
+        return MTRTOOL_ERR_TERM;
     }
     cbreak();
     noecho();
@@ -1030,12 +1153,13 @@ int ui_run(const config_t *cfg) {
                 st->have_samples = 1;
                 metrics_store_push(&st->store, &snap);
             }
-            double iv = cfg->interval_seconds > 0
-                            ? (double)cfg->interval_seconds
-                            : 1.0;
-            next_sample = now + iv;
+            next_sample = collectors_ctx_next_due(st->collectors);
+            if (!isfinite(next_sample) || next_sample <= now) {
+                next_sample = now + 0.05;
+            }
             dirty = 1;
         }
+        if (g_ui_stop) break;
 
         if (dirty) {
             draw_ui(st);
@@ -1043,17 +1167,17 @@ int ui_run(const config_t *cfg) {
             dirty = 0;
         }
 
-        int wait_ms = 200;
+        int wait_ms = 500;
         if (!st->paused) {
             double now2 = collectors_monotonic_now();
             double rem = next_sample - now2;
             if (rem <= 0.0) {
-                wait_ms = 20;
+                wait_ms = 1;
             } else {
                 double ms = rem * 1000.0;
-                if (ms < 20.0) ms = 20.0;
-                if (ms > 500.0) ms = 500.0;
-                wait_ms = (int)ms;
+                if (ms > 1000.0) ms = 1000.0;
+                wait_ms = (int)ceil(ms);
+                if (wait_ms < 1) wait_ms = 1;
             }
         }
         timeout(wait_ms);
@@ -1166,6 +1290,7 @@ int ui_run(const config_t *cfg) {
     }
 
     endwin();
+    delscreen(screen);
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGTERM, &old_term, NULL);
     free_ui_state(st);

@@ -111,9 +111,11 @@ size_t metric_ring_to_array(const metric_ring_t *ring, double *out, size_t max_n
     return n;
 }
 
-size_t metric_ring_window(const metric_ring_t *ring, double now,
-                          double window_seconds, double *out, size_t max_n) {
-    if (!ring || !ring->values || !ring->timestamps || !out || max_n == 0) {
+size_t metric_ring_window_timed(const metric_ring_t *ring, double now,
+                                double window_seconds, double *out_values,
+                                double *out_timestamps, size_t max_n) {
+    if (!ring || !ring->values || !ring->timestamps ||
+        (!out_values && !out_timestamps) || max_n == 0) {
         return 0;
     }
     if (!isfinite(now) || !isfinite(window_seconds) || window_seconds <= 0.0) {
@@ -139,9 +141,15 @@ size_t metric_ring_window(const metric_ring_t *ring, double now,
     }
     for (size_t i = 0; i < available; i++) {
         size_t slot = (start + first + i) % ring->capacity;
-        out[i] = ring->values[slot];
+        if (out_values) out_values[i] = ring->values[slot];
+        if (out_timestamps) out_timestamps[i] = ring->timestamps[slot];
     }
     return available;
+}
+
+size_t metric_ring_window(const metric_ring_t *ring, double now,
+                          double window_seconds, double *out, size_t max_n) {
+    return metric_ring_window_timed(ring, now, window_seconds, out, NULL, max_n);
 }
 
 int counter_delta(counter_baseline_t *baseline, double value, double timestamp,
@@ -234,11 +242,13 @@ void metrics_store_clear(metrics_store_t *store) {
     for (int i = 0; i < METRICS_MAX_MOUNTS; i++) {
         metric_ring_clear(&store->mount_use_pct[i]);
         metric_ring_clear(&store->mount_used_bytes[i]);
+        memset(store->mount_names[i], 0, sizeof(store->mount_names[i]));
     }
     for (int i = 0; i < METRICS_MAX_DISKS; i++) {
         for (int j = 0; j < METRICS_DISK_SERIES_COUNT; j++) {
             metric_ring_clear(&store->disk_series[i][j]);
         }
+        memset(store->disk_names[i], 0, sizeof(store->disk_names[i]));
     }
 }
 
@@ -316,6 +326,7 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
     }
 
     /* Update existing mount slots (NAN when the mount disappeared). */
+    int mount_present[METRICS_MAX_MOUNTS] = {0};
     for (int slot = 0; slot < METRICS_MAX_MOUNTS; slot++) {
         if (store->mount_names[slot][0] == '\0') continue;
         const metrics_disk_usage_t *found = NULL;
@@ -326,31 +337,48 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
                 break;
             }
         }
+        if (found) mount_present[slot] = 1;
         double pct = found ? found->use_pct : NAN;
         double used = found ? found->used_bytes : NAN;
         metric_ring_push(&store->mount_use_pct[slot], pct, ts);
         metric_ring_push(&store->mount_used_bytes[slot], used, ts);
     }
-    /* Assign empty slots to newly seen mounts. */
+    /* Assign empty slots, recycling slots whose mount disappeared. */
     for (size_t j = 0; j < snapshot->disk_usage_count; j++) {
         const metrics_disk_usage_t *u = &snapshot->disk_usages[j];
-        if (find_mount_slot(store, u->mount) >= 0) continue;
-        for (int slot = 0; slot < METRICS_MAX_MOUNTS; slot++) {
-            if (store->mount_names[slot][0] == '\0') {
-                memset(store->mount_names[slot], 0,
-                       sizeof(store->mount_names[slot]));
-                strncpy(store->mount_names[slot], u->mount,
-                        sizeof(store->mount_names[slot]) - 1);
-                metric_ring_clear(&store->mount_use_pct[slot]);
-                metric_ring_clear(&store->mount_used_bytes[slot]);
-                metric_ring_push(&store->mount_use_pct[slot], u->use_pct, ts);
-                metric_ring_push(&store->mount_used_bytes[slot], u->used_bytes, ts);
+        int existing = find_mount_slot(store, u->mount);
+        if (existing >= 0) {
+            mount_present[existing] = 1;
+            continue;
+        }
+        int slot = -1;
+        for (int i = 0; i < METRICS_MAX_MOUNTS; i++) {
+            if (store->mount_names[i][0] == '\0') {
+                slot = i;
                 break;
             }
         }
+        if (slot < 0) {
+            for (int i = 0; i < METRICS_MAX_MOUNTS; i++) {
+                if (!mount_present[i]) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot < 0) continue;
+        memset(store->mount_names[slot], 0, sizeof(store->mount_names[slot]));
+        strncpy(store->mount_names[slot], u->mount,
+                sizeof(store->mount_names[slot]) - 1);
+        metric_ring_clear(&store->mount_use_pct[slot]);
+        metric_ring_clear(&store->mount_used_bytes[slot]);
+        metric_ring_push(&store->mount_use_pct[slot], u->use_pct, ts);
+        metric_ring_push(&store->mount_used_bytes[slot], u->used_bytes, ts);
+        mount_present[slot] = 1;
     }
 
     /* Update existing disk slots. */
+    int disk_present[METRICS_MAX_DISKS] = {0};
     for (int slot = 0; slot < METRICS_MAX_DISKS; slot++) {
         if (store->disk_names[slot][0] == '\0') continue;
         const metrics_disk_io_t *found = NULL;
@@ -360,6 +388,7 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
                 break;
             }
         }
+        if (found) disk_present[slot] = 1;
         double r = found ? found->read_kbps : NAN;
         double w = found ? found->write_kbps : NAN;
         double a = found ? found->await_ms : NAN;
@@ -371,31 +400,47 @@ void metrics_store_push(metrics_store_t *store, const metrics_snapshot_t *snapsh
         metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_SVCTM], s, ts);
         metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_BUSY], b, ts);
     }
-    /* Assign empty slots to newly seen disks. */
+    /* Assign empty slots, recycling slots whose disk disappeared. */
     for (size_t j = 0; j < snapshot->disk_io_count; j++) {
         const metrics_disk_io_t *d = &snapshot->disks[j];
-        if (find_disk_slot(store, d->name) >= 0) continue;
-        for (int slot = 0; slot < METRICS_MAX_DISKS; slot++) {
-            if (store->disk_names[slot][0] == '\0') {
-                memset(store->disk_names[slot], 0, sizeof(store->disk_names[slot]));
-                strncpy(store->disk_names[slot], d->name,
-                        sizeof(store->disk_names[slot]) - 1);
-                for (int k = 0; k < METRICS_DISK_SERIES_COUNT; k++) {
-                    metric_ring_clear(&store->disk_series[slot][k]);
-                }
-                metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_READ],
-                                 d->read_kbps, ts);
-                metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_WRITE],
-                                 d->write_kbps, ts);
-                metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_AWAIT],
-                                 d->await_ms, ts);
-                metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_SVCTM],
-                                 d->svctm_ms, ts);
-                metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_BUSY],
-                                 d->busy_pct, ts);
+        int existing = find_disk_slot(store, d->name);
+        if (existing >= 0) {
+            disk_present[existing] = 1;
+            continue;
+        }
+        int slot = -1;
+        for (int i = 0; i < METRICS_MAX_DISKS; i++) {
+            if (store->disk_names[i][0] == '\0') {
+                slot = i;
                 break;
             }
         }
+        if (slot < 0) {
+            for (int i = 0; i < METRICS_MAX_DISKS; i++) {
+                if (!disk_present[i]) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot < 0) continue;
+        memset(store->disk_names[slot], 0, sizeof(store->disk_names[slot]));
+        strncpy(store->disk_names[slot], d->name,
+                sizeof(store->disk_names[slot]) - 1);
+        for (int k = 0; k < METRICS_DISK_SERIES_COUNT; k++) {
+            metric_ring_clear(&store->disk_series[slot][k]);
+        }
+        metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_READ],
+                         d->read_kbps, ts);
+        metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_WRITE],
+                         d->write_kbps, ts);
+        metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_AWAIT],
+                         d->await_ms, ts);
+        metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_SVCTM],
+                         d->svctm_ms, ts);
+        metric_ring_push(&store->disk_series[slot][METRICS_DISK_SERIES_BUSY],
+                         d->busy_pct, ts);
+        disk_present[slot] = 1;
     }
 }
 

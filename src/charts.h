@@ -70,6 +70,21 @@ int braille_chart_render(const double *values, size_t n,
                          int width_chars, int height_chars,
                          char *out, size_t outsz);
 
+/*
+ * Render a time-positioned line chart.
+ *
+ * Samples are placed at x = (timestamp - start_time) / (end_time - start_time)
+ * across the full width, leaving unobserved intervals blank. Segments are
+ * only connected when both samples are finite, in [start_time, end_time],
+ * non-decreasing in time, and separated by at most max_gap seconds (pass 0
+ * to disable gap breaking). Y auto-scales to the finite in-window values.
+ * The output format is identical to braille_chart_render.
+ */
+int braille_chart_render_timed(const double *timestamps, const double *values,
+                               size_t n, double start_time, double end_time,
+                               double max_gap, int width_chars,
+                               int height_chars, char *out, size_t outsz);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,5 +1,8 @@
 #include "util.h"
 
+#include <ctype.h>
+#include <langinfo.h>
+#include <locale.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +27,10 @@ const char *mtrtool_status_str(mtrtool_status_t status) {
         return "out of memory";
     case MTRTOOL_ERR_NO_TTY:
         return "interactive terminal required";
+    case MTRTOOL_ERR_LOCALE:
+        return "UTF-8 locale required";
+    case MTRTOOL_ERR_TERM:
+        return "terminal type unavailable";
     }
     return "unknown error";
 }
@@ -186,4 +193,46 @@ void format_ms(double ms, char *out, size_t outsz) {
         return;
     }
     snprintf(out, outsz, "%.2f ms", ms);
+}
+
+static int codeset_is_utf8(const char *codeset) {
+    if (!codeset) return 0;
+    char compact[16];
+    size_t n = 0;
+    for (const char *p = codeset; *p && n + 1 < sizeof(compact); p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '-' || c == '_' || c == ' ') continue;
+        compact[n++] = (char)tolower(c);
+    }
+    compact[n] = '\0';
+    return strcmp(compact, "utf8") == 0;
+}
+
+int util_locale_is_utf8(void) {
+    return codeset_is_utf8(nl_langinfo(CODESET));
+}
+
+int util_locale_ensure_utf8_candidates(const char *const *candidates,
+                                       size_t count) {
+    if (!util_locale_is_utf8()) {
+        (void)setlocale(LC_CTYPE, "");
+    }
+    if (util_locale_is_utf8()) return 0;
+    if (!candidates) return -1;
+    for (size_t i = 0; i < count; i++) {
+        if (!candidates[i] || candidates[i][0] == '\0') continue;
+        if (setlocale(LC_CTYPE, candidates[i]) != NULL &&
+            util_locale_is_utf8()) {
+            return 0;
+        }
+    }
+    return util_locale_is_utf8() ? 0 : -1;
+}
+
+int util_locale_ensure_utf8(void) {
+    static const char *const k_candidates[] = {
+        "C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"
+    };
+    return util_locale_ensure_utf8_candidates(
+        k_candidates, sizeof(k_candidates) / sizeof(k_candidates[0]));
 }

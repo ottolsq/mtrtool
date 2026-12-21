@@ -214,3 +214,98 @@ int braille_chart_render(const double *values, size_t n,
     braille_canvas_free(&canvas);
     return rc;
 }
+
+int braille_chart_render_timed(const double *timestamps, const double *values,
+                               size_t n, double start_time, double end_time,
+                               double max_gap, int width_chars,
+                               int height_chars, char *out, size_t outsz) {
+    if (!out || width_chars < 1 || height_chars < 1 ||
+        width_chars > BRAILLE_CANVAS_MAX_WIDTH ||
+        height_chars > BRAILLE_CANVAS_MAX_HEIGHT) {
+        return -1;
+    }
+    if (n > 0 && (!timestamps || !values)) return -1;
+    if (!isfinite(start_time) || !isfinite(end_time) ||
+        end_time <= start_time || !isfinite(max_gap) || max_gap < 0.0) {
+        return -1;
+    }
+    size_t required = braille_canvas_render_size(width_chars, height_chars);
+    if (required == 0 || outsz < required) return -1;
+
+    braille_canvas_t canvas;
+    if (braille_canvas_init(&canvas, width_chars, height_chars) != 0) return -1;
+
+    if (n > 0) {
+        double min_v = 0.0, max_v = 0.0;
+        int have_finite = 0;
+        for (size_t i = 0; i < n; i++) {
+            double t = timestamps[i];
+            double v = values[i];
+            if (!isfinite(t) || t < start_time || t > end_time ||
+                !isfinite(v)) {
+                continue;
+            }
+            if (!have_finite) {
+                min_v = max_v = v;
+                have_finite = 1;
+            } else {
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
+            }
+        }
+        if (have_finite) {
+            int flat = (max_v == min_v);
+            int pixel_w = canvas.pixel_width;
+            int pixel_h = canvas.pixel_height;
+            int prev_valid = 0;
+            int prev_x = 0, prev_y = 0;
+            double prev_t = 0.0;
+            for (size_t i = 0; i < n; i++) {
+                double t = timestamps[i];
+                double v = values[i];
+                if (!isfinite(t) || t < start_time || t > end_time ||
+                    !isfinite(v)) {
+                    prev_valid = 0;
+                    continue;
+                }
+                double frac = (t - start_time) / (end_time - start_time);
+                if (frac < 0.0) frac = 0.0;
+                if (frac > 1.0) frac = 1.0;
+                long lx = lround(frac * (double)(pixel_w - 1));
+                if (lx < 0) lx = 0;
+                if (lx > pixel_w - 1) lx = pixel_w - 1;
+                int x = (int)lx;
+                int y;
+                if (flat) {
+                    y = (pixel_h - 1) / 2;
+                } else {
+                    double ratio = (max_v - v) / (max_v - min_v);
+                    long ly = lround(ratio * (double)(pixel_h - 1));
+                    if (ly < 0) ly = 0;
+                    if (ly > pixel_h - 1) ly = pixel_h - 1;
+                    y = (int)ly;
+                }
+                int connect = 0;
+                if (prev_valid) {
+                    double gap = t - prev_t;
+                    if (gap >= 0.0 && (max_gap <= 0.0 || gap <= max_gap)) {
+                        connect = 1;
+                    }
+                }
+                if (connect) {
+                    braille_canvas_line(&canvas, prev_x, prev_y, x, y);
+                } else {
+                    braille_canvas_set(&canvas, x, y, 1);
+                }
+                prev_x = x;
+                prev_y = y;
+                prev_t = t;
+                prev_valid = 1;
+            }
+        }
+    }
+
+    int rc = braille_canvas_render(&canvas, out, outsz);
+    braille_canvas_free(&canvas);
+    return rc;
+}

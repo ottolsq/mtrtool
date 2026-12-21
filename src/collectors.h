@@ -64,6 +64,14 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
 int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
                            char *errbuf, size_t errbuf_sz);
 
+/*
+ * Earliest monotonic deadline among all collectors in ctx (including slower
+ * disk-usage / services / GPU schedules), or 0 when nothing is scheduled yet.
+ * Used by the TUI to wake at the earliest due collector rather than only on
+ * interval_seconds ticks.
+ */
+double collectors_ctx_next_due(const collectors_ctx_t *ctx);
+
 /* Current CLOCK_MONOTONIC time in seconds. */
 double collectors_monotonic_now(void);
 

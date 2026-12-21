@@ -26,6 +26,7 @@ typedef struct {
     char fstype[32];
     double total_bytes;
     double used_bytes;
+    double avail_bytes;
     double use_pct;
 } metrics_disk_usage_t;
 
@@ -132,6 +133,14 @@ size_t metric_ring_to_array(const metric_ring_t *ring, double *out, size_t max_n
  */
 size_t metric_ring_window(const metric_ring_t *ring, double now,
                           double window_seconds, double *out, size_t max_n);
+
+/*
+ * Same as metric_ring_window but also copies each sample's monotonic
+ * timestamp when out_timestamps is non-NULL (used for time-positioned charts).
+ */
+size_t metric_ring_window_timed(const metric_ring_t *ring, double now,
+                                double window_seconds, double *out_values,
+                                double *out_timestamps, size_t max_n);
 
 /*
  * Counter baseline for delta calculations. A first sample, a non-finite

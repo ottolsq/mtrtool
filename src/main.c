@@ -251,8 +251,9 @@ int main(int argc, char **argv) {
         config_free(&cfg);
         return 2;
     }
-    if (rc == MTRTOOL_ERR_NO_TTY) {
-        /* ui_run already printed the localized TTY/TERM diagnostic. */
+    if (rc == MTRTOOL_ERR_NO_TTY || rc == MTRTOOL_ERR_LOCALE ||
+        rc == MTRTOOL_ERR_TERM) {
+        /* ui_run already printed the localized environment diagnostic. */
         config_free(&cfg);
         return 1;
     }
