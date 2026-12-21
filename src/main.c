@@ -241,7 +241,13 @@ int main(int argc, char **argv) {
 
     if (explicit_lang) {
         i18n_lang_t lang;
-        if (i18n_lang_from_string(explicit_lang, &lang) == 0) i18n_set_lang(lang);
+        if (i18n_lang_from_string(explicit_lang, &lang) == 0) {
+            i18n_set_lang(lang);
+            /* Keep runtime cfg.language in sync with --lang so alerts/watch
+             * and Feishu payloads use the same explicit language. */
+            snprintf(cfg.language, sizeof(cfg.language), "%s",
+                     i18n_lang_code(lang));
+        }
     } else {
         i18n_lang_t lang;
         if (i18n_lang_from_string(cfg.language, &lang) == 0) i18n_set_lang(lang);

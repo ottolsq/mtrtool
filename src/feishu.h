@@ -68,8 +68,11 @@ int feishu_sign(const char *timestamp, const char *secret,
                 char *out_base64, size_t outsz);
 
 /*
- * Validate that a webhook looks like an http(s) URL with a non-empty host and
- * no whitespace/control characters. Returns 1 when valid, 0 otherwise.
+ * Validate that a webhook is an http(s) URL with no whitespace/control
+ * characters and a valid authority: hostname, dotted IPv4, or bracketed IPv6
+ * literal plus optional numeric port 1-65535; empty hosts, invalid labels,
+ * userinfo (@), unclosed brackets and bad ports are rejected. Returns 1 when
+ * valid, 0 otherwise.
  */
 int feishu_validate_webhook(const char *url);
 

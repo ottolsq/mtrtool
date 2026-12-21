@@ -5191,17 +5191,64 @@ static void test_feishu_sign_and_payload(void) {
     CHECK(feishu_sign("1700000000", "", signbuf, sizeof(signbuf)) < 0);
     CHECK(feishu_sign("1700000000", "secret", signbuf, 0) < 0);
 
-    /* Webhook validation / redaction */
-    CHECK(feishu_validate_webhook("https://open.feishu.cn/open-apis/bot/v2/hook/x") == 1);
-    CHECK(feishu_validate_webhook("http://example.invalid/hook") == 1);
-    CHECK(feishu_validate_webhook("") == 0);
+    /* Webhook validation / redaction: scheme, host syntax and port syntax */
+    static const char *const valid_webhooks[] = {
+        "https://open.feishu.cn/open-apis/bot/v2/hook/x",
+        "http://example.invalid/hook",
+        "https://example.com:443/hook",
+        "https://example.com:65535/hook",
+        "https://localhost:8080/hook",
+        "https://192.168.1.10:8443/hook",
+        "https://[::1]/hook",
+        "https://[2001:db8::1]:8443/open-apis/bot/v2/hook/x",
+        "https://sub-domain.example.com/hook?x=1#frag",
+        "https://example.com",
+    };
+    for (size_t i = 0; i < sizeof(valid_webhooks) / sizeof(valid_webhooks[0]); i++) {
+        CHECK(feishu_validate_webhook(valid_webhooks[i]) == 1);
+    }
+    static const char *const invalid_webhooks[] = {
+        "",
+        "ftp://example.invalid/hook",
+        "https://",
+        "https:///path",
+        "https://:443/hook",
+        "https://@/hook",
+        "https://user@example.com/hook",
+        "https://user:pass@example.com/hook",
+        "https://user@/hook",
+        "https://[abc/hook",
+        "https://[::1/hook",
+        "https://[]/hook",
+        "https://[gg::1]/hook",
+        "https://[::1]x/hook",
+        "https://[::1]:0/hook",
+        "https://[::1]:65536/hook",
+        "https://[::1]:abc/hook",
+        "https://example.com:/hook",
+        "https://example.com:0/hook",
+        "https://example.com:65536/hook",
+        "https://example.com:abc/hook",
+        "https://example.com:443:80/hook",
+        "https://example.com:00443:1/hook",
+        "https://999.999.999.999/hook",
+        "https://256.1.1.1/hook",
+        "https://1.2.3/hook",
+        "https://-bad.example/hook",
+        "https://bad-.example/hook",
+        "https://exa_mple.com/hook",
+        "https://a..b/hook",
+        "https://.example.com/hook",
+        "https://example.com./hook",
+        "https://example.invalid/a b",
+        "https://example.invalid/a\nb",
+        "https://example.invalid/a\tb",
+        "https://example.invalid/a\x01b",
+    };
     CHECK(feishu_validate_webhook(NULL) == 0);
-    CHECK(feishu_validate_webhook("ftp://example.invalid/hook") == 0);
-    CHECK(feishu_validate_webhook("https://") == 0);
-    CHECK(feishu_validate_webhook("https:///path") == 0);
-    CHECK(feishu_validate_webhook("https://example.invalid/a b") == 0);
-    CHECK(feishu_validate_webhook("https://example.invalid/a\nb") == 0);
-    CHECK(feishu_validate_webhook("https://example.invalid/a\tb") == 0);
+    for (size_t i = 0; i < sizeof(invalid_webhooks) / sizeof(invalid_webhooks[0]); i++) {
+        CHECK(feishu_validate_webhook(invalid_webhooks[i]) == 0);
+    }
     char redacted[256];
     CHECK(feishu_redact_webhook("https://open.feishu.cn/open-apis/bot/v2/hook/secret-token?x=1",
                                 redacted, sizeof(redacted)) == 0);
@@ -5627,6 +5674,150 @@ static void test_feishu_send_fake_curl(void) {
         CHECK(feishu_async_state() == FEISHU_ASYNC_FAILED);
         CHECK(strstr(feishu_async_message(), "truncated") != NULL);
     }
+    /* stdout is the response body; stderr is captured separately and used
+     * only for redacted diagnostics. */
+    {
+        char stream_script[1024];
+        snprintf(stream_script, sizeof(stream_script), "%.900s/stream_curl.sh",
+                 root);
+        /* stdout empty + stderr contains success-looking JSON -> failure */
+        write_exec_script(stream_script,
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '%s' '{\"code\":0,\"msg\":\"success\"}' >&2\n"
+            "exit 0\n");
+        setenv("MTRTOOL_CURL_PATH", stream_script, 1);
+        err[0] = '\0';
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "empty response") != NULL);
+        CHECK(strstr(err, "topsecret123") == NULL);
+        /* stdout success JSON + stderr plain text -> success (stderr ignored) */
+        write_exec_script(stream_script,
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '%s' '{\"code\":0}'\n"
+            "printf '%s' 'diagnostic warning' >&2\n"
+            "exit 0\n");
+        CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
+        rc = feishu_send_test(&cfg, err, sizeof(err));
+        capture_stdout_end(saved_stdout);
+        CHECK(rc == MTRTOOL_OK);
+        /* stdout success JSON + stderr non-success JSON -> success */
+        write_exec_script(stream_script,
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '%s' '{\"code\":0}'\n"
+            "printf '%s' '{\"code\":1}' >&2\n"
+            "exit 0\n");
+        CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
+        rc = feishu_send_test(&cfg, err, sizeof(err));
+        capture_stdout_end(saved_stdout);
+        CHECK(rc == MTRTOOL_OK);
+        /* curl non-zero, stdout empty, stderr diagnostic echoes secret/webhook:
+         * failure reason comes from redacted stderr. */
+        write_exec_script(stream_script,
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '%s' '{\"code\":1,\"msg\":\"bad topsecret123 "
+            "https://example.invalid/hook?token=wsecret\"}' >&2\n"
+            "exit 1\n");
+        err[0] = '\0';
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "curl exit code 1") != NULL);
+        CHECK(strstr(err, "[redacted]") != NULL);
+        CHECK(strstr(err, "topsecret123") == NULL);
+        CHECK(strstr(err, "example.invalid/hook") == NULL);
+        CHECK(strstr(err, "wsecret") == NULL);
+
+        /* Both stdout and stderr over capture limits: must drain both without
+         * deadlock and fail because stdout response is truncated. */
+        char errbig[1024];
+        snprintf(errbig, sizeof(errbig), "%.900s/response.err", root);
+        char *bigbuf = malloc(100000);
+        CHECK(bigbuf != NULL);
+        if (bigbuf) {
+            memcpy(bigbuf, "{\"code\":0}", 10);
+            memset(bigbuf + 10, 'o', 100000 - 10);
+            CHECK(write_binary_file(binfile, bigbuf, 100000) == 0);
+            memset(bigbuf, 'e', 100000);
+            CHECK(write_binary_file(errbig, bigbuf, 100000) == 0);
+            write_exec_script(stream_script,
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                "cat \"$FAKE_OUT_FILE\"\n"
+                "cat \"$FAKE_ERR_FILE\" >&2\n");
+            setenv("FAKE_OUT_FILE", binfile, 1);
+            setenv("FAKE_ERR_FILE", errbig, 1);
+            setenv("MTRTOOL_CURL_PATH", stream_script, 1);
+            double t0 = test_mono_s();
+            err[0] = '\0';
+            rc = feishu_send_test(&cfg, err, sizeof(err));
+            double dt = test_mono_s() - t0;
+            CHECK(rc < 0);
+            CHECK(strstr(err, "truncated") != NULL);
+            CHECK(dt < 4.0);
+
+            /* stdout success JSON + stderr over limit: stdout alone decides
+             * success, stderr excess is discarded while keeping the pipe
+             * drained (no deadlock). */
+            CHECK(write_binary_file(binfile, "{\"code\":0}", 10) == 0);
+            t0 = test_mono_s();
+            CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
+            rc = feishu_send_test(&cfg, err, sizeof(err));
+            capture_stdout_end(saved_stdout);
+            dt = test_mono_s() - t0;
+            CHECK(rc == MTRTOOL_OK);
+            CHECK(dt < 4.0);
+            free(bigbuf);
+        }
+        unsetenv("FAKE_OUT_FILE");
+        unsetenv("FAKE_ERR_FILE");
+        setenv("MTRTOOL_CURL_PATH", binscript, 1);
+    }
+
+    /* Response JSON must be valid UTF-8: reject invalid raw bytes, overlong
+     * forms, encoded surrogates, out-of-range sequences and unpaired \u
+     * surrogates; accept valid UTF-8 and surrogate pairs. */
+    {
+        static const struct {
+            const char *body;
+            int expect_ok;
+        } utf8_cases[] = {
+            {"{\"code\":0,\"message\":\"\xff\"}", 0},
+            {"{\"code\":0,\"message\":\"\xc3\x28\"}", 0},
+            {"{\"code\":0,\"message\":\"\xe2\x82\"}", 0},
+            {"{\"code\":0,\"message\":\"\xed\xa0\x80\"}", 0},
+            {"{\"code\":0,\"message\":\"\xf0\x82\x82\xac\"}", 0},
+            {"{\"code\":0,\"message\":\"\xf5\x80\x80\x80\"}", 0},
+            {"{\"\xff\":1,\"code\":0}", 0},
+            {"{\"code\":0,\"message\":\"\\ud800\"}", 0},
+            {"{\"code\":0,\"message\":\"\\udc00\"}", 0},
+            {"{\"code\":0,\"message\":\"\\ud800\\u0041\"}", 0},
+            {"{\"code\":0,\"message\":\"中文\"}", 1},
+            {"{\"code\":0,\"message\":\"\xf0\x9f\x98\x80\"}", 1},
+            {"{\"code\":0,\"message\":\"\\ud83d\\ude00\"}", 1},
+            {"{\"code\":0,\"message\":\"\\u00e9\"}", 1},
+        };
+        setenv("MTRTOOL_CURL_PATH", binscript, 1);
+        setenv("FAKE_CURL_BIN_FILE", binfile, 1);
+        CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
+        for (size_t i = 0; i < sizeof(utf8_cases) / sizeof(utf8_cases[0]);
+             i++) {
+            size_t blen = strlen(utf8_cases[i].body);
+            CHECK(write_binary_file(binfile, utf8_cases[i].body, blen) == 0);
+            err[0] = '\0';
+            rc = feishu_send_test(&cfg, err, sizeof(err));
+            if (utf8_cases[i].expect_ok) {
+                CHECK(rc == MTRTOOL_OK);
+            } else {
+                CHECK(rc != MTRTOOL_OK);
+                CHECK(err[0] != '\0');
+                CHECK(strstr(err, "topsecret123") == NULL);
+            }
+        }
+        capture_stdout_end(saved_stdout);
+    }
+
     setenv("MTRTOOL_CURL_PATH", script, 1);
     unsetenv("FAKE_CURL_BIN_FILE");
 
@@ -5850,19 +6041,27 @@ static void test_feishu_cli_integration(void) {
         return;
     }
     char script[1024], log[1024], out[1024], err[1024];
-    char cfg_en[1024], cfg_zh[1024];
+    char cfg_en[1024], cfg_zh[1024], cfg_badhost_en[1024], cfg_badhost_zh[1024];
     snprintf(script, sizeof(script), "%.900s/fake_curl.sh", root);
     snprintf(log, sizeof(log), "%.900s/curl.log", root);
     snprintf(out, sizeof(out), "%.900s/out.txt", root);
     snprintf(err, sizeof(err), "%.900s/err.txt", root);
     snprintf(cfg_en, sizeof(cfg_en), "%.900s/feishu_en.ini", root);
     snprintf(cfg_zh, sizeof(cfg_zh), "%.900s/feishu_zh.ini", root);
+    snprintf(cfg_badhost_en, sizeof(cfg_badhost_en),
+             "%.900s/feishu_badhost_en.ini", root);
+    snprintf(cfg_badhost_zh, sizeof(cfg_badhost_zh),
+             "%.900s/feishu_badhost_zh.ini", root);
     write_fake_curl_script(script);
     configure_fake_curl_env(script, log);
     const char *webhook = "https://example.invalid/hook?token=clisecret";
     const char *secret = "clisecretval";
     CHECK(write_feishu_config_file(cfg_en, "en", webhook, secret, 2) == 0);
     CHECK(write_feishu_config_file(cfg_zh, "zh", webhook, secret, 2) == 0);
+    CHECK(write_feishu_config_file(cfg_badhost_en, "en",
+                                   "https://:443/hook", secret, 2) == 0);
+    CHECK(write_feishu_config_file(cfg_badhost_zh, "zh",
+                                   "https://[abc/hook", secret, 2) == 0);
 
     int code = -1, sig = 0;
     char outbuf[8192], errbuf[8192], logbuf[65536], body[8192];
@@ -5925,6 +6124,31 @@ static void test_feishu_cli_integration(void) {
     CHECK(strstr(errbuf, "clisecretval") == NULL);
     CHECK(strstr(errbuf, "example.invalid/hook") == NULL);
 
+    /* Invalid webhook host/port syntax fails as a localized precondition
+     * error before spawning curl (en and zh). */
+    unsetenv("FAKE_CURL_EXIT");
+    CHECK(write_text_file(log, "") == 0);
+    const char *argv_badhost_en[] = {"./mtrtool", "test-feishu", "--config",
+                                     cfg_badhost_en, NULL};
+    CHECK(run_mtrtool_capture_helper(argv_badhost_en, 5000, out, err, &code,
+                                     &sig));
+    CHECK(code == 1 && sig == 0);
+    CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) >= 0);
+    CHECK(strstr(outbuf, "sent successfully") == NULL);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "invalid Feishu webhook URL") != NULL);
+    CHECK(strstr(errbuf, "clisecretval") == NULL);
+    const char *argv_badhost_zh[] = {"./mtrtool", "test-feishu", "--config",
+                                     cfg_badhost_zh, NULL};
+    CHECK(run_mtrtool_capture_helper(argv_badhost_zh, 5000, out, err, &code,
+                                     &sig));
+    CHECK(code == 1 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "飞书 webhook 地址无效") != NULL);
+    CHECK(strstr(errbuf, "clisecretval") == NULL);
+    CHECK(write_text_file(log, "") == 0);
+    CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) == 0);
+
     write_fake_env_restore_all(saved);
 }
 
@@ -5945,6 +6169,7 @@ static void test_watch_integration(void) {
     char script[1024], log[1024], pidlog[1024], out[1024], err[1024];
     char cfg_en[1024], cfg_zh[1024], cfg_off[1024], cfg_off_zh[1024];
     char cfg_noweb[1024], cfg_badurl[1024], cfg_norules[1024];
+    char cfg_badhost_en[1024], cfg_badhost_zh[1024];
     snprintf(script, sizeof(script), "%.900s/fake_curl.sh", root);
     snprintf(log, sizeof(log), "%.900s/curl.log", root);
     snprintf(pidlog, sizeof(pidlog), "%.900s/curl.pids", root);
@@ -5957,6 +6182,10 @@ static void test_watch_integration(void) {
     snprintf(cfg_noweb, sizeof(cfg_noweb), "%.900s/watch_noweb.ini", root);
     snprintf(cfg_badurl, sizeof(cfg_badurl), "%.900s/watch_badurl.ini", root);
     snprintf(cfg_norules, sizeof(cfg_norules), "%.900s/watch_norules.ini", root);
+    snprintf(cfg_badhost_en, sizeof(cfg_badhost_en),
+             "%.900s/watch_badhost_en.ini", root);
+    snprintf(cfg_badhost_zh, sizeof(cfg_badhost_zh),
+             "%.900s/watch_badhost_zh.ini", root);
     write_fake_curl_script(script);
     configure_fake_curl_env(script, log);
     const char *webhook = "https://example.invalid/hook?token=watchsecret";
@@ -5973,6 +6202,12 @@ static void test_watch_integration(void) {
                                   60) == 0);
     CHECK(write_watch_config_file(cfg_badurl, "en", 1, "ftp://example.invalid/h",
                                   "", 1, 0.1, 99.0, 1, 60) == 0);
+    CHECK(write_watch_config_file(cfg_badhost_en, "en", 1,
+                                  "https://:443/hook", "", 1, 0.1, 99.0, 1,
+                                  60) == 0);
+    CHECK(write_watch_config_file(cfg_badhost_zh, "zh", 1,
+                                  "https://@/hook", "", 1, 0.1, 99.0, 1,
+                                  60) == 0);
     CHECK(write_watch_config_file(cfg_norules, "en", 1, webhook, "", 0, 0.1,
                                   99.0, 1, 60) == 0);
 
@@ -6008,6 +6243,23 @@ static void test_watch_integration(void) {
     CHECK(code == 1 && sig == 0);
     CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
     CHECK(strstr(errbuf, "invalid Feishu webhook URL") != NULL);
+
+    const char *badhost_argv[] = {"./mtrtool", "watch", "--config",
+                                  cfg_badhost_en, NULL};
+    CHECK(run_mtrtool_capture_helper(badhost_argv, 4000, out, err, &code, &sig));
+    CHECK(code == 1 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "invalid Feishu webhook URL") != NULL);
+    CHECK(strstr(errbuf, "execution failed") == NULL);
+
+    const char *badhost_zh_argv[] = {"./mtrtool", "watch", "--config",
+                                     cfg_badhost_zh, NULL};
+    CHECK(run_mtrtool_capture_helper(badhost_zh_argv, 4000, out, err, &code,
+                                     &sig));
+    CHECK(code == 1 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "飞书 webhook 地址无效") != NULL);
+    CHECK(strstr(errbuf, "执行失败") == NULL);
 
     const char *norules_argv[] = {"./mtrtool", "watch", "--config", cfg_norules, NULL};
     CHECK(run_mtrtool_capture_helper(norules_argv, 4000, out, err, &code, &sig));
@@ -6203,6 +6455,21 @@ static void test_default_config_env_fallback(void) {
     CHECK(feishu_sign(ts, secret, expect, sizeof(expect)) == MTRTOOL_OK);
     CHECK(strcmp(sigv, expect) == 0);
 
+    /* Explicit --lang overrides even the default-config fallback language. */
+    CHECK(write_text_file(log, "") == 0);
+    const char *test_argv_en[] = {"./mtrtool", "test-feishu", "--lang", "en",
+                                  NULL};
+    CHECK(run_mtrtool_capture_helper(test_argv_en, 5000, out, err, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) > 0);
+    CHECK(strstr(outbuf, "Feishu test message sent successfully") != NULL);
+    CHECK(strstr(outbuf, "飞书测试消息发送成功") == NULL);
+    CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
+    CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
+    CHECK(json_is_valid(body));
+    CHECK(strstr(body, "mtrtool test message") != NULL);
+    CHECK(strstr(body, "mtrtool 测试消息") == NULL);
+
     /* Watch default fallback also applies env overrides: an over-long env
      * webhook fails during config loading instead of reaching watch checks. */
     char big[700];
@@ -6249,6 +6516,171 @@ static void test_default_config_env_fallback(void) {
     CHECK(strcmp(sigv, expect) == 0);
 
     restore_env_var("HOME", &saved_home);
+    write_fake_env_restore_all(saved);
+}
+
+/* ---------------- v0.3 --lang runtime override tests ---------------- */
+
+static void test_lang_override_runtime(void) {
+    saved_env_t saved[8];
+    save_fake_env_all(saved);
+    unsetenv("MTRTOOL_FEISHU_WEBHOOK");
+    unsetenv("MTRTOOL_FEISHU_SECRET");
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) {
+        write_fake_env_restore_all(saved);
+        return;
+    }
+    char script[1024], log[1024], out[1024], err[1024];
+    char cfg_feishu_zh[1024], cfg_feishu_en[1024];
+    char cfg_feishu_noweb_zh[1024], cfg_feishu_noweb_en[1024];
+    char cfg_watch_zh[1024], cfg_watch_en[1024];
+    snprintf(script, sizeof(script), "%.900s/fake_curl.sh", root);
+    snprintf(log, sizeof(log), "%.900s/curl.log", root);
+    snprintf(out, sizeof(out), "%.900s/out.txt", root);
+    snprintf(err, sizeof(err), "%.900s/err.txt", root);
+    snprintf(cfg_feishu_zh, sizeof(cfg_feishu_zh), "%.900s/feishu_zh.ini",
+             root);
+    snprintf(cfg_feishu_en, sizeof(cfg_feishu_en), "%.900s/feishu_en.ini",
+             root);
+    snprintf(cfg_feishu_noweb_zh, sizeof(cfg_feishu_noweb_zh),
+             "%.900s/feishu_noweb_zh.ini", root);
+    snprintf(cfg_feishu_noweb_en, sizeof(cfg_feishu_noweb_en),
+             "%.900s/feishu_noweb_en.ini", root);
+    snprintf(cfg_watch_zh, sizeof(cfg_watch_zh), "%.900s/watch_zh.ini", root);
+    snprintf(cfg_watch_en, sizeof(cfg_watch_en), "%.900s/watch_en.ini", root);
+    write_fake_curl_script(script);
+    configure_fake_curl_env(script, log);
+    const char *webhook = "https://example.invalid/hook?token=langtoken";
+    const char *secret = "langsecret";
+    CHECK(write_feishu_config_file(cfg_feishu_zh, "zh", webhook, secret, 2) ==
+          0);
+    CHECK(write_feishu_config_file(cfg_feishu_en, "en", webhook, secret, 2) ==
+          0);
+    CHECK(write_feishu_config_file(cfg_feishu_noweb_zh, "zh", "", "", 2) == 0);
+    CHECK(write_feishu_config_file(cfg_feishu_noweb_en, "en", "", "", 2) == 0);
+    CHECK(write_watch_config_file(cfg_watch_zh, "zh", 1, webhook, secret, 1,
+                                  0.1, 99.0, 1, 60) == 0);
+    CHECK(write_watch_config_file(cfg_watch_en, "en", 1, webhook, secret, 1,
+                                  0.1, 99.0, 1, 60) == 0);
+    setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+    unsetenv("FAKE_CURL_EXIT");
+    unsetenv("FAKE_CURL_SLEEP");
+    unsetenv("FAKE_CURL_PIDLOG");
+
+    char outbuf[8192], errbuf[16384], logbuf[65536], body[16384];
+    int code = -1, sig = 0;
+
+    /* test-feishu: config language=zh + --lang en -> English output/body */
+    CHECK(write_text_file(log, "") == 0);
+    const char *tf_zh_en[] = {"./mtrtool", "test-feishu", "--config",
+                              cfg_feishu_zh, "--lang", "en", NULL};
+    CHECK(run_mtrtool_capture_helper(tf_zh_en, 5000, out, err, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) > 0);
+    CHECK(strstr(outbuf, "Feishu test message sent successfully") != NULL);
+    CHECK(strstr(outbuf, "飞书测试消息发送成功") == NULL);
+    CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
+    CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
+    CHECK(json_is_valid(body));
+    CHECK(strstr(body, "mtrtool test message") != NULL);
+    CHECK(strstr(body, "Host: ") != NULL);
+    CHECK(strstr(body, "mtrtool 测试消息") == NULL);
+    CHECK(strstr(body, "主机: ") == NULL);
+
+    /* test-feishu: config language=en + --lang zh -> Chinese output/body */
+    CHECK(write_text_file(log, "") == 0);
+    const char *tf_en_zh[] = {"./mtrtool", "test-feishu", "--config",
+                              cfg_feishu_en, "--lang", "zh", NULL};
+    CHECK(run_mtrtool_capture_helper(tf_en_zh, 5000, out, err, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) > 0);
+    CHECK(strstr(outbuf, "飞书测试消息发送成功") != NULL);
+    CHECK(strstr(outbuf, "Feishu test message sent successfully") == NULL);
+    CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
+    CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
+    CHECK(json_is_valid(body));
+    CHECK(strstr(body, "mtrtool 测试消息") != NULL);
+    CHECK(strstr(body, "主机: ") != NULL);
+    CHECK(strstr(body, "mtrtool test message") == NULL);
+    CHECK(strstr(body, "Host: ") == NULL);
+
+    /* test-feishu error localization also follows --lang override. */
+    const char *tf_noweb_zh_en[] = {"./mtrtool", "test-feishu", "--config",
+                                    cfg_feishu_noweb_zh, "--lang", "en", NULL};
+    CHECK(run_mtrtool_capture_helper(tf_noweb_zh_en, 5000, out, err, &code,
+                                     &sig));
+    CHECK(code == 1 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "execution failed") != NULL);
+    CHECK(strstr(errbuf, "webhook is not configured") != NULL);
+    CHECK(strstr(errbuf, "执行失败") == NULL);
+    CHECK(strstr(errbuf, "飞书 webhook 未配置") == NULL);
+    const char *tf_noweb_en_zh[] = {"./mtrtool", "test-feishu", "--config",
+                                    cfg_feishu_noweb_en, "--lang", "zh", NULL};
+    CHECK(run_mtrtool_capture_helper(tf_noweb_en_zh, 5000, out, err, &code,
+                                     &sig));
+    CHECK(code == 1 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "执行失败") != NULL);
+    CHECK(strstr(errbuf, "飞书 webhook 未配置") != NULL);
+    CHECK(strstr(errbuf, "execution failed") == NULL);
+
+    /* watch: config language=zh + --lang en -> English logs and payload */
+    CHECK(write_text_file(log, "") == 0);
+    const char *watch_zh_en[] = {"./mtrtool", "watch", "--config",
+                                 cfg_watch_zh, "--lang", "en", NULL};
+    pid_t pid = spawn_capture_argv(watch_zh_en, out, err);
+    CHECK(pid > 0);
+    CHECK(wait_file_contains(err,
+                             "alert sent: rule=Memory event=FIRING level=WARN",
+                             9000));
+    CHECK(kill(pid, SIGTERM) == 0);
+    CHECK(wait_child_exit(pid, 5000, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "mtrtool watch started") != NULL);
+    CHECK(strstr(errbuf, "watch 已启动") == NULL);
+    CHECK(strstr(errbuf, "alert sent: rule=Memory event=FIRING level=WARN") !=
+          NULL);
+    CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
+    CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
+    CHECK(json_is_valid(body));
+    CHECK(strstr(body, "[mtrtool ALERT]") != NULL);
+    CHECK(strstr(body, "Rule: Memory") != NULL);
+    CHECK(strstr(body, "Level: WARN") != NULL);
+    CHECK(strstr(body, "Host: ") != NULL);
+    CHECK(strstr(body, "[mtrtool 告警]") == NULL);
+    CHECK(strstr(body, "规则: 内存") == NULL);
+
+    /* watch: config language=en + --lang zh -> Chinese logs and payload */
+    CHECK(write_text_file(log, "") == 0);
+    const char *watch_en_zh[] = {"./mtrtool", "watch", "--config",
+                                 cfg_watch_en, "--lang", "zh", NULL};
+    pid = spawn_capture_argv(watch_en_zh, out, err);
+    CHECK(pid > 0);
+    CHECK(wait_file_contains(err, "已发送告警：规则=内存", 9000));
+    CHECK(kill(pid, SIGTERM) == 0);
+    CHECK(wait_child_exit(pid, 5000, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "watch 已启动") != NULL);
+    CHECK(strstr(errbuf, "mtrtool watch started") == NULL);
+    CHECK(strstr(errbuf, "已发送告警：规则=内存") != NULL);
+    CHECK(strstr(errbuf, "事件=触发 (FIRING)") != NULL);
+    CHECK(strstr(errbuf, "级别=警告 (WARN)") != NULL);
+    CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
+    CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
+    CHECK(json_is_valid(body));
+    CHECK(strstr(body, "[mtrtool 告警]") != NULL);
+    CHECK(strstr(body, "规则: 内存") != NULL);
+    CHECK(strstr(body, "级别: 警告 (WARN)") != NULL);
+    CHECK(strstr(body, "主机: ") != NULL);
+    CHECK(strstr(body, "[mtrtool ALERT]") == NULL);
+    CHECK(strstr(body, "Rule: Memory") == NULL);
+
     write_fake_env_restore_all(saved);
 }
 
@@ -6358,6 +6790,7 @@ int main(int argc, char **argv) {
     run_test("feishu_cli_integration", test_feishu_cli_integration);
     run_test("default_config_env_fallback",
              test_default_config_env_fallback);
+    run_test("lang_override_runtime", test_lang_override_runtime);
     run_test("watch_integration", test_watch_integration);
 
     printf("\n------------------------------------------------------------\n");

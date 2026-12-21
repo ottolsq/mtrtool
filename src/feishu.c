@@ -1,5 +1,6 @@
 #include "feishu.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,8 +33,10 @@
 
 #define FEISHU_PAYLOAD_MAX 8192
 #define FEISHU_RESPONSE_MAX 4096
+#define FEISHU_STDERR_MAX 2048
 #define FEISHU_MSG_MAX 512
 #define FEISHU_SNIPPET_MAX 160
+#define FEISHU_MAX_READS_PER_POLL 16
 #define FEISHU_GRACE_SECONDS 0.5
 
 /* ---------------- small helpers ---------------- */
@@ -208,6 +211,91 @@ int feishu_sign(const char *timestamp, const char *secret,
 
 /* ---------------- URL validation / redaction ---------------- */
 
+static int webhook_valid_port(const char *p, size_t len) {
+    if (len == 0 || len > 5) return 0;
+    unsigned long value = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] < '0' || p[i] > '9') return 0;
+        value = value * 10 + (unsigned long)(p[i] - '0');
+    }
+    return value >= 1 && value <= 65535;
+}
+
+static int webhook_valid_hostname(const char *host, size_t len) {
+    if (len == 0 || len > 253) return 0;
+    int numeric_dots = 1;
+    for (size_t i = 0; i < len; i++) {
+        char c = host[i];
+        if (!((c >= '0' && c <= '9') || c == '.')) numeric_dots = 0;
+    }
+    if (numeric_dots) {
+        /* Hosts consisting only of digits/dots must be valid dotted IPv4. */
+        if (len >= 32) return 0;
+        char tmp[32];
+        memcpy(tmp, host, len);
+        tmp[len] = '\0';
+        struct in_addr addr;
+        return inet_pton(AF_INET, tmp, &addr) == 1;
+    }
+    size_t label = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = host[i];
+        if (c == '.') {
+            if (label == 0 || label > 63) return 0;
+            if (host[i - 1] == '-') return 0;
+            label = 0;
+            continue;
+        }
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-')) {
+            return 0;
+        }
+        if (label == 0 && c == '-') return 0;
+        label++;
+        if (label > 63) return 0;
+    }
+    if (label == 0 || label > 63 || host[len - 1] == '-') return 0;
+    return 1;
+}
+
+/* Validate authority as host[:port] where host is a hostname, dotted IPv4,
+ * or bracketed IPv6 literal. Userinfo is intentionally rejected (Feishu
+ * webhook URLs never use it). */
+static int webhook_valid_authority(const char *auth, size_t len) {
+    if (len == 0) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)auth[i];
+        if (c <= 0x20 || c == 0x7f || c == '@') return 0;
+    }
+    if (auth[0] == '[') {
+        const char *close = memchr(auth, ']', len);
+        if (!close) return 0;
+        size_t inner = (size_t)(close - (auth + 1));
+        if (inner == 0 || inner >= 64) return 0;
+        char ip[64];
+        memcpy(ip, auth + 1, inner);
+        ip[inner] = '\0';
+        struct in6_addr addr6;
+        if (inet_pton(AF_INET6, ip, &addr6) != 1) return 0;
+        size_t consumed = (size_t)(close - auth) + 1;
+        if (consumed == len) return 1;
+        if (auth[consumed] != ':') return 0;
+        return webhook_valid_port(auth + consumed + 1, len - consumed - 1);
+    }
+    size_t colon = len;
+    for (size_t i = 0; i < len; i++) {
+        if (auth[i] == ':') {
+            if (colon != len) return 0;
+            colon = i;
+        }
+    }
+    size_t hostlen = colon;
+    if (hostlen == 0) return 0;
+    if (!webhook_valid_hostname(auth, hostlen)) return 0;
+    if (colon == len) return 1;
+    return webhook_valid_port(auth + colon + 1, len - colon - 1);
+}
+
 int feishu_validate_webhook(const char *url) {
     if (!url || url[0] == '\0') return 0;
     const char *rest = NULL;
@@ -226,7 +314,8 @@ int feishu_validate_webhook(const char *url) {
     }
     const char *end = rest;
     while (*end && *end != '/' && *end != '?' && *end != '#') end++;
-    return end > rest ? 1 : 0;
+    if (end == rest) return 0;
+    return webhook_valid_authority(rest, (size_t)(end - rest));
 }
 
 int feishu_redact_webhook(const char *url, char *out, size_t outsz) {
@@ -462,6 +551,7 @@ typedef struct {
     pid_t pid;
     int in_fd;
     int out_fd;
+    int err_fd;
     char payload[FEISHU_PAYLOAD_MAX];
     size_t payload_len;
     size_t payload_off;
@@ -469,6 +559,8 @@ typedef struct {
     size_t output_len;
     int output_overflow; /* response exceeded the capture buffer / truncated */
     int output_has_nul;  /* response contained an embedded NUL byte */
+    char err_output[FEISHU_STDERR_MAX];
+    size_t err_output_len;
     int killed;
     double start_time;
     double kill_deadline;
@@ -614,9 +706,91 @@ static void resp_skip_ws(const char **pp) {
     *pp = p;
 }
 
+static int resp_validate_utf8_seq(const unsigned char *s, size_t *used) {
+    unsigned char b0 = s[0];
+    if (b0 < 0x80) {
+        *used = 1;
+        return 1;
+    }
+    size_t need;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        need = 1;
+    } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+        need = 2;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+        need = 3;
+    } else {
+        return 0;
+    }
+    for (size_t i = 1; i <= need; i++) {
+        if (s[i] == '\0') return 0;
+        if ((s[i] & 0xC0) != 0x80) return 0;
+    }
+    if (b0 == 0xE0 && s[1] < 0xA0) return 0;   /* overlong */
+    if (b0 == 0xED && s[1] >= 0xA0) return 0;  /* UTF-16 surrogates */
+    if (b0 == 0xF0 && s[1] < 0x90) return 0;   /* overlong */
+    if (b0 == 0xF4 && s[1] >= 0x90) return 0;  /* > U+10FFFF */
+    *used = need + 1;
+    return 1;
+}
+
+static int resp_hex4(const char *p, unsigned int *out) {
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char h = (unsigned char)p[i];
+        if (!isxdigit(h)) return 0;
+        v <<= 4;
+        if (h >= '0' && h <= '9') {
+            v |= (unsigned int)(h - '0');
+        } else if (h >= 'a' && h <= 'f') {
+            v |= (unsigned int)(h - 'a' + 10);
+        } else {
+            v |= (unsigned int)(h - 'A' + 10);
+        }
+    }
+    *out = v;
+    return 1;
+}
+
+static void resp_emit_utf8(char *out, size_t outsz, size_t *o, int *ovf,
+                           unsigned int cp) {
+    unsigned char enc[4];
+    size_t elen;
+    if (cp < 0x80) {
+        enc[0] = (unsigned char)cp;
+        elen = 1;
+    } else if (cp < 0x800) {
+        enc[0] = (unsigned char)(0xC0 | (cp >> 6));
+        enc[1] = (unsigned char)(0x80 | (cp & 0x3F));
+        elen = 2;
+    } else if (cp < 0x10000) {
+        enc[0] = (unsigned char)(0xE0 | (cp >> 12));
+        enc[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        enc[2] = (unsigned char)(0x80 | (cp & 0x3F));
+        elen = 3;
+    } else {
+        enc[0] = (unsigned char)(0xF0 | (cp >> 18));
+        enc[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+        enc[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        enc[3] = (unsigned char)(0x80 | (cp & 0x3F));
+        elen = 4;
+    }
+    if (out && outsz > 0) {
+        for (size_t i = 0; i < elen; i++) {
+            if (*o + 1 < outsz) {
+                out[(*o)++] = (char)enc[i];
+            } else {
+                *ovf = 1;
+            }
+        }
+    }
+}
+
 /* Parse a JSON string at *pp (pointing at '"'). When out != NULL, decode up
- * to outsz - 1 bytes (escaping decoded; \\uXXXX encoded as UTF-8) and set
- * *overflow when the decoded key does not fit. Returns 1 on success. */
+ * to outsz - 1 bytes (escaping decoded; \uXXXX encoded as UTF-8) and set
+ * *overflow when the decoded key does not fit. Raw bytes >= 0x80 must form
+ * valid UTF-8; escaped surrogates must form a valid pair. Returns 1 on
+ * success. */
 static int resp_parse_string(const char **pp, char *out, size_t outsz,
                              int *overflow) {
     const char *p = *pp;
@@ -642,6 +816,23 @@ static int resp_parse_string(const char **pp, char *out, size_t outsz,
             return 1;
         }
         if (c < 0x20) return 0;
+        if (c >= 0x80) {
+            size_t used = 0;
+            if (!resp_validate_utf8_seq((const unsigned char *)p, &used)) {
+                return 0;
+            }
+            if (out && outsz > 0) {
+                for (size_t i = 0; i < used; i++) {
+                    if (o + 1 < outsz) {
+                        out[o++] = p[i];
+                    } else {
+                        ovf = 1;
+                    }
+                }
+            }
+            p += used;
+            continue;
+        }
         if (c == '\\') {
             p++;
             char e = *p;
@@ -649,44 +840,19 @@ static int resp_parse_string(const char **pp, char *out, size_t outsz,
             if (e == 'u') {
                 p++;
                 unsigned int v = 0;
-                for (int i = 0; i < 4; i++) {
-                    unsigned char h = (unsigned char)p[i];
-                    if (!isxdigit(h)) return 0;
-                    v <<= 4;
-                    if (h >= '0' && h <= '9') {
-                        v |= (unsigned int)(h - '0');
-                    } else if (h >= 'a' && h <= 'f') {
-                        v |= (unsigned int)(h - 'a' + 10);
-                    } else {
-                        v |= (unsigned int)(h - 'A' + 10);
-                    }
-                }
+                if (!resp_hex4(p, &v)) return 0;
                 p += 4;
-                if (v >= 0xD800 && v <= 0xDFFF) v = 0xFFFD;
-                unsigned char enc[3];
-                size_t elen;
-                if (v < 0x80) {
-                    enc[0] = (unsigned char)v;
-                    elen = 1;
-                } else if (v < 0x800) {
-                    enc[0] = (unsigned char)(0xC0 | (v >> 6));
-                    enc[1] = (unsigned char)(0x80 | (v & 0x3F));
-                    elen = 2;
-                } else {
-                    enc[0] = (unsigned char)(0xE0 | (v >> 12));
-                    enc[1] = (unsigned char)(0x80 | ((v >> 6) & 0x3F));
-                    enc[2] = (unsigned char)(0x80 | (v & 0x3F));
-                    elen = 3;
+                if (v >= 0xD800 && v <= 0xDBFF) {
+                    if (p[0] != '\\' || p[1] != 'u') return 0;
+                    unsigned int lo = 0;
+                    if (!resp_hex4(p + 2, &lo)) return 0;
+                    if (lo < 0xDC00 || lo > 0xDFFF) return 0;
+                    p += 6;
+                    v = 0x10000U + ((v - 0xD800U) << 10) + (lo - 0xDC00U);
+                } else if (v >= 0xDC00 && v <= 0xDFFF) {
+                    return 0; /* unpaired low surrogate */
                 }
-                if (out && outsz > 0) {
-                    for (size_t i = 0; i < elen; i++) {
-                        if (o + 1 < outsz) {
-                            out[o++] = (char)enc[i];
-                        } else {
-                            ovf = 1;
-                        }
-                    }
-                }
+                resp_emit_utf8(out, outsz, &o, &ovf, v);
                 continue;
             }
             char lit = '\0';
@@ -903,6 +1069,10 @@ static void job_close_fds(void) {
         close(g_job.out_fd);
         g_job.out_fd = -1;
     }
+    if (g_job.err_fd >= 0) {
+        close(g_job.err_fd);
+        g_job.err_fd = -1;
+    }
 }
 
 static void job_finish(int success) {
@@ -914,45 +1084,58 @@ static void job_finish(int success) {
     g_state = success ? FEISHU_ASYNC_SUCCESS : FEISHU_ASYNC_FAILED;
 }
 
-static void job_drain_output(void) {
+static void job_drain_stream(int *fd_ptr, char *dst, size_t dstsz,
+                             size_t *dst_len, int *overflow, int *has_nul) {
     int reads = 0;
-    while (g_job.out_fd >= 0 && reads < 8) {
+    while (*fd_ptr >= 0 && reads < FEISHU_MAX_READS_PER_POLL) {
         char buf[1024];
-        ssize_t n = read(g_job.out_fd, buf, sizeof(buf));
+        ssize_t n = read(*fd_ptr, buf, sizeof(buf));
         if (n > 0) {
-            if (memchr(buf, '\0', (size_t)n) != NULL) {
-                g_job.output_has_nul = 1;
-            }
-            size_t space = sizeof(g_job.output) - 1 - g_job.output_len;
+            if (has_nul && memchr(buf, '\0', (size_t)n) != NULL) *has_nul = 1;
+            size_t space = dstsz - 1 - *dst_len;
             size_t take = (size_t)n < space ? (size_t)n : space;
-            if (take > 0) {
-                memcpy(g_job.output + g_job.output_len, buf, take);
-                g_job.output_len += take;
-                g_job.output[g_job.output_len] = '\0';
+            if (take > 0 && dst) {
+                memcpy(dst + *dst_len, buf, take);
+                *dst_len += take;
+                dst[*dst_len] = '\0';
             }
-            if (take < (size_t)n) g_job.output_overflow = 1;
+            if (overflow && take < (size_t)n) *overflow = 1;
             reads++;
             continue;
         }
         if (n == 0) {
-            close(g_job.out_fd);
-            g_job.out_fd = -1;
+            close(*fd_ptr);
+            *fd_ptr = -1;
             break;
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        close(g_job.out_fd);
-        g_job.out_fd = -1;
+        close(*fd_ptr);
+        *fd_ptr = -1;
         break;
     }
+}
+
+static void job_drain_output(void) {
+    /* stdout is the response body used for success judgment; stderr is only
+     * captured (bounded) for redacted diagnostics. Both pipes are drained
+     * nonblocking on every poll so an over-long stream cannot deadlock curl. */
+    job_drain_stream(&g_job.out_fd, g_job.output, sizeof(g_job.output),
+                     &g_job.output_len, &g_job.output_overflow,
+                     &g_job.output_has_nul);
+    job_drain_stream(&g_job.err_fd, g_job.err_output, sizeof(g_job.err_output),
+                     &g_job.err_output_len, NULL, NULL);
 }
 
 static void job_evaluate(int status) {
     i18n_lang_t lang = g_job.lang;
     const char *redacted = i18n_get_for(lang, "feishu.err.redacted");
-    char snippet[FEISHU_MSG_MAX];
-    make_snippet(g_job.output, g_job.secret, g_job.webhook, redacted, snippet,
-                 sizeof(snippet));
+    char out_snippet[FEISHU_MSG_MAX];
+    char err_snippet[FEISHU_MSG_MAX];
+    make_snippet(g_job.output, g_job.secret, g_job.webhook, redacted,
+                 out_snippet, sizeof(out_snippet));
+    make_snippet(g_job.err_output, g_job.secret, g_job.webhook, redacted,
+                 err_snippet, sizeof(err_snippet));
     char msg[FEISHU_MSG_MAX];
     msg[0] = '\0';
     int success = 0;
@@ -970,21 +1153,22 @@ static void job_evaluate(int status) {
             success = 1;
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.result.ok"));
-        } else if (snippet[0] == '\0') {
+        } else if (out_snippet[0] == '\0') {
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.err.response_empty"));
         } else {
             i18n_format_for(lang, msg, sizeof(msg),
-                             "feishu.err.response_not_ok", snippet);
+                             "feishu.err.response_not_ok", out_snippet);
         }
     } else if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
+        const char *diag = err_snippet[0] != '\0' ? err_snippet : out_snippet;
         if (code == 28) {
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.timeout",
                              g_job.timeout_int);
-        } else if (snippet[0] != '\0') {
+        } else if (diag[0] != '\0') {
             i18n_format_for(lang, msg, sizeof(msg),
-                             "feishu.err.curl_exit_snippet", code, snippet);
+                             "feishu.err.curl_exit_snippet", code, diag);
         } else {
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.curl_exit",
                              code);
@@ -1038,6 +1222,7 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
 
     int inpipe[2] = {-1, -1};
     int outpipe[2] = {-1, -1};
+    int errpipe[2] = {-1, -1};
     if (pipe(inpipe) != 0) {
         set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.launch_failed",
                      strerror(errno));
@@ -1051,10 +1236,22 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
                      strerror(saved));
         return MTRTOOL_ERR_IO;
     }
+    if (pipe(errpipe) != 0) {
+        int saved = errno;
+        close(inpipe[0]);
+        close(inpipe[1]);
+        close(outpipe[0]);
+        close(outpipe[1]);
+        set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.launch_failed",
+                     strerror(saved));
+        return MTRTOOL_ERR_IO;
+    }
     set_cloexec_fd(inpipe[0]);
     set_cloexec_fd(inpipe[1]);
     set_cloexec_fd(outpipe[0]);
     set_cloexec_fd(outpipe[1]);
+    set_cloexec_fd(errpipe[0]);
+    set_cloexec_fd(errpipe[1]);
 
     char timeout_str[32];
     snprintf(timeout_str, sizeof(timeout_str), "%d",
@@ -1074,6 +1271,8 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
         close(inpipe[1]);
         close(outpipe[0]);
         close(outpipe[1]);
+        close(errpipe[0]);
+        close(errpipe[1]);
         set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.launch_failed",
                      strerror(saved));
         return MTRTOOL_ERR_IO;
@@ -1089,7 +1288,7 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
         (void)sigaction(SIGHUP, &dfl, NULL);
         if (dup2(inpipe[0], STDIN_FILENO) < 0) _exit(127);
         if (dup2(outpipe[1], STDOUT_FILENO) < 0) _exit(127);
-        if (dup2(outpipe[1], STDERR_FILENO) < 0) _exit(127);
+        if (dup2(errpipe[1], STDERR_FILENO) < 0) _exit(127);
         /* Do not leak any parent descriptors (collector helper pipes, config
          * or test files) into curl. */
         long max_fd = sysconf(_SC_OPEN_MAX);
@@ -1102,10 +1301,14 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     /* Parent */
     close(inpipe[0]);
     close(outpipe[1]);
-    if (set_nonblock_fd(inpipe[1]) != 0 || set_nonblock_fd(outpipe[0]) != 0) {
+    close(errpipe[1]);
+    if (set_nonblock_fd(inpipe[1]) != 0 ||
+        set_nonblock_fd(outpipe[0]) != 0 ||
+        set_nonblock_fd(errpipe[0]) != 0) {
         int saved = errno;
         close(inpipe[1]);
         close(outpipe[0]);
+        close(errpipe[0]);
         job_kill_and_reap_bounded(pid);
         set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.launch_failed",
                      strerror(saved));
@@ -1117,12 +1320,15 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     g_job.pid = pid;
     g_job.in_fd = inpipe[1];
     g_job.out_fd = outpipe[0];
+    g_job.err_fd = errpipe[0];
     g_job.payload_len = payload_len;
     memcpy(g_job.payload, payload, payload_len);
     g_job.payload[payload_len] = '\0';
     g_job.payload_off = 0;
     g_job.output[0] = '\0';
     g_job.output_len = 0;
+    g_job.err_output[0] = '\0';
+    g_job.err_output_len = 0;
     g_job.timeout_int = cfg->feishu_timeout_seconds;
     g_job.lang = lang;
     copy_str_n(g_job.secret, sizeof(g_job.secret), cfg->feishu_secret);
