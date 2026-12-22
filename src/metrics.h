@@ -99,6 +99,9 @@ typedef struct {
     double swap_used_mb;
     double swap_total_mb;
     double swap_util_pct;
+    double load1;
+    double load5;
+    double load15;
 
     int gpu_present;
     double gpu_util_pct;

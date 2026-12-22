@@ -177,6 +177,8 @@ static void set_missing_paths(collectors_paths_t *paths) {
              "tests/fixtures/no_such_netdev.txt");
     snprintf(paths->proc_diskstats, sizeof(paths->proc_diskstats),
              "tests/fixtures/no_such_diskstats.txt");
+    snprintf(paths->proc_loadavg, sizeof(paths->proc_loadavg),
+             "tests/fixtures/no_such_loadavg.txt");
     snprintf(paths->proc_mounts, sizeof(paths->proc_mounts),
              "tests/fixtures/no_such_mounts.txt");
     snprintf(paths->sys_block_root, sizeof(paths->sys_block_root),
@@ -639,8 +641,8 @@ static void configure_fake_curl_env(const char *script, const char *log) {
     unsetenv("FAKE_CURL_PIDLOG");
 }
 
-static void write_fake_env_restore_all(saved_env_t saved[18]) {
-    static const char *const k_names[18] = {
+static void write_fake_env_restore_all(saved_env_t saved[19]) {
+    static const char *const k_names[19] = {
         "MTRTOOL_CURL_PATH", "FAKE_CURL_LOG", "FAKE_CURL_BODY",
         "FAKE_CURL_EXIT", "FAKE_CURL_SLEEP", "FAKE_CURL_PIDLOG",
         "MTRTOOL_FEISHU_WEBHOOK", "MTRTOOL_FEISHU_SECRET",
@@ -648,13 +650,14 @@ static void write_fake_env_restore_all(saved_env_t saved[18]) {
         "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
         "MTRTOOL_CGROUP_ROOT", "MTRTOOL_DEV_ROOT",
         "MTRTOOL_SYS_DRM_ROOT", "MTRTOOL_NVIDIA_SMI_PATH",
-        "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT"
+        "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT",
+        "MTRTOOL_PROC_LOADAVG"
     };
-    for (int i = 0; i < 18; i++) restore_env_var(k_names[i], &saved[i]);
+    for (int i = 0; i < 19; i++) restore_env_var(k_names[i], &saved[i]);
 }
 
-static void save_fake_env_all(saved_env_t saved[18]) {
-    static const char *const k_names[18] = {
+static void save_fake_env_all(saved_env_t saved[19]) {
+    static const char *const k_names[19] = {
         "MTRTOOL_CURL_PATH", "FAKE_CURL_LOG", "FAKE_CURL_BODY",
         "FAKE_CURL_EXIT", "FAKE_CURL_SLEEP", "FAKE_CURL_PIDLOG",
         "MTRTOOL_FEISHU_WEBHOOK", "MTRTOOL_FEISHU_SECRET",
@@ -662,9 +665,10 @@ static void save_fake_env_all(saved_env_t saved[18]) {
         "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
         "MTRTOOL_CGROUP_ROOT", "MTRTOOL_DEV_ROOT",
         "MTRTOOL_SYS_DRM_ROOT", "MTRTOOL_NVIDIA_SMI_PATH",
-        "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT"
+        "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT",
+        "MTRTOOL_PROC_LOADAVG"
     };
-    for (int i = 0; i < 18; i++) saved[i] = save_env_var(k_names[i]);
+    for (int i = 0; i < 19; i++) saved[i] = save_env_var(k_names[i]);
 }
 
 static int write_watch_config_file(const char *path, const char *lang,
@@ -3354,6 +3358,19 @@ static void test_collectors_disk_multi(void) {
     collectors_ctx_destroy(ctx);
 }
 
+typedef struct {
+    int count;
+    int saw_sdt;
+} disk_iter_check_t;
+
+static int disk_iter_check_cb(const collectors_disk_sample_t *sample,
+                              void *user) {
+    disk_iter_check_t *c = (disk_iter_check_t *)user;
+    c->count++;
+    if (sample && strcmp(sample->disk.name, "sdt") == 0) c->saw_sdt = 1;
+    return 0;
+}
+
 static void test_collectors_disk_many(void) {
     char tmpdir[512];
     char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
@@ -3405,6 +3422,12 @@ static void test_collectors_disk_many(void) {
             CHECK(snap.disk_io_count == 16);
             CHECK(find_disk_io(&snap, "sda") != NULL);
             CHECK(find_disk_io(&snap, "sdt") == NULL); /* 20th not in details */
+            /* all-disk iterator must expose all 20 disks, including sdt */
+            disk_iter_check_t iter_state = {0, 0};
+            CHECK(collectors_ctx_for_each_disk(ctx, disk_iter_check_cb,
+                                               &iter_state) == MTRTOOL_OK);
+            CHECK(iter_state.count == 20);
+            CHECK(iter_state.saw_sdt == 1);
             /* Aggregate covers all 20 physical disks, including busiest sdt. */
             CHECK(near(snap.disk_read_kbps, 10000.0));
             CHECK(near(snap.disk_write_kbps, 1000.0));
@@ -5512,7 +5535,7 @@ static void test_feishu_sign_and_payload(void) {
 /* ---------------- v0.3 Feishu send / fake curl tests ---------------- */
 
 static void test_feishu_send_fake_curl(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     char tmpdir[512];
     char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
@@ -6135,7 +6158,7 @@ static void test_cli_help_version(void) {
 }
 
 static void test_feishu_cli_integration(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -6261,7 +6284,7 @@ static void test_feishu_cli_integration(void) {
 /* ---------------- v0.3 watch integration tests ---------------- */
 
 static void test_watch_integration(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -6535,7 +6558,7 @@ static void test_watch_integration(void) {
 /* ---------------- v0.3 default-config env fallback tests ---------------- */
 
 static void test_default_config_env_fallback(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     saved_env_t saved_home = save_env_var("HOME");
     char tmpdir[512];
@@ -6661,7 +6684,7 @@ static void test_default_config_env_fallback(void) {
 /* ---------------- v0.3 --lang runtime override tests ---------------- */
 
 static void test_lang_override_runtime(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -6959,6 +6982,9 @@ static size_t count_host_records(const char *dir, int64_t start, int64_t end) {
 static void fmt_path_buf(char *out, size_t outsz, const char *fmt, ...);
 static void abs_from_cwd(const char *path, char *out, size_t outsz);
 static int count_substr_test(const char *hay, const char *needle);
+static int count_dir_entries(const char *dirpath);
+static int noop_event_line_cb(const char *line, void *user);
+static int wait_file_exists_test(const char *path, int timeout_ms);
 
 static int text_line_has(const char *text, const char *prefix,
                          const char *needle) {
@@ -7777,6 +7803,164 @@ static void test_storage_files(void) {
         free(mdata);
     }
 
+    /* ---- Round 3: atomic temp symlink safety, FIFO/symlink read rejection,
+       event flock failure propagation and dirfd append directory-swap. ---- */
+    {
+        char dir[1024], absd[400], external[1200];
+        snprintf(dir, sizeof(dir), "%s/round3_storage", root);
+        abs_from_cwd(dir, absd, sizeof(absd));
+        fmt_path_buf(external, sizeof(external), "%s/external_target", root);
+        CHECK(write_text_file(external, "KEEP-EXTERNAL") == 0);
+        CHECK(storage_ensure_dirs(absd, err, sizeof(err)) == STORAGE_OK);
+        char state_path[1300], tmp_old[1400], meta_tmp_old[1400];
+        fmt_path_buf(state_path, sizeof(state_path), "%s/state", absd);
+        fmt_path_buf(tmp_old, sizeof(tmp_old), "%s/state.tmp.%ld", absd,
+                     (long)getpid());
+        CHECK(symlink(external, tmp_old) == 0);
+        storage_state_t pst;
+        storage_state_init(&pst);
+        snprintf(pst.last_report_date, sizeof(pst.last_report_date),
+                 "2026-12-22");
+        CHECK(storage_state_save(absd, &pst) == STORAGE_OK);
+        char tbuf[256];
+        CHECK(read_text_file_test(external, tbuf, sizeof(tbuf)) > 0);
+        CHECK(strcmp(tbuf, "KEEP-EXTERNAL") == 0);
+        CHECK(lstat(state_path, &(struct stat){0}) == 0);
+        /* Final state symlink entry is replaced, never followed. */
+        CHECK(unlink(state_path) == 0);
+        CHECK(symlink(external, state_path) == 0);
+        pst.report_fail_count = 2;
+        CHECK(storage_state_save(absd, &pst) == STORAGE_OK);
+        CHECK(read_text_file_test(external, tbuf, sizeof(tbuf)) > 0);
+        CHECK(strcmp(tbuf, "KEEP-EXTERNAL") == 0);
+        struct stat sst;
+        CHECK(lstat(state_path, &sst) == 0 && S_ISREG(sst.st_mode));
+        storage_state_t ploaded;
+        CHECK(storage_state_load(absd, &ploaded) == STORAGE_OK);
+        CHECK(strcmp(ploaded.last_report_date, "2026-12-22") == 0);
+        CHECK(ploaded.report_fail_count == 2);
+        /* Meta atomic temp entry symlink cannot truncate the target. */
+        fmt_path_buf(meta_tmp_old, sizeof(meta_tmp_old),
+                     "%s/meta/mounts.tsv.tmp.%ld", absd, (long)getpid());
+        CHECK(symlink(external, meta_tmp_old) == 0);
+        storage_mount_meta_t pmm;
+        memset(&pmm, 0, sizeof(pmm));
+        snprintf(pmm.hash, sizeof(pmm.hash), "aaaaaaaaaaaaaaaa");
+        snprintf(pmm.key, sizeof(pmm.key), "/p1");
+        snprintf(pmm.mount, sizeof(pmm.mount), "/p1");
+        snprintf(pmm.device, sizeof(pmm.device), "/dev/p1");
+        snprintf(pmm.fstype, sizeof(pmm.fstype), "ext4");
+        CHECK(storage_meta_upsert_mounts(absd, &pmm, 1) == STORAGE_OK);
+        CHECK(read_text_file_test(external, tbuf, sizeof(tbuf)) > 0);
+        CHECK(strcmp(tbuf, "KEEP-EXTERNAL") == 0);
+
+        /* Event writer propagates flock failure without touching the log. */
+        int64_t evnow = local_epoch(2026, 12, 22, 12, 0, 0);
+        CHECK(storage_event_append(absd, evnow, "daemon_start", "info",
+                                   "ok", NULL) == STORAGE_OK);
+        char evpath[1300], evbefore[4096], evafter[4096];
+        fmt_path_buf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+                     absd);
+        CHECK(read_text_file_test(evpath, evbefore, sizeof(evbefore)) > 0);
+        setenv("MTRTOOL_TEST_EVENT_FLOCK_FAIL", "1", 1);
+        CHECK(storage_event_append(absd, evnow + 1, "daemon_start", "info",
+                                   "blocked", NULL) == STORAGE_ERR_IO);
+        unsetenv("MTRTOOL_TEST_EVENT_FLOCK_FAIL");
+        CHECK(read_text_file_test(evpath, evafter, sizeof(evafter)) > 0);
+        CHECK(strcmp(evbefore, evafter) == 0);
+        CHECK(storage_event_append(absd, evnow + 2, "daemon_start", "info",
+                                   "after", NULL) == STORAGE_OK);
+
+        /* Append history/events through validated dirfd rejects a replaced
+           subdir symlink and never writes into the external directory. */
+        char dirswap[1024], abs_swap[400], extdir[1024], abs_ext[400];
+        snprintf(dirswap, sizeof(dirswap), "%s/round3_dirswap", root);
+        snprintf(extdir, sizeof(extdir), "%s/round3_extdir", root);
+        abs_from_cwd(dirswap, abs_swap, sizeof(abs_swap));
+        abs_from_cwd(extdir, abs_ext, sizeof(abs_ext));
+        CHECK(mkdir(extdir, 0755) == 0);
+        CHECK(storage_ensure_dirs(abs_swap, err, sizeof(err)) == STORAGE_OK);
+        char histdir[1300], evdir[1300];
+        fmt_path_buf(histdir, sizeof(histdir), "%s/history", abs_swap);
+        fmt_path_buf(evdir, sizeof(evdir), "%s/events", abs_swap);
+        CHECK(rmdir(histdir) == 0);
+        CHECK(symlink(abs_ext, histdir) == 0);
+        storage_host_record_t dhr = host_rec_default(evnow, 1.0, 1.0, 1.0);
+        CHECK(storage_append_host(abs_swap, &dhr) == STORAGE_ERR_IO);
+        CHECK(rmdir(evdir) == 0);
+        CHECK(symlink(abs_ext, evdir) == 0);
+        CHECK(storage_event_append(abs_swap, evnow, "daemon_start", "info",
+                                   "x", NULL) == STORAGE_ERR_IO);
+        CHECK(count_dir_entries(abs_ext) == 0);
+
+        /* FIFO/symlink read paths must return errors without blocking. */
+        char rdir[1024], abs_r[400], fifo[1300], target[1300];
+        snprintf(rdir, sizeof(rdir), "%s/round3_reads", root);
+        abs_from_cwd(rdir, abs_r, sizeof(abs_r));
+        CHECK(storage_ensure_dirs(abs_r, err, sizeof(err)) == STORAGE_OK);
+        fmt_path_buf(fifo, sizeof(fifo), "%s/state", abs_r);
+        CHECK(mkfifo(fifo, 0600) == 0);
+        storage_state_t frst;
+        CHECK(storage_state_load(abs_r, &frst) == STORAGE_ERR_IO);
+        CHECK(unlink(fifo) == 0);
+        CHECK(symlink(external, fifo) == 0);
+        CHECK(storage_state_load(abs_r, &frst) == STORAGE_ERR_IO);
+        CHECK(unlink(fifo) == 0);
+        fmt_path_buf(fifo, sizeof(fifo), "%s/history/host-20261222.bin",
+                     abs_r);
+        CHECK(mkfifo(fifo, 0600) == 0);
+        storage_read_stats_t rst;
+        storage_read_stats_reset(&rst);
+        host_collect_t fel;
+        memset(&fel, 0, sizeof(fel));
+        CHECK(storage_read_host_range(abs_r, evnow - 10, evnow + 10,
+                                      collect_host_cb, &fel, &rst) ==
+              STORAGE_ERR_IO);
+        CHECK(unlink(fifo) == 0);
+        CHECK(symlink(external, fifo) == 0);
+        storage_read_stats_reset(&rst);
+        CHECK(storage_read_host_range(abs_r, evnow - 10, evnow + 10,
+                                      collect_host_cb, &fel, &rst) ==
+              STORAGE_ERR_IO);
+        CHECK(unlink(fifo) == 0);
+        fmt_path_buf(fifo, sizeof(fifo), "%s/events/events-20261222.log",
+                     abs_r);
+        CHECK(mkfifo(fifo, 0600) == 0);
+        storage_read_stats_reset(&rst);
+        CHECK(storage_read_event_lines(abs_r, evnow - 10, evnow + 10,
+                                       noop_event_line_cb, NULL, &rst) ==
+              STORAGE_ERR_IO);
+        CHECK(unlink(fifo) == 0);
+        CHECK(symlink(external, fifo) == 0);
+        storage_read_stats_reset(&rst);
+        CHECK(storage_read_event_lines(abs_r, evnow - 10, evnow + 10,
+                                       noop_event_line_cb, NULL, &rst) ==
+              STORAGE_ERR_IO);
+        CHECK(unlink(fifo) == 0);
+        fmt_path_buf(fifo, sizeof(fifo), "%s/meta/mounts.tsv", abs_r);
+        CHECK(mkfifo(fifo, 0600) == 0);
+        CHECK(storage_meta_lookup_mount(abs_r, "aaaaaaaaaaaaaaaa", NULL) ==
+              STORAGE_ERR_IO);
+        CHECK(unlink(fifo) == 0);
+        CHECK(symlink(external, fifo) == 0);
+        CHECK(storage_meta_lookup_mount(abs_r, "aaaaaaaaaaaaaaaa", NULL) ==
+              STORAGE_ERR_IO);
+        CHECK(storage_meta_upsert_mounts(abs_r, &pmm, 1) == STORAGE_ERR_IO);
+        CHECK(read_text_file_test(external, tbuf, sizeof(tbuf)) > 0);
+        CHECK(strcmp(tbuf, "KEEP-EXTERNAL") == 0);
+        CHECK(unlink(fifo) == 0);
+        fmt_path_buf(target, sizeof(target), "%s/validate_fifo", abs_r);
+        CHECK(mkfifo(target, 0600) == 0);
+        CHECK(storage_validate_file(target, STORAGE_MAGIC_HOST,
+                                    STORAGE_HOST_RECORD_SIZE, NULL, NULL,
+                                    NULL) == STORAGE_ERR_IO);
+        CHECK(unlink(target) == 0);
+        CHECK(symlink(external, target) == 0);
+        CHECK(storage_validate_file(target, STORAGE_MAGIC_HOST,
+                                    STORAGE_HOST_RECORD_SIZE, NULL, NULL,
+                                    NULL) == STORAGE_ERR_IO);
+    }
+
     remove_tree(root);
 }
 
@@ -8154,25 +8338,51 @@ static void test_storage_symlink_safety(void) {
                 break;
             }
         }
+        /* Deterministic swap: cleanup opens+validates meta dirfd, touches
+           barrier/ready and waits; parent then replaces the path with an
+           ABSOLUTE symlink to the external dir and releases cleanup. */
+        char barrier[1200], ready[1300], go[1400], abs_extmeta5[600];
+        fmt_path_buf(barrier, sizeof(barrier), "%s/meta_swap_barrier", root);
+        CHECK(mkdir(barrier, 0755) == 0);
+        fmt_path_buf(ready, sizeof(ready), "%s/ready", barrier);
+        fmt_path_buf(go, sizeof(go), "%s/go", barrier);
+        abs_from_cwd(extmeta5, abs_extmeta5, sizeof(abs_extmeta5));
+        saved_env_t sbar = save_env_var("MTRTOOL_TEST_CLEANUP_META_BARRIER");
+        setenv("MTRTOOL_TEST_CLEANUP_META_BARRIER", barrier, 1);
         pid_t sw = fork();
         if (sw == 0) {
-            usleep(1000);
-            int rn = rename(meta5, meta5_old);
-            int sl = symlink(extmeta5, meta5);
-            (void)rn;
-            (void)sl;
-            _exit(0);
+            storage_cleanup_result_t child_res;
+            int crc = storage_cleanup(c5, 7, 30, 30, now, &child_res);
+            _exit(crc == STORAGE_OK ? 0 : 1);
         }
         CHECK(sw >= 0);
-        storage_cleanup_result_t swap_res;
-        int swap_rc = storage_cleanup(c5, 7, 30, 30, now, &swap_res);
-        CHECK(swap_rc == STORAGE_OK || swap_rc == STORAGE_ERR_IO);
         if (sw > 0) {
+            CHECK(wait_file_exists_test(ready, 3000));
+            CHECK(rename(meta5, meta5_old) == 0);
+            CHECK(symlink(abs_extmeta5, meta5) == 0);
+            CHECK(write_text_file(go, "go") == 0);
             int swst = 0;
             CHECK(waitpid(sw, &swst, 0) == sw);
+            CHECK(WIFEXITED(swst) && WEXITSTATUS(swst) == 0);
             struct stat mswap;
             CHECK(lstat(meta5, &mswap) == 0 && S_ISLNK(mswap.st_mode));
+            char linktarget[1200];
+            ssize_t ltn = readlink(meta5, linktarget, sizeof(linktarget) - 1);
+            CHECK(S_ISLNK(mswap.st_mode) && ltn > 0);
+            if (ltn > 0) {
+                linktarget[ltn] = '\0';
+                CHECK(strcmp(linktarget, abs_extmeta5) == 0);
+            }
+            char swapped_meta[1300], mbuf[4096];
+            fmt_path_buf(swapped_meta, sizeof(swapped_meta),
+                         "%s/mounts.tsv", meta5_old);
+            CHECK(read_text_file_test(swapped_meta, mbuf, sizeof(mbuf)) > 0);
+            CHECK(strstr(mbuf, "aaaaaaaaaaaaaaaa") != NULL);
+            CHECK(strstr(mbuf, "/keep-swap") != NULL);
+            CHECK(strstr(mbuf, "bbbbbbbbbbbbbbbb") == NULL);
+            CHECK(strstr(mbuf, "/drop-swap") == NULL);
         }
+        restore_env_var("MTRTOOL_TEST_CLEANUP_META_BARRIER", &sbar);
         CHECK(read_text_file_test(extmeta5_file, ext, sizeof(ext)) > 0);
         CHECK(strcmp(ext, "EXTERNAL-SWAP") == 0);
     }
@@ -8508,7 +8718,7 @@ static int run_export_cli(const char *const argv[], const char *out,
 }
 
 static void test_history_export(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -8925,7 +9135,7 @@ static int generate_comma_locale(const char *parent_dir, char *out_dir,
 }
 
 static void test_history_export_safety_locale(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -9220,7 +9430,7 @@ static void test_history_export_safety_locale(void) {
 
 static void test_config_v04(void) {
     i18n_set_lang(I18N_LANG_EN);
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -9595,6 +9805,12 @@ static int count_dir_entries(const char *dirpath) {
     }
     closedir(d);
     return n;
+}
+
+static int noop_event_line_cb(const char *line, void *user) {
+    (void)line;
+    (void)user;
+    return 0;
 }
 
 static void test_report_generation(void) {
@@ -10056,6 +10272,62 @@ static void test_report_generation(void) {
             text = NULL;
         }
     }
+    /* Effective persisted mount cadence = max(raw_interval, disk cadence):
+       raw=300 with disk probe=5 persists one row per 300s raw tick, so
+       comparison must use 300s coverage (not fail due to 5s expectation). */
+    {
+        char dirc[1024], absc[400];
+        snprintf(dirc, sizeof(dirc), "%s/storage_cadence", root);
+        abs_from_cwd(dirc, absc, sizeof(absc));
+        CHECK(storage_ensure_dirs(absc, err, sizeof(err)) == STORAGE_OK);
+        config_t cfgc;
+        config_set_defaults(&cfgc);
+        snprintf(cfgc.storage_dir, sizeof(cfgc.storage_dir), "%s", absc);
+        cfgc.raw_interval_seconds = 300;
+        cfgc.disk_usage_seconds = 5;
+        snprintf(cfgc.language, sizeof(cfgc.language), "en");
+        int64_t nowc = local_epoch(2026, 12, 22, 10, 0, 0);
+        int64_t startc = nowc - 86400;
+        for (int i = 0; i < 289; i++) {
+            storage_host_record_t r = host_rec_default(
+                startc + (int64_t)i * 300, 20.0, 1000.0, 25.0);
+            CHECK(storage_append_host(absc, &r) == STORAGE_OK);
+        }
+        const double gb2 = 1024.0 * 1024.0 * 1024.0;
+        const char *mhkey = "/cadence";
+        char cmh[STORAGE_HASH_HEX_SIZE];
+        storage_hash_hex(mhkey, cmh);
+        storage_mount_meta_t cmm;
+        memset(&cmm, 0, sizeof(cmm));
+        snprintf(cmm.hash, sizeof(cmm.hash), "%s", cmh);
+        snprintf(cmm.key, sizeof(cmm.key), "%s", mhkey);
+        snprintf(cmm.mount, sizeof(cmm.mount), "%s", mhkey);
+        snprintf(cmm.device, sizeof(cmm.device), "/dev/vdc1");
+        snprintf(cmm.fstype, sizeof(cmm.fstype), "ext4");
+        CHECK(storage_meta_upsert_mounts(absc, &cmm, 1) == STORAGE_OK);
+        storage_mount_record_t cmr;
+        memset(&cmr, 0, sizeof(cmr));
+        cmr.total_bytes = 100.0 * gb2;
+        for (int i = 0; i < 288; i++) {
+            cmr.epoch = startc - 86400 + (int64_t)i * 300;
+            cmr.used_bytes = 10.0 * gb2;
+            cmr.avail_bytes = 90.0 * gb2;
+            cmr.use_pct = 10.0;
+            CHECK(storage_append_mount(absc, cmh, &cmr) == STORAGE_OK);
+            cmr.epoch = startc + (int64_t)i * 300;
+            cmr.used_bytes = 20.0 * gb2;
+            cmr.avail_bytes = 80.0 * gb2;
+            cmr.use_pct = 20.0;
+            CHECK(storage_append_mount(absc, cmh, &cmr) == STORAGE_OK);
+        }
+        rc = report_generate(&cfgc, I18N_LANG_EN, nowc, 86400, &text, &meta);
+        CHECK(rc == STORAGE_OK && text != NULL);
+        if (text) {
+            CHECK(text_line_has(text, "/cadence:", "+10.0 pp"));
+            free(text);
+            text = NULL;
+        }
+    }
     config_t cfg4;
     config_set_defaults(&cfg4);
     snprintf(cfg4.storage_dir, sizeof(cfg4.storage_dir), "%s/no_such_dir",
@@ -10068,8 +10340,21 @@ static void test_report_generation(void) {
 
 /* ---------------- v0.4a report scheduler / attempts / CLI ---------------- */
 
+static int async_poll_until_done(const config_t *cfg, i18n_lang_t lang,
+                                 int64_t now_epoch, report_async_t *ctx,
+                                 report_attempt_result_t *res,
+                                 int timeout_ms) {
+    double start = test_mono_s();
+    for (;;) {
+        if (!ctx->in_flight) return 1;
+        if (report_async_poll(cfg, lang, now_epoch, ctx, res)) return 1;
+        if ((test_mono_s() - start) * 1000.0 >= (double)timeout_ms) return 0;
+        usleep(5000);
+    }
+}
+
 static void test_report_attempt_and_cli(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -10733,6 +11018,277 @@ static void test_report_attempt_and_cli(void) {
     CHECK(strstr(errbuf, "storage is disabled") != NULL);
     CHECK(file_exists_test(absH) == 0);
 
+    /* ---- Round 3: cross-midnight delivery uses explicit report_date and
+       must not suppress the next day's report. ---- */
+    {
+        char dirX[1024], absX[400], cfgX[1200];
+        snprintf(dirX, sizeof(dirX), "%s/storageX", root);
+        abs_from_cwd(dirX, absX, sizeof(absX));
+        fmt_path_buf(cfgX, sizeof(cfgX), "%s/reportX.ini", root);
+        CHECK(storage_ensure_dirs(absX, cerr, sizeof(cerr)) == STORAGE_OK);
+        int64_t day1 = local_epoch(2026, 12, 22, 23, 59, 55);
+        int64_t day2 = local_epoch(2026, 12, 23, 0, 0, 5);
+        int64_t day2_due = local_epoch(2026, 12, 23, 10, 5, 0);
+        seed_host_day(absX, day1, 300);
+        CHECK(write_role_config(cfgX, "en", absX, 1, 300, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfgXv;
+        CHECK(config_load(cfgX, &cfgXv, cferr, sizeof(cferr)) == 0);
+        configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        CHECK(write_text_file(log, "") == 0);
+        report_async_t acx;
+        report_async_init(&acx);
+        report_attempt_result_t arx;
+        int xrc = report_async_begin(&cfgXv, I18N_LANG_EN, day1, 10, 0, 300,
+                                     3, 0, &acx, &arx);
+        CHECK(xrc == STORAGE_OK && arx.in_flight);
+        /* Poll preparation until report send starts; then let the curl finish
+           but poll only with the next-day completion timestamp. */
+        double tprep = test_mono_s();
+        while (acx.phase != 2 &&
+               (test_mono_s() - tprep) < 5.0) {
+            (void)report_async_poll(&cfgXv, I18N_LANG_EN, day1, &acx, &arx);
+            usleep(5000);
+        }
+        CHECK(acx.phase == 2);
+        usleep(150000);
+        int xdone = report_async_poll(&cfgXv, I18N_LANG_EN, day2, &acx, &arx);
+        CHECK(xdone == 1);
+        CHECK(arx.sent == 1 && arx.state_save_failed == 0);
+        storage_state_t xst;
+        CHECK(storage_state_load(absX, &xst) == STORAGE_OK);
+        CHECK(strcmp(xst.last_report_date, "2026-12-22") == 0);
+        char xev[1300], xevbuf[8192];
+        fmt_path_buf(xev, sizeof(xev), "%s/events/events-20261223.log", absX);
+        CHECK(read_text_file_test(xev, xevbuf, sizeof(xevbuf)) > 0);
+        CHECK(strstr(xevbuf, "\"type\":\"report_sent\"") != NULL);
+        CHECK(strstr(xevbuf, "\"report_date\":\"2026-12-22\"") != NULL);
+        char xrec[1300], xrecbuf[2048];
+        fmt_path_buf(xrec, sizeof(xrec), "%s/report.receipt", absX);
+        CHECK(read_text_file_test(xrec, xrecbuf, sizeof(xrecbuf)) > 0);
+        CHECK(strstr(xrecbuf, "date=2026-12-22") != NULL);
+        CHECK(strstr(xrecbuf, "archive=") != NULL);
+        CHECK(strstr(xrecbuf, "reports/report-20261222-") != NULL);
+        char tsneedle[64];
+        snprintf(tsneedle, sizeof(tsneedle), "\"ts\":%lld",
+                 (long long)day2);
+        CHECK(strstr(xevbuf, tsneedle) != NULL);
+        /* Reconciliation must keep the watermark at day1 (event ts is day2)
+           so day2 10:05 is eligible to send. */
+        CHECK(report_reconcile_startup(&cfgXv, I18N_LANG_EN, day2_due) ==
+              STORAGE_OK);
+        CHECK(storage_state_load(absX, &xst) == STORAGE_OK);
+        CHECK(strcmp(xst.last_report_date, "2026-12-22") == 0);
+        char todayX[16];
+        int retryX = 0;
+        CHECK(report_should_attempt(&xst, day2_due, 10, 0, 300, 3, todayX,
+                                    &retryX) == 1);
+        CHECK(strcmp(todayX, "2026-12-23") == 0);
+        report_async_cancel(&cfgXv, I18N_LANG_EN, &acx);
+        config_free(&cfgXv);
+    }
+
+    /* ---- Round 3: report_async_begin must not synchronously scan a huge
+       event log or fsync; preparation/reconciliation is asynchronous. ---- */
+    {
+        char dirL[1024], absL[400], cfgL[1200], evL[1300];
+        snprintf(dirL, sizeof(dirL), "%s/storageL2", root);
+        abs_from_cwd(dirL, absL, sizeof(absL));
+        fmt_path_buf(cfgL, sizeof(cfgL), "%s/reportL2.ini", root);
+        CHECK(storage_ensure_dirs(absL, cerr, sizeof(cerr)) == STORAGE_OK);
+        int64_t nowL = local_epoch(2026, 12, 22, 10, 5, 0);
+        seed_host_day(absL, nowL, 300);
+        fmt_path_buf(evL, sizeof(evL), "%s/events/events-20261222.log",
+                     absL);
+        FILE *hf = fopen(evL, "wb");
+        CHECK(hf != NULL);
+        if (hf) {
+            char line[160];
+            int ln = snprintf(line, sizeof(line),
+                              "{\"ts\":%lld,\"time\":\"2026-12-22T10:00:00+00:00\","
+                              "\"type\":\"daemon_start\",\"level\":\"info\","
+                              "\"message\":\"noise\"}\n",
+                              (long long)(nowL - 100));
+            char chunk[4096];
+            size_t off = 0;
+            while (off + (size_t)ln < sizeof(chunk)) {
+                memcpy(chunk + off, line, (size_t)ln);
+                off += (size_t)ln;
+            }
+            for (int i = 0; i < 12000; i++) {
+                CHECK(fwrite(chunk, 1, off, hf) == off);
+            }
+            fclose(hf);
+        }
+        CHECK(write_role_config(cfgL, "en", absL, 1, 300, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfgLv;
+        CHECK(config_load(cfgL, &cfgLv, cferr, sizeof(cferr)) == 0);
+        configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        CHECK(write_text_file(log, "") == 0);
+        report_async_t acl;
+        report_async_init(&acl);
+        report_attempt_result_t arl;
+        double tl0 = test_mono_s();
+        int lrc = report_async_begin(&cfgLv, I18N_LANG_EN, nowL, 10, 0, 300,
+                                     3, 0, &acl, &arl);
+        double tlbegin = test_mono_s() - tl0;
+        CHECK(lrc == STORAGE_OK && arl.in_flight);
+        CHECK(tlbegin < 0.25);
+        double tl1 = test_mono_s();
+        report_async_cancel(&cfgLv, I18N_LANG_EN, &acl);
+        CHECK(test_mono_s() - tl1 < 1.0);
+        CHECK(file_size_test(log) == 0);
+        config_free(&cfgLv);
+    }
+
+    /* ---- Round 3: state unwritable with durable receipt must not hold
+       report.lock or block future daily reports; repair runs independently. */
+    {
+        char dirS[1024], absS[400], cfgS[1200], stateS[1300];
+        snprintf(dirS, sizeof(dirS), "%s/storageS", root);
+        abs_from_cwd(dirS, absS, sizeof(absS));
+        fmt_path_buf(cfgS, sizeof(cfgS), "%s/reportS.ini", root);
+        CHECK(storage_ensure_dirs(absS, cerr, sizeof(cerr)) == STORAGE_OK);
+        int64_t d1 = local_epoch(2026, 12, 22, 10, 5, 0);
+        int64_t d2 = local_epoch(2026, 12, 23, 10, 5, 0);
+        seed_host_day(absS, d1, 300);
+        seed_host_day(absS, d2, 300);
+        fmt_path_buf(stateS, sizeof(stateS), "%s/state", absS);
+        CHECK(mkdir(stateS, 0755) == 0);
+        CHECK(write_role_config(cfgS, "en", absS, 1, 300, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfgSv;
+        CHECK(config_load(cfgS, &cfgSv, cferr, sizeof(cferr)) == 0);
+        configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        CHECK(write_text_file(log, "") == 0);
+        report_async_t acs;
+        report_async_init(&acs);
+        report_attempt_result_t ars;
+        CHECK(report_async_begin(&cfgSv, I18N_LANG_EN, d1, 10, 0, 300, 3, 0,
+                                 &acs, &ars) == STORAGE_OK);
+        CHECK(async_poll_until_done(&cfgSv, I18N_LANG_EN, d1, &acs, &ars,
+                                    6000));
+        CHECK(ars.sent == 1 && ars.state_save_failed == 1);
+        CHECK(acs.state_dirty == 1);
+        storage_lock_t rlk;
+        CHECK(storage_report_lock_acquire(absS, 0, &rlk) == STORAGE_OK);
+        storage_lock_release(&rlk);
+        CHECK(report_async_begin(&cfgSv, I18N_LANG_EN, d2, 10, 0, 300, 3, 0,
+                                 &acs, &ars) == STORAGE_OK);
+        CHECK(ars.in_flight == 1);
+        CHECK(async_poll_until_done(&cfgSv, I18N_LANG_EN, d2, &acs, &ars,
+                                    6000));
+        CHECK(ars.sent == 1 && ars.state_save_failed == 1);
+        CHECK(write_text_file(log, "") == 0 ||
+              file_exists_test(log));
+        char sreceipt[1300];
+        fmt_path_buf(sreceipt, sizeof(sreceipt), "%s/report.receipt", absS);
+        CHECK(read_text_file_test(sreceipt, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "2026-12-23") != NULL);
+        CHECK(rmdir(stateS) == 0);
+        double repair_start = test_mono_s();
+        for (;;) {
+            double elapsed_s = test_mono_s() - repair_start;
+            int64_t mnow = d2 + 30 + (int64_t)elapsed_s;
+            report_async_maintenance(&cfgSv, I18N_LANG_EN, mnow, &acs);
+            if (file_exists_test(stateS) && !acs.state_dirty) break;
+            if (elapsed_s * 1000.0 >= 6000.0) break;
+            usleep(50000);
+        }
+        CHECK(file_exists_test(stateS) == 1);
+        CHECK(acs.state_dirty == 0);
+        storage_state_t sst;
+        CHECK(storage_state_load(absS, &sst) == STORAGE_OK);
+        CHECK(strcmp(sst.last_report_date, "2026-12-23") == 0);
+        storage_lock_t rlk2;
+        CHECK(storage_report_lock_acquire(absS, 0, &rlk2) == STORAGE_OK);
+        storage_lock_release(&rlk2);
+        report_async_cancel(&cfgSv, I18N_LANG_EN, &acs);
+        config_free(&cfgSv);
+    }
+
+    /* ---- Round 3: failed send + unwritable state preserves retry backoff
+       and max-attempt count in memory; state repair persists them later. ---- */
+    {
+        char dirT[1024], absT[400], cfgT[1200], stateT[1300];
+        snprintf(dirT, sizeof(dirT), "%s/storageT", root);
+        abs_from_cwd(dirT, absT, sizeof(absT));
+        fmt_path_buf(cfgT, sizeof(cfgT), "%s/reportT.ini", root);
+        CHECK(storage_ensure_dirs(absT, cerr, sizeof(cerr)) == STORAGE_OK);
+        int64_t tnow = local_epoch(2026, 12, 22, 10, 5, 0);
+        seed_host_day(absT, tnow, 300);
+        fmt_path_buf(stateT, sizeof(stateT), "%s/state", absT);
+        CHECK(mkdir(stateT, 0755) == 0);
+        CHECK(write_role_config(cfgT, "en", absT, 1, 300, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfgTv;
+        CHECK(config_load(cfgT, &cfgTv, cferr, sizeof(cferr)) == 0);
+        configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_EXIT", "1", 1);
+        setenv("FAKE_CURL_BODY", "{\"code\":1,\"msg\":\"fail\"}", 1);
+        CHECK(write_text_file(log, "") == 0);
+        report_async_t act;
+        report_async_init(&act);
+        report_attempt_result_t art;
+        CHECK(report_async_begin(&cfgTv, I18N_LANG_EN, tnow, 10, 0, 300, 3,
+                                 0, &act, &art) == STORAGE_OK);
+        CHECK(async_poll_until_done(&cfgTv, I18N_LANG_EN, tnow, &act, &art,
+                                    6000));
+        CHECK(art.sent == 0 && art.state_save_failed == 1);
+        CHECK(act.state.report_fail_count == 1);
+        CHECK(strcmp(act.state.pending_report_date, "2026-12-22") == 0);
+        CHECK(act.state.report_last_attempt_epoch == tnow);
+        /* Immediate retry inside 300s backoff must be suppressed in memory. */
+        int trc = report_async_begin(&cfgTv, I18N_LANG_EN, tnow + 10, 10, 0,
+                                     300, 3, 0, &act, &art);
+        CHECK(trc == 0 && art.attempted == 0);
+        CHECK(act.state.report_fail_count == 1);
+        for (int attempt = 2; attempt <= 3; attempt++) {
+            int64_t at = tnow + (int64_t)(attempt - 1) * 300;
+            CHECK(report_async_begin(&cfgTv, I18N_LANG_EN, at, 10, 0, 300,
+                                     3, 0, &act, &art) == STORAGE_OK);
+            CHECK(async_poll_until_done(&cfgTv, I18N_LANG_EN, at, &act,
+                                        &art, 6000));
+            CHECK(art.sent == 0 && art.state_save_failed == 1);
+            CHECK(act.state.report_fail_count == attempt);
+        }
+        CHECK(act.state.report_fail_count == 3);
+        /* Fourth attempt is blocked by max_attempts. */
+        CHECK(report_async_begin(&cfgTv, I18N_LANG_EN, tnow + 900, 10, 0,
+                                 300, 3, 0, &act, &art) == 0);
+        CHECK(art.attempted == 0);
+        char tlogbuf[65536];
+        CHECK(read_text_file_test(log, tlogbuf, sizeof(tlogbuf)) > 0);
+        CHECK(count_substr_test(tlogbuf, "[Content-Type: application/json]") ==
+              3);
+        CHECK(rmdir(stateT) == 0);
+        double rep_start = test_mono_s();
+        for (;;) {
+            double elapsed_s = test_mono_s() - rep_start;
+            int64_t mnow = tnow + 930 + (int64_t)elapsed_s;
+            report_async_maintenance(&cfgTv, I18N_LANG_EN, mnow, &act);
+            if (file_exists_test(stateT) && !act.state_dirty) break;
+            if (elapsed_s * 1000.0 >= 6000.0) break;
+            usleep(50000);
+        }
+        CHECK(file_exists_test(stateT) == 1);
+        storage_state_t tst;
+        CHECK(storage_state_load(absT, &tst) == STORAGE_OK);
+        CHECK(strcmp(tst.pending_report_date, "2026-12-22") == 0);
+        CHECK(tst.report_fail_count == 3);
+        CHECK(tst.report_last_attempt_epoch == tnow + 600);
+        char ttoday[16];
+        int tretry = 0;
+        CHECK(report_should_attempt(&tst, tnow + 900, 10, 0, 300, 3, ttoday,
+                                    &tretry) == 0);
+        report_async_cancel(&cfgTv, I18N_LANG_EN, &act);
+        config_free(&cfgTv);
+    }
+
     write_fake_env_restore_all(saved);
     remove_tree(root);
 }
@@ -10888,8 +11444,51 @@ static void check_no_live_pids_logged(const char *pidlog) {
     }
 }
 
+typedef struct {
+    size_t count;
+    double l1[16];
+    double l5[16];
+    double l15[16];
+} load_list_t;
+
+static int collect_load_list_cb(const storage_host_record_t *rec,
+                                void *user) {
+    load_list_t *l = (load_list_t *)user;
+    if (l->count < 16) {
+        l->l1[l->count] = rec->load1;
+        l->l5[l->count] = rec->load5;
+        l->l15[l->count] = rec->load15;
+    }
+    l->count++;
+    return 0;
+}
+
+static pid_t find_first_child_pid(pid_t parent) {
+    char path[128], buf[4096];
+    snprintf(path, sizeof(path), "/proc/%ld/task/%ld/children",
+             (long)parent, (long)parent);
+    if (read_text_file_test(path, buf, sizeof(buf)) <= 0) return 0;
+    char *end = NULL;
+    long v = strtol(buf, &end, 10);
+    if (end == buf || v <= 0) return 0;
+    return (pid_t)v;
+}
+
+static int wait_child_gone(pid_t pid, int timeout_ms) {
+    double start = test_mono_s();
+    for (;;) {
+        if (pid <= 0) return 1;
+        char path[128];
+        snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+        struct stat st;
+        if (lstat(path, &st) != 0) return 1;
+        if ((test_mono_s() - start) * 1000.0 >= (double)timeout_ms) return 0;
+        usleep(20000);
+    }
+}
+
 static void test_daemon_integration(void) {
-    saved_env_t saved[18];
+    saved_env_t saved[19];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -12359,6 +12958,319 @@ static void test_daemon_integration(void) {
         restore_env_var("LC_ALL", &slc);
         restore_env_var("LC_NUMERIC", &snum);
         restore_env_var("LOCPATH", &sloc);
+    }
+
+    /* ---- 24. Alert curl started during report preparation: report waits and
+       acquires Feishu after alert completes; no BUSY failure/retry consumed. */
+    {
+        char dir[1024], absdir[400], evpath[1300], evbuf[65536];
+        snprintf(dir, sizeof(dir), "%s/alert_during_prep", root);
+        abs_from_cwd(dir, absdir, sizeof(absdir));
+        int64_t base = local_epoch(2026, 12, 22, 10, 5, 0);
+        char basestr[32];
+        snprintf(basestr, sizeof(basestr), "%lld", (long long)base);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
+        char cerr2[256];
+        CHECK(storage_ensure_dirs(absdir, cerr2, sizeof(cerr2)) == STORAGE_OK);
+        seed_host_day(absdir, base, 300);
+        char slowcurl[1200];
+        fmt_path_buf(slowcurl, sizeof(slowcurl), "%s/slow_success_curl.sh",
+                     root);
+        write_exec_script(slowcurl,
+            "#!/bin/sh\n"
+            "log=\"${FAKE_CURL_LOG:-}\"\n"
+            "if [ -n \"$log\" ]; then\n"
+            "  { printf 'ARGS:'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done;\n"
+            "    printf '\\nBODY:'; cat; printf '\\nEND\\n'; } >> \"$log\";\n"
+            "else cat >/dev/null; fi\n"
+            "sleep 0.8\n"
+            "printf '%s' '{\"code\":0,\"msg\":\"success\"}'\n"
+            "exit 0\n");
+        CHECK(file_exists_test(slowcurl) == 1);
+        setenv("MTRTOOL_CURL_PATH", slowcurl, 1);
+        setenv("FAKE_CURL_LOG", log, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        unsetenv("FAKE_CURL_SLEEP");
+        setenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS", "1400", 1);
+        CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 1, 1,
+                                webhook, secret, 1, 0.10, 99.0, 1, 60) == 0);
+        CHECK(write_text_file(log, "") == 0);
+        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        fmt_path_buf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+                     absdir);
+        CHECK(wait_file_contains(evpath, "\"type\":\"report_sent\"", 12000));
+        CHECK(read_text_file_test(evpath, evbuf, sizeof(evbuf)) > 0);
+        CHECK(strstr(evbuf, "\"type\":\"alert_sent\"") != NULL);
+        CHECK(strstr(evbuf, "\"type\":\"report_failed\"") == NULL);
+        CHECK(wait_file_contains(err, "daily report sent and archived",
+                                 2000));
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "daily report sent and archived") != NULL);
+        CHECK(kill(pid, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        char lgbuf[131072];
+        CHECK(read_text_file_test(log, lgbuf, sizeof(lgbuf)) > 0);
+        CHECK(count_substr_test(lgbuf, "[Content-Type: application/json]") ==
+              2);
+        storage_state_t st24;
+        CHECK(storage_state_load(absdir, &st24) == STORAGE_OK);
+        CHECK(strcmp(st24.last_report_date, "2026-12-22") == 0);
+        CHECK(st24.pending_report_date[0] == '\0');
+        CHECK(st24.report_fail_count == 0);
+        unsetenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS");
+        unsetenv("FAKE_CURL_SLEEP");
+    }
+
+    /* ---- 25. More than 16 disks: all 20 physical disks are persisted even
+       though the TUI snapshot detail list stays capped at 16. ---- */
+    {
+        saved_env_t sdisk = save_env_var("MTRTOOL_PROC_DISKSTATS");
+        saved_env_t ssys = save_env_var("MTRTOOL_SYS_BLOCK_ROOT");
+        char dfile[1300], absdfile[600], dir[1024], absdir[400];
+        snprintf(dir, sizeof(dir), "%s/disks_many_storage", root);
+        abs_from_cwd(dir, absdir, sizeof(absdir));
+        fmt_path_buf(dfile, sizeof(dfile), "%s/diskstats_many.txt", root);
+        abs_from_cwd(dfile, absdfile, sizeof(absdfile));
+        FILE *dfp = fopen(absdfile, "wb");
+        CHECK(dfp != NULL);
+        if (dfp) {
+            for (int i = 0; i < 20; i++) {
+                fprintf(dfp,
+                        " 8 %d sd%c 100 0 1000 100 10 0 100 10 0 100 0 0 0 0 0 0 0\n",
+                        i + 1, (char)('a' + i));
+            }
+            fclose(dfp);
+        }
+        setenv("MTRTOOL_PROC_DISKSTATS", absdfile, 1);
+        setenv("MTRTOOL_SYS_BLOCK_ROOT",
+               "tests/fixtures/no_such_sys_block_root", 1);
+        int64_t base = local_epoch(2026, 12, 22, 12, 0, 0);
+        char basestr[32];
+        snprintf(basestr, sizeof(basestr), "%lld", (long long)base);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
+        CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 0, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        usleep(2200000);
+        CHECK(kill(pid, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        char dpath[1300];
+        for (int i = 0; i < 20; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "sd%c", (char)('a' + i));
+            fmt_path_buf(dpath, sizeof(dpath),
+                         "%s/history/disk-%s-20261222.bin", absdir, name);
+            CHECK(file_exists_test(dpath) == 1);
+            CHECK(storage_validate_file(dpath, STORAGE_MAGIC_DISK,
+                                        STORAGE_DISK_RECORD_SIZE, NULL, NULL,
+                                        NULL) == STORAGE_OK);
+        }
+        restore_env_var("MTRTOOL_PROC_DISKSTATS", &sdisk);
+        restore_env_var("MTRTOOL_SYS_BLOCK_ROOT", &ssys);
+    }
+
+    /* ---- 26. Service identity/meta cache churn: removed services are pruned
+       without breaking probe chains; active entries stay unique in meta. ---- */
+    {
+        saved_env_t scg = save_env_var("MTRTOOL_CGROUP_ROOT");
+        char cgroot[1024], abscg[600], metapath[1300];
+        snprintf(cgroot, sizeof(cgroot), "%s/cgroup_churn", root);
+        CHECK(mkdir(cgroot, 0755) == 0);
+        abs_from_cwd(cgroot, abscg, sizeof(abscg));
+        setenv("MTRTOOL_CGROUP_ROOT", abscg, 1);
+        char dir[1024], absdir[400];
+        snprintf(dir, sizeof(dir), "%s/churn_storage", root);
+        abs_from_cwd(dir, absdir, sizeof(absdir));
+        int64_t base = local_epoch(2026, 12, 22, 12, 0, 0);
+        char basestr[32];
+        snprintf(basestr, sizeof(basestr), "%lld", (long long)base);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
+        const int nsvc = 64;
+        for (int i = 0; i < nsvc; i++) {
+            char rel[128];
+            snprintf(rel, sizeof(rel), "system.slice/churn-g0-s%02d.service",
+                     i);
+            write_cgroup_files(cgroot, rel, "1\n", "1048576\n",
+                               "usage_usec 100000\n",
+                               "8:0 rbytes=10 wbytes=20\n");
+        }
+        CHECK(write_role_config_ex(cfg, "en", absdir, 1, 1, 1, "10:00", 0, 0,
+                                   webhook, secret, 0, 0.1, 99.0, 1, 60) ==
+              0);
+        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        fmt_path_buf(metapath, sizeof(metapath), "%s/meta/services.tsv",
+                     absdir);
+        CHECK(wait_file_lines_ge(metapath, nsvc, 6000));
+        char before_buf[131072];
+        CHECK(read_text_file_test(metapath, before_buf, sizeof(before_buf)) >
+              0);
+        CHECK(count_substr_test(before_buf, "churn-g0-s00.service") == 2);
+        for (int gen = 1; gen <= 3; gen++) {
+            remove_tree(cgroot);
+            CHECK(mkdir(cgroot, 0755) == 0);
+            for (int i = 0; i < nsvc; i++) {
+                char rel[128];
+                snprintf(rel, sizeof(rel),
+                         "system.slice/churn-g%d-s%02d.service", gen, i);
+                write_cgroup_files(cgroot, rel, "1\n", "1048576\n",
+                                   "usage_usec 100000\n",
+                                   "8:0 rbytes=10 wbytes=20\n");
+            }
+            char needle[128], mbuf[262144];
+            snprintf(needle, sizeof(needle), "churn-g%d-s00.service", gen);
+            double cstart = test_mono_s();
+            int seen = 0;
+            for (;;) {
+                memset(mbuf, 0, sizeof(mbuf));
+                if (read_text_file_test(metapath, mbuf, sizeof(mbuf)) > 0 &&
+                    count_substr_test(mbuf, needle) == 2 &&
+                    count_substr_test(mbuf, "churn-g0-s00.service") == 2 &&
+                    count_substr_test(mbuf, "churn-g1-s00.service") == 2) {
+                    seen = 1;
+                    break;
+                }
+                if ((test_mono_s() - cstart) * 1000.0 >= 5000.0) break;
+                usleep(50000);
+            }
+            CHECK(seen == 1);
+            CHECK(count_substr_test(mbuf, needle) == 2);
+            CHECK(count_substr_test(mbuf, "churn-g0-s00.service") == 2);
+            CHECK(count_substr_test(mbuf, "churn-g1-s00.service") == 2);
+        }
+        CHECK(pid_is_alive(pid) == 1);
+        CHECK(kill(pid, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        restore_env_var("MTRTOOL_CGROUP_ROOT", &scg);
+    }
+
+    /* ---- 27. Load average is captured in the fast snapshot and reused on a
+       retry/misaligned raw tick; a later loadavg file change must not leak
+       into the older persisted sample. ---- */
+    {
+        saved_env_t sload = save_env_var("MTRTOOL_PROC_LOADAVG");
+        char lfile[1300], abslfile[600], dir[1024], absdir[400], hpath[1300];
+        fmt_path_buf(lfile, sizeof(lfile), "%s/loadavg_retry.txt", root);
+        abs_from_cwd(lfile, abslfile, sizeof(abslfile));
+        CHECK(write_text_file(lfile, "1.00 2.00 3.00\n") == 0);
+        setenv("MTRTOOL_PROC_LOADAVG", abslfile, 1);
+        snprintf(dir, sizeof(dir), "%s/loadavg_retry_storage", root);
+        abs_from_cwd(dir, absdir, sizeof(absdir));
+        char cerr3[256];
+        CHECK(storage_ensure_dirs(absdir, cerr3, sizeof(cerr3)) == STORAGE_OK);
+        fmt_path_buf(hpath, sizeof(hpath), "%s/history/host-20261222.bin",
+                     absdir);
+        uint8_t hhdr[STORAGE_HEADER_SIZE];
+        storage_header_encode(STORAGE_MAGIC_HOST, STORAGE_HOST_RECORD_SIZE, 0,
+                              hhdr);
+        CHECK(write_binary_file(hpath, hhdr, sizeof(hhdr)) == 0);
+        CHECK(chmod(hpath, 0400) == 0);
+        int64_t base = local_epoch(2026, 12, 22, 12, 0, 0);
+        char basestr[32];
+        snprintf(basestr, sizeof(basestr), "%lld", (long long)base);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
+        CHECK(write_role_config_ex(cfg, "en", absdir, 1, 1, 2, "10:00", 0, 0,
+                                   webhook, secret, 0, 0.1, 99.0, 1, 60) ==
+              0);
+        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        usleep(300000);
+        CHECK(write_text_file(lfile, "9.00 8.00 7.00\n") == 0);
+        CHECK(chmod(hpath, 0600) == 0);
+        CHECK(wait_file_size_ge(
+            hpath,
+            (long)(STORAGE_HEADER_SIZE + 2 * STORAGE_HOST_RECORD_SIZE),
+            6000));
+        CHECK(kill(pid, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        load_list_t ll;
+        memset(&ll, 0, sizeof(ll));
+        storage_read_stats_t lst2;
+        storage_read_stats_reset(&lst2);
+        CHECK(storage_read_host_range(absdir, base - 10, base + 10,
+                                      collect_load_list_cb, &ll, &lst2) ==
+              STORAGE_OK);
+        CHECK(ll.count >= 2);
+        if (ll.count >= 2) {
+            CHECK(near(ll.l1[0], 1.0) && near(ll.l5[0], 2.0) &&
+                  near(ll.l15[0], 3.0));
+            CHECK(near(ll.l1[1], 9.0) && near(ll.l5[1], 8.0));
+        }
+        restore_env_var("MTRTOOL_PROC_LOADAVG", &sload);
+    }
+
+    /* ---- 28. SIGKILL of daemon during report prep: child must not inherit
+       daemon/report locks, must die with parent, and a new daemon can start. */
+    {
+        saved_env_t sdelay = save_env_var("MTRTOOL_TEST_REPORT_PREP_DELAY_MS");
+        char dir[1024], absdir[400], evpath[1300];
+        snprintf(dir, sizeof(dir), "%s/orphan_prep", root);
+        abs_from_cwd(dir, absdir, sizeof(absdir));
+        int64_t base = local_epoch(2026, 12, 22, 10, 5, 0);
+        char basestr[32];
+        snprintf(basestr, sizeof(basestr), "%lld", (long long)base);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
+        char cerr4[256];
+        CHECK(storage_ensure_dirs(absdir, cerr4, sizeof(cerr4)) == STORAGE_OK);
+        seed_host_day(absdir, base, 300);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        unsetenv("FAKE_CURL_EXIT");
+        unsetenv("FAKE_CURL_SLEEP");
+        setenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS", "5000", 1);
+        CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        CHECK(write_text_file(log, "") == 0);
+        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        pid_t prep_pid = 0;
+        double find_start = test_mono_s();
+        while ((test_mono_s() - find_start) * 1000.0 < 2500.0) {
+            prep_pid = find_first_child_pid(pid);
+            if (prep_pid > 0) break;
+            usleep(20000);
+        }
+        CHECK(prep_pid > 0);
+        CHECK(kill(pid, SIGKILL) == 0);
+        CHECK(wait_child_exit(pid, 3000, &code, &sig));
+        CHECK(sig == SIGKILL);
+        if (prep_pid > 0) {
+            CHECK(wait_child_gone(prep_pid, 2500));
+        }
+        storage_lock_t ilk;
+        storage_lock_init(&ilk);
+        CHECK(storage_lock_acquire(absdir, &ilk) == STORAGE_OK);
+        storage_lock_release(&ilk);
+        storage_lock_t ilk2;
+        storage_lock_init(&ilk2);
+        CHECK(storage_report_lock_acquire(absdir, 0, &ilk2) == STORAGE_OK);
+        storage_lock_release(&ilk2);
+        unsetenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS");
+        CHECK(write_text_file(log, "") == 0);
+        pid_t pid2 = spawn_capture_argv(argv, out, err);
+        CHECK(pid2 > 0);
+        fmt_path_buf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+                     absdir);
+        CHECK(wait_file_contains(evpath, "\"type\":\"report_sent\"", 8000));
+        CHECK(kill(pid2, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid2, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        char lgbuf[131072];
+        CHECK(read_text_file_test(log, lgbuf, sizeof(lgbuf)) > 0);
+        CHECK(count_substr_test(lgbuf, "[Content-Type: application/json]") ==
+              1);
+        restore_env_var("MTRTOOL_TEST_REPORT_PREP_DELAY_MS", &sdelay);
     }
 
     write_fake_env_restore_all(saved);

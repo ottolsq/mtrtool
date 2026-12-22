@@ -58,6 +58,10 @@ typedef struct {
     unsigned long long sectors_written;
     unsigned long long ms_writing;
     unsigned long long ms_io;
+    metrics_disk_io_t last_io;
+    int has_last_io;
+    double last_io_time;
+    int64_t last_io_wall_epoch;
 } disk_state_t;
 
 typedef struct {
@@ -369,6 +373,7 @@ void collectors_paths_default(collectors_paths_t *paths) {
     copy_str(paths->proc_meminfo, sizeof(paths->proc_meminfo), "/proc/meminfo");
     copy_str(paths->proc_net_dev, sizeof(paths->proc_net_dev), "/proc/net/dev");
     copy_str(paths->proc_diskstats, sizeof(paths->proc_diskstats), "/proc/diskstats");
+    copy_str(paths->proc_loadavg, sizeof(paths->proc_loadavg), "/proc/loadavg");
     copy_str(paths->proc_mounts, sizeof(paths->proc_mounts), "/proc/mounts");
     copy_str(paths->sys_block_root, sizeof(paths->sys_block_root), "/sys/class/block");
     copy_str(paths->cgroup_root, sizeof(paths->cgroup_root), "/sys/fs/cgroup");
@@ -401,6 +406,10 @@ void collectors_paths_default(collectors_paths_t *paths) {
     ov = getenv("MTRTOOL_PROC_DISKSTATS");
     if (ov && ov[0]) {
         copy_str(paths->proc_diskstats, sizeof(paths->proc_diskstats), ov);
+    }
+    ov = getenv("MTRTOOL_PROC_LOADAVG");
+    if (ov && ov[0]) {
+        copy_str(paths->proc_loadavg, sizeof(paths->proc_loadavg), ov);
     }
     ov = getenv("MTRTOOL_SYS_BLOCK_ROOT");
     if (ov && ov[0]) {
@@ -852,7 +861,8 @@ static int parse_diskstats_line(const char *line, char *name, size_t name_sz,
     return 0;
 }
 
-static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
+static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap,
+                           int64_t wall_epoch) {
     /* Timestamp close to the actual /proc/diskstats read; injected clock in tests. */
     double sample_time = ctx_now_seconds(ctx);
     FILE *fp = fopen(ctx->paths.proc_diskstats, "r");
@@ -984,6 +994,10 @@ static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
                 have_agg_valid = 1;
             }
         }
+        st->last_io = dio;
+        st->has_last_io = 1;
+        st->last_io_time = sample_time;
+        st->last_io_wall_epoch = wall_epoch;
         if (snap->disk_io_count < METRICS_MAX_DISKS) {
             snap->disks[snap->disk_io_count++] = dio;
         }
@@ -2166,6 +2180,23 @@ int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
     return 0;
 }
 
+int collectors_ctx_for_each_disk(const collectors_ctx_t *ctx,
+                                 collectors_disk_iter_fn cb, void *user) {
+    if (!ctx || !cb) return MTRTOOL_ERR_INVALID_ARG;
+    for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
+        const disk_state_t *st = &ctx->disks[i];
+        if (!st->active || !st->has_last_io) continue;
+        collectors_disk_sample_t sample;
+        memset(&sample, 0, sizeof(sample));
+        sample.disk = st->last_io;
+        sample.sample_time = st->last_io_time;
+        sample.wall_epoch = st->last_io_wall_epoch;
+        int rc = cb(&sample, user);
+        if (rc != 0) return rc;
+    }
+    return MTRTOOL_OK;
+}
+
 static int service_identity_equal(const metrics_service_t *a,
                                    const metrics_service_t *b) {
     return a->path_hash == b->path_hash && a->dev == b->dev && a->ino == b->ino;
@@ -2822,6 +2853,36 @@ static int sample_gpu(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
     return 0;
 }
 
+static void sample_loadavg(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
+    snap->load1 = snap->load5 = snap->load15 = NAN;
+    if (!ctx || !ctx->paths.proc_loadavg[0]) return;
+    FILE *fp = fopen(ctx->paths.proc_loadavg, "rb");
+    if (!fp) return;
+    char buf[256];
+    if (fgets(buf, sizeof(buf), fp) != NULL) {
+        double vals[3] = {NAN, NAN, NAN};
+        const char *p = buf;
+        int ok = 1;
+        for (int i = 0; i < 3; i++) {
+            while (*p == ' ' || *p == '\t') p++;
+            char *end = NULL;
+            double v = util_parse_double_c(p, &end);
+            if (end == p || !isfinite(v)) {
+                ok = 0;
+                break;
+            }
+            vals[i] = v;
+            p = end;
+        }
+        if (ok) {
+            snap->load1 = vals[0];
+            snap->load5 = vals[1];
+            snap->load15 = vals[2];
+        }
+    }
+    fclose(fp);
+}
+
 int collectors_ctx_poll_async(collectors_ctx_t *ctx) {
     if (!ctx) return 0;
     double now = collectors_monotonic_now();
@@ -3006,7 +3067,8 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
         sample_cpu(ctx, now, snap);
         sample_memory(ctx, snap);
         sample_network(ctx, now, snap);
-        sample_disk_io(ctx, snap);
+        sample_disk_io(ctx, snap, collect_wall_epoch);
+        sample_loadavg(ctx, snap);
         snap->fast_timestamp = now;
         snap->fast_wall_epoch = collect_wall_epoch;
         snap->updated |= METRICS_UPDATE_FAST;

@@ -116,6 +116,16 @@ typedef struct {
     int lock_held;
     storage_lock_t lock;
     storage_state_t state;
+    int state_dirty;
+    uint64_t state_generation;
+    int save_pid;
+    uint64_t save_generation;
+    int64_t next_save_epoch;
+    int reconcile_started;
+    int reconcile_done;
+    int reconcile_pid;
+    int64_t next_reconcile_epoch;
+    void *bg_reconcile;   /* internal background reconciliation child */
     int64_t now_epoch;
     char today_date[16];
     char archive_path[STORAGE_PATH_MAX];
@@ -160,6 +170,19 @@ int report_async_retry_state(const config_t *cfg, i18n_lang_t lang,
  * lock; best-effort state update/retry on shutdown. */
 void report_async_cancel(const config_t *cfg, i18n_lang_t lang,
                          report_async_t *ctx);
+
+/*
+ * Daemon loop maintenance (non-blocking, bounded per call): advances the
+ * background startup delivery-receipt/report_sent event reconciliation child
+ * and the background state-repair child, spawning/retrying them as needed.
+ * Never scans event logs or fsyncs state in the caller's loop.
+ */
+void report_async_maintenance(const config_t *cfg, i18n_lang_t lang,
+                              int64_t now_epoch, report_async_t *ctx);
+
+/* 1 when this report attempt currently owns the in-flight Feishu curl job
+ * (send phase); 0 during preparation or idle (an alert may own curl then). */
+int report_async_sending(const report_async_t *ctx);
 
 /*
  * Generate + (when data exists) archive + send + persist state + write

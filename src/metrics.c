@@ -22,6 +22,9 @@ void metrics_snapshot_init(metrics_snapshot_t *snapshot) {
     snapshot->swap_used_mb = NAN;
     snapshot->swap_total_mb = NAN;
     snapshot->swap_util_pct = NAN;
+    snapshot->load1 = NAN;
+    snapshot->load5 = NAN;
+    snapshot->load15 = NAN;
 
     snapshot->gpu_present = 0;
     snapshot->gpu_util_pct = NAN;

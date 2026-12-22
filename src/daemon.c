@@ -347,6 +347,7 @@ typedef struct {
 typedef struct {
     char hash[STORAGE_HASH_HEX_SIZE];
     double last_ts;
+    uint64_t seen_tick;
     int used;
 } daemon_svc_ts_slot_t;
 
@@ -376,7 +377,7 @@ typedef struct {
     double last_services_sample_mono;
     daemon_mount_ts_t mount_ts[64];
     size_t mount_ts_count;
-    daemon_disk_ts_t disk_ts[64];
+    daemon_disk_ts_t disk_ts[256];
     size_t disk_ts_count;
     daemon_svc_ts_map_t svc_ts;
     svc_meta_cache_t meta_cache;
@@ -419,7 +420,7 @@ static double *disk_ts_slot(history_state_t *hist, const char *name) {
             return &hist->disk_ts[i].last_ts;
         }
     }
-    if (hist->disk_ts_count < 64) {
+    if (hist->disk_ts_count < 256) {
         daemon_disk_ts_t *e = &hist->disk_ts[hist->disk_ts_count++];
         copy_str_n(e->name, sizeof(e->name), name);
         e->last_ts = 0.0;
@@ -452,7 +453,8 @@ static int svc_ts_rehash(daemon_svc_ts_map_t *m, size_t ncap) {
     return 0;
 }
 
-static double *svc_ts_slot(daemon_svc_ts_map_t *m, const char *hash) {
+static double *svc_ts_slot(daemon_svc_ts_map_t *m, const char *hash,
+                           uint64_t tick) {
     if (m->cap == 0) {
         if (svc_ts_rehash(m, 16) != 0) return NULL;
     }
@@ -462,6 +464,7 @@ static double *svc_ts_slot(daemon_svc_ts_map_t *m, const char *hash) {
     size_t slot = storage_hash_fnv1a64(hash) & (m->cap - 1);
     while (m->slots[slot].used) {
         if (strcmp(m->slots[slot].hash, hash) == 0) {
+            m->slots[slot].seen_tick = tick;
             return &m->slots[slot].last_ts;
         }
         slot = (slot + 1) & (m->cap - 1);
@@ -469,8 +472,36 @@ static double *svc_ts_slot(daemon_svc_ts_map_t *m, const char *hash) {
     m->slots[slot].used = 1;
     copy_str_n(m->slots[slot].hash, sizeof(m->slots[slot].hash), hash);
     m->slots[slot].last_ts = 0.0;
+    m->slots[slot].seen_tick = tick;
     m->count++;
     return &m->slots[slot].last_ts;
+}
+
+static void svc_ts_map_free(daemon_svc_ts_map_t *m);
+
+static void svc_ts_prune(daemon_svc_ts_map_t *m, uint64_t tick) {
+    size_t keep = 0;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].used && m->slots[i].seen_tick == tick) keep++;
+    }
+    if (keep == 0) {
+        svc_ts_map_free(m);
+        return;
+    }
+    size_t ncap = 16;
+    while (ncap < (keep + 2) * 2) ncap *= 2;
+    daemon_svc_ts_slot_t *ns = calloc(ncap, sizeof(*ns));
+    if (!ns) return; /* keep old table; prune next tick */
+    for (size_t i = 0; i < m->cap; i++) {
+        if (!m->slots[i].used || m->slots[i].seen_tick != tick) continue;
+        size_t slot = storage_hash_fnv1a64(m->slots[i].hash) & (ncap - 1);
+        while (ns[slot].used) slot = (slot + 1) & (ncap - 1);
+        ns[slot] = m->slots[i];
+    }
+    free(m->slots);
+    m->slots = ns;
+    m->cap = ncap;
+    m->count = keep;
 }
 
 static void svc_ts_map_free(daemon_svc_ts_map_t *m) {
@@ -539,13 +570,43 @@ static int svc_meta_set(svc_meta_cache_t *c, const char *hash,
 }
 
 static void svc_meta_prune(svc_meta_cache_t *c, uint64_t tick) {
+    size_t keep = 0;
     for (size_t i = 0; i < c->cap; i++) {
-        if (!c->slots[i].used || c->slots[i].seen_tick == tick) continue;
-        free(c->slots[i].path);
-        free(c->slots[i].name);
-        memset(&c->slots[i], 0, sizeof(c->slots[i]));
-        if (c->count > 0) c->count--;
+        if (c->slots[i].used && c->slots[i].seen_tick == tick) keep++;
     }
+    if (keep == c->count) return; /* nothing removed; probe chains intact */
+    if (keep == 0) {
+        for (size_t i = 0; i < c->cap; i++) {
+            if (!c->slots[i].used) continue;
+            free(c->slots[i].path);
+            free(c->slots[i].name);
+        }
+        free(c->slots);
+        c->slots = NULL;
+        c->cap = 0;
+        c->count = 0;
+        return;
+    }
+    size_t ncap = 32;
+    while (ncap < (keep + 2) * 2) ncap *= 2;
+    svc_meta_cache_slot_t *ns = calloc(ncap, sizeof(*ns));
+    if (!ns) return;
+    for (size_t i = 0; i < c->cap; i++) {
+        svc_meta_cache_slot_t *old = &c->slots[i];
+        if (!old->used) continue;
+        if (old->seen_tick != tick) {
+            free(old->path);
+            free(old->name);
+            continue;
+        }
+        size_t slot = storage_hash_fnv1a64(old->hash) & (ncap - 1);
+        while (ns[slot].used) slot = (slot + 1) & (ncap - 1);
+        ns[slot] = *old;
+    }
+    free(c->slots);
+    c->slots = ns;
+    c->cap = ncap;
+    c->count = keep;
 }
 
 static void svc_meta_clear(svc_meta_cache_t *c) {
@@ -556,37 +617,6 @@ static void svc_meta_clear(svc_meta_cache_t *c) {
     }
     free(c->slots);
     memset(c, 0, sizeof(*c));
-}
-
-static void read_loadavg(double *l1, double *l5, double *l15) {
-    *l1 = NAN;
-    *l5 = NAN;
-    *l15 = NAN;
-    FILE *fp = fopen("/proc/loadavg", "rb");
-    if (!fp) return;
-    char buf[256];
-    if (fgets(buf, sizeof(buf), fp) != NULL) {
-        double vals[3] = {NAN, NAN, NAN};
-        const char *p = buf;
-        int ok = 1;
-        for (int i = 0; i < 3; i++) {
-            while (*p == ' ' || *p == '\t') p++;
-            char *end = NULL;
-            double v = util_parse_double_c(p, &end);
-            if (end == p || !isfinite(v)) {
-                ok = 0;
-                break;
-            }
-            vals[i] = v;
-            p = end;
-        }
-        if (ok) {
-            *l1 = vals[0];
-            *l5 = vals[1];
-            *l15 = vals[2];
-        }
-    }
-    fclose(fp);
 }
 
 typedef struct {
@@ -644,7 +674,8 @@ static int persist_service_cb(const collectors_service_sample_t *sample,
     }
 
     double st = sample->sample_time > 0.0 ? sample->sample_time : pc->mono_now;
-    double *svc_last = svc_ts_slot(&pc->hist->svc_ts, hash);
+    double *svc_last =
+        svc_ts_slot(&pc->hist->svc_ts, hash, pc->meta_tick);
     if (svc_last && st <= *svc_last) return 0; /* same snapshot already done */
     int64_t epoch = sample->wall_epoch > 0 ? sample->wall_epoch : pc->wall_now;
     storage_service_record_t rec;
@@ -662,6 +693,42 @@ static int persist_service_cb(const collectors_service_sample_t *sample,
         pc->svc_failures++;
         daemon_storage_error(pc->cfg, pc->lang, pc->wall_now, pc->mono_now,
                              pc->th, "service record", rc);
+    }
+    return 0;
+}
+
+typedef struct {
+    const config_t *cfg;
+    history_state_t *hist;
+    int64_t wall_now;
+    double mono_now;
+    i18n_lang_t lang;
+    throttle_t *th;
+} disk_persist_ctx_t;
+
+static int persist_disk_cb(const collectors_disk_sample_t *sample,
+                           void *user) {
+    disk_persist_ctx_t *dc = (disk_persist_ctx_t *)user;
+    const metrics_disk_io_t *d = &sample->disk;
+    double st = sample->sample_time > 0.0 ? sample->sample_time : dc->mono_now;
+    double *dts = disk_ts_slot(dc->hist, d->name);
+    if (dts && st <= *dts) return 0;
+    int64_t epoch = sample->wall_epoch > 0 ? sample->wall_epoch
+                                            : dc->wall_now;
+    storage_disk_record_t drec;
+    memset(&drec, 0, sizeof(drec));
+    drec.epoch = epoch;
+    drec.read_kbps = d->read_kbps;
+    drec.write_kbps = d->write_kbps;
+    drec.await_ms = d->await_ms;
+    drec.svctm_ms = d->svctm_ms;
+    drec.busy_pct = d->busy_pct;
+    int rc = storage_append_disk(dc->cfg->storage_dir, d->name, &drec);
+    if (rc == STORAGE_OK) {
+        if (dts) *dts = st;
+    } else {
+        daemon_storage_error(dc->cfg, dc->lang, dc->wall_now, dc->mono_now,
+                             dc->th, "disk record", rc);
     }
     return 0;
 }
@@ -701,7 +768,9 @@ static history_write_result_t daemon_write_history(
             host.io_await_ms = snap->io_await_ms;
             host.io_svctm_ms = snap->io_svctm_ms;
             host.io_busy_pct = snap->io_busy_pct;
-            read_loadavg(&host.load1, &host.load5, &host.load15);
+            host.load1 = snap->load1;
+            host.load5 = snap->load5;
+            host.load15 = snap->load15;
             rc = storage_append_host(cfg->storage_dir, &host);
             if (rc == STORAGE_OK) {
                 result.host_ok = 1;
@@ -711,26 +780,19 @@ static history_write_result_t daemon_write_history(
                                      "host record", rc);
             }
         }
-        for (size_t i = 0; i < snap->disk_io_count; i++) {
-            const metrics_disk_io_t *d = &snap->disks[i];
-            double *dts = disk_ts_slot(hist, d->name);
-            if (dts && snap->fast_timestamp <= *dts) continue;
-            storage_disk_record_t drec;
-            memset(&drec, 0, sizeof(drec));
-            drec.epoch = epoch;
-            drec.read_kbps = d->read_kbps;
-            drec.write_kbps = d->write_kbps;
-            drec.await_ms = d->await_ms;
-            drec.svctm_ms = d->svctm_ms;
-            drec.busy_pct = d->busy_pct;
-            rc = storage_append_disk(cfg->storage_dir, d->name, &drec);
-            if (rc == STORAGE_OK) {
-                if (dts) *dts = snap->fast_timestamp;
-            } else {
-                daemon_storage_error(cfg, lang, wall_now, mono_now, th,
-                                     "disk record", rc);
-            }
-        }
+    }
+    if (snap->fast_timestamp > 0.0) {
+        /* Persist every active physical disk through the collector iterator
+           (not capped by the TUI snapshot's 16-disk display limit). */
+        disk_persist_ctx_t dc;
+        memset(&dc, 0, sizeof(dc));
+        dc.cfg = cfg;
+        dc.hist = hist;
+        dc.wall_now = wall_now;
+        dc.mono_now = mono_now;
+        dc.lang = lang;
+        dc.th = th;
+        (void)collectors_ctx_for_each_disk(ctx, persist_disk_cb, &dc);
     }
 
     /* Mounts: persist each new observation once using its own real
@@ -804,6 +866,7 @@ static history_write_result_t daemon_write_history(
         pc.th = th;
         pc.meta_tick = ++hist->meta_cache.tick;
         (void)collectors_ctx_for_each_service(ctx, persist_service_cb, &pc);
+        svc_ts_prune(&hist->svc_ts, pc.meta_tick);
         int meta_ok = 1;
         if (pc.oom) {
             meta_ok = 0;
@@ -967,7 +1030,6 @@ int daemon_run(const config_t *cfg) {
         daemon_event(cfg, lang, start_wall, "daemon_start", "info",
                      "event.daemon_start", NULL);
         daemon_run_cleanup(cfg, lang, start_wall, mono_start, &throttle);
-        (void)report_reconcile_startup(cfg, lang, start_wall);
     }
     const char *storage_desc =
         storage_enabled ? cfg->storage_dir
@@ -1018,10 +1080,25 @@ int daemon_run(const config_t *cfg) {
         if (collectors_ctx_has_async_work(ctx)) {
             (void)collectors_ctx_poll_async(ctx);
         }
+        if (storage_enabled) {
+            report_async_maintenance(cfg, lang, wall, &report_ctx);
+        }
+        /* The single Feishu curl job belongs to whoever started it: while a
+           report is only preparing, an alert curl may be in flight and must
+           still be polled/finished here; once report send starts,
+           report_async_poll owns polling it. */
+        if (cfg->alerts_enabled && feishu_has_async() &&
+            !report_async_sending(&report_ctx)) {
+            if (feishu_poll_async()) {
+                finish_async_send(&dc, wall);
+            }
+        }
         if (report_ctx.in_flight) {
             report_attempt_result_t rres;
             if (report_async_poll(cfg, lang, wall, &report_ctx, &rres)) {
-                if (rres.state_save_failed) {
+                if (rres.already_sent) {
+                    /* delivery proof reconciled; no log/send */
+                } else if (rres.state_save_failed) {
                     stderr_fmt(lang, "daemon.report.state_failed",
                                rres.error);
                 } else if (rres.sent) {
@@ -1036,20 +1113,6 @@ int daemon_run(const config_t *cfg) {
                         wall + REPORT_RETRY_INTERVAL_SECONDS;
                 } else {
                     stderr_fmt(lang, "daemon.report.failed", rres.error);
-                }
-            }
-        } else {
-            if (report_ctx.state_retry) {
-                report_attempt_result_t rres;
-                if (report_async_retry_state(cfg, lang, wall, &report_ctx,
-                                             &rres)) {
-                    stderr_fmt(lang, "daemon.report.sent",
-                               rres.archive_path);
-                }
-            }
-            if (cfg->alerts_enabled && feishu_has_async()) {
-                if (feishu_poll_async()) {
-                    finish_async_send(&dc, wall);
                 }
             }
         }
@@ -1169,8 +1232,7 @@ int daemon_run(const config_t *cfg) {
                                sizeof(warned_no_storage_report), today_dash);
                     stderr_fmt(lang, "daemon.warn.report_no_storage");
                 }
-            } else if (!report_ctx.in_flight && !report_ctx.state_retry &&
-                       !feishu_has_async()) {
+            } else if (!report_ctx.in_flight && !feishu_has_async()) {
                 char today8[STORAGE_DATE_LEN];
                 util_format_local_date(wall, today8);
                 char today_dash[16];
@@ -1249,7 +1311,7 @@ int daemon_run(const config_t *cfg) {
         double sleep_s = 0.5;
         if (feishu_has_async() || collectors_ctx_has_async_work(ctx) ||
             dc.pending.valid || report_ctx.in_flight ||
-            report_ctx.state_retry) {
+            report_ctx.bg_reconcile || report_ctx.save_pid > 0) {
             sleep_s = 0.05;
         }
         double now2 = collectors_monotonic_now();

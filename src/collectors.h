@@ -31,6 +31,7 @@ typedef struct {
     char proc_meminfo[COLLECTORS_PATH_MAX];
     char proc_net_dev[COLLECTORS_PATH_MAX];
     char proc_diskstats[COLLECTORS_PATH_MAX];
+    char proc_loadavg[COLLECTORS_PATH_MAX];
     char proc_mounts[COLLECTORS_PATH_MAX];
     char sys_block_root[COLLECTORS_PATH_MAX];
     char cgroup_root[COLLECTORS_PATH_MAX];
@@ -141,6 +142,23 @@ typedef int (*collectors_service_iter_fn)(const collectors_service_sample_t *sam
  */
 int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
                                     collectors_service_iter_fn cb, void *user);
+
+typedef struct {
+    metrics_disk_io_t disk;
+    double sample_time;
+    int64_t wall_epoch;
+} collectors_disk_sample_t;
+
+typedef int (*collectors_disk_iter_fn)(const collectors_disk_sample_t *sample,
+                                       void *user);
+
+/*
+ * Iterate every active physical disk tracked by the collector (not capped by
+ * the TUI snapshot's METRICS_MAX_DISKS display limit). Callback stops on a
+ * non-zero return; returns MTRTOOL_OK or that callback result.
+ */
+int collectors_ctx_for_each_disk(const collectors_ctx_t *ctx,
+                                 collectors_disk_iter_fn cb, void *user);
 
 /*
  * Configure the wall-clock epoch used for sample publication timestamps.

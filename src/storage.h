@@ -341,6 +341,8 @@ typedef struct {
     double delta_seconds;
     int has_reason;
     const char *reason;
+    int has_report_date;
+    const char *report_date; /* "YYYY-MM-DD" report date for report_sent */
     int has_counts;
     size_t history_removed;
     size_t events_removed;

@@ -350,18 +350,6 @@ static int path_join(char *out, size_t outsz, const char *dir,
 static int open_storage_root_dir(const char *storage_dir);
 static int open_storage_subdir_at(int rootfd, const char *sub);
 
-/* Returns 1 for a real (non-symlink) subdir, 0 when missing, -1 on error. */
-static int subdir_check(const char *storage_dir, const char *sub) {
-    int rootfd = open_storage_root_dir(storage_dir);
-    if (rootfd < 0) return errno == ENOENT ? 0 : -1;
-    int fd = open_storage_subdir_at(rootfd, sub);
-    int saved = errno;
-    if (fd >= 0) close(fd);
-    close(rootfd);
-    if (fd >= 0) return 1;
-    return saved == ENOENT ? 0 : -1;
-}
-
 static int mkdir_p(const char *path, mode_t mode, char *errbuf,
                    size_t errbuf_sz) {
     if (!path || path[0] == '\0') {
@@ -521,50 +509,92 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
+/* Open a directory entry relative to an already validated dirfd without
+ * following a final symlink and without blocking on FIFOs; reject anything
+ * that is not a regular file. */
+static int open_regular_at(int dirfd, const char *name, int flags) {
+    int fd = openat(dirfd, name,
+                    flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    return fd;
+}
+
+/* Open root/<sub> through validated no-follow directory dirfds. When create
+ * is set, missing directories are created via storage_ensure_dirs and opened
+ * again. Returns -1 with errno preserved (ENOENT if missing). */
+static int open_subdir_checked(const char *storage_dir, const char *sub,
+                               int create) {
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0 && errno == ENOENT && create) {
+        char errbuf[256];
+        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
+            STORAGE_OK) {
+            errno = EIO;
+            return -1;
+        }
+        rootfd = open_storage_root_dir(storage_dir);
+    }
+    if (rootfd < 0) return -1;
+    int fd = open_storage_subdir_at(rootfd, sub);
+    int saved = errno;
+    close(rootfd);
+    if (fd < 0 && saved == ENOENT && create) {
+        char errbuf[256];
+        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
+            STORAGE_OK) {
+            errno = EIO;
+            return -1;
+        }
+        rootfd = open_storage_root_dir(storage_dir);
+        if (rootfd < 0) return -1;
+        fd = open_storage_subdir_at(rootfd, sub);
+        saved = errno;
+        close(rootfd);
+    }
+    errno = saved;
+    return fd;
+}
+
 static int append_record(const char *storage_dir, const char *relname,
                          const char *magic, uint32_t record_size,
                          const uint8_t *recbuf) {
     if (!storage_dir || !relname || !magic || !recbuf) {
         return STORAGE_ERR_INVALID;
     }
-    char path[STORAGE_PATH_MAX];
-    if (path_join(path, sizeof(path), storage_dir, relname) != 0) {
+    const char *slash = strchr(relname, '/');
+    if (!slash || slash == relname || slash[1] == '\0' ||
+        strchr(slash + 1, '/') != NULL) {
         return STORAGE_ERR_INVALID;
     }
-    int sub = subdir_check(storage_dir, "history");
-    if (sub < 0) return STORAGE_ERR_IO;
-    if (sub == 0) {
-        char errbuf[256];
-        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
-            STORAGE_OK) {
-            return STORAGE_ERR_IO;
-        }
-    }
-    int fd = open(path,
-                  O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0 && errno == ENOENT) {
-        char errbuf[256];
-        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
-            STORAGE_OK) {
-            return STORAGE_ERR_IO;
-        }
-        fd = open(path,
-                  O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    }
-    if (fd < 0) return STORAGE_ERR_IO;
-    /* Serialize with other writers on this file (the daemon also holds the
-       storage-wide lock, but library callers may append independently). */
-    if (flock(fd, LOCK_EX) != 0) {
-        close(fd);
+    const char *filename = slash + 1;
+    int hfd = open_subdir_checked(storage_dir, "history", 1);
+    if (hfd < 0) return STORAGE_ERR_IO;
+    int fd = open_regular_at(hfd, filename, O_RDWR | O_CREAT | O_APPEND);
+    if (fd < 0) {
+        close(hfd);
         return STORAGE_ERR_IO;
     }
+    /* Keep the validated history dirfd open for the whole operation so a
+       directory swap after open cannot redirect writes; the final entry was
+       opened with O_NOFOLLOW and verified regular via fstat. */
+    close(hfd);
 
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
+    int lock_rc = 0;
+    do {
+        lock_rc = flock(fd, LOCK_EX);
+    } while (lock_rc != 0 && errno == EINTR);
+    if (lock_rc != 0) {
         close(fd);
         return STORAGE_ERR_IO;
     }
-    if (st.st_size < 0) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
         close(fd);
         return STORAGE_ERR_IO;
     }
@@ -710,28 +740,22 @@ int storage_validate_file(const char *path, const char *expected_magic,
                           uint32_t *out_version, uint32_t *out_record_size,
                           size_t *out_file_size) {
     if (!path || !expected_magic) return STORAGE_ERR_INVALID;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return STORAGE_ERR_IO;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return STORAGE_ERR_IO;
     struct stat st;
-    if (fstat(fileno(fp), &st) != 0) {
-        fclose(fp);
-        return STORAGE_ERR_IO;
-    }
-    if (st.st_size < 0) {
-        fclose(fp);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
         return STORAGE_ERR_IO;
     }
     if (out_file_size) *out_file_size = (size_t)st.st_size;
     if (st.st_size < STORAGE_HEADER_SIZE) {
-        fclose(fp);
+        close(fd);
         return STORAGE_ERR_CORRUPT;
     }
     uint8_t hdr[STORAGE_HEADER_SIZE];
-    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
-        fclose(fp);
-        return STORAGE_ERR_IO;
-    }
-    fclose(fp);
+    ssize_t r = pread(fd, hdr, sizeof(hdr), 0);
+    close(fd);
+    if (r != (ssize_t)sizeof(hdr)) return STORAGE_ERR_IO;
     return storage_header_decode(hdr, expected_magic, expected_record_size,
                                  out_version, out_record_size, NULL);
 }
@@ -743,27 +767,34 @@ void storage_read_stats_reset(storage_read_stats_t *stats) {
 
 typedef int (*raw_record_cb_t)(const uint8_t *rec, void *user);
 
-static int read_file_stream(const char *path, const char *magic,
-                            uint32_t rec_size, int64_t start, int64_t end,
-                            raw_record_cb_t cb, void *user,
-                            storage_read_stats_t *stats) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
+static int read_file_stream_at(int dirfd, const char *filename,
+                               const char *magic, uint32_t rec_size,
+                               int64_t start, int64_t end,
+                               raw_record_cb_t cb, void *user,
+                               storage_read_stats_t *stats) {
+    int fd = open_regular_at(dirfd, filename, O_RDONLY);
+    if (fd < 0) {
         if (errno == ENOENT) {
             if (stats) stats->files_missing++;
             return STORAGE_OK;
         }
+        /* Symlink/FIFO/non-regular entry: reject without blocking. */
         return STORAGE_ERR_IO;
     }
     struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || st.st_size < 0) {
-        fclose(fp);
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        close(fd);
         return STORAGE_ERR_IO;
     }
     if ((size_t)st.st_size < STORAGE_HEADER_SIZE) {
         if (stats) stats->files_corrupt++;
-        fclose(fp);
+        close(fd);
         return STORAGE_OK;
+    }
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return STORAGE_ERR_IO;
     }
     uint8_t hdr[STORAGE_HEADER_SIZE];
     if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
@@ -838,51 +869,56 @@ static int read_series_range(const char *storage_dir, storage_kind_t kind,
         if (normalize_hash_hex(series, norm) != 0) return STORAGE_ERR_INVALID;
         use_series = norm;
     }
-    int hchk = subdir_check(storage_dir, "history");
-    if (hchk < 0) return STORAGE_ERR_IO;
-    if (hchk == 0) return STORAGE_OK;
+    int hfd = open_subdir_checked(storage_dir, "history", 0);
+    if (hfd < 0) {
+        return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    }
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
     int64_t days = date_range_for(storage_dir, start, end, start_date,
                                   end_date);
-    if (days <= 0) return STORAGE_ERR_INVALID;
+    if (days <= 0) {
+        close(hfd);
+        return STORAGE_ERR_INVALID;
+    }
     const char *magic = storage_kind_magic(kind);
     uint32_t rec_size = storage_record_size(kind);
     char date[STORAGE_DATE_LEN];
     memcpy(date, start_date, sizeof(date));
     for (int64_t i = 0; i < days; i++) {
-        char path[STORAGE_PATH_MAX];
         char filename[256];
         switch (kind) {
         case STORAGE_KIND_HOST:
-            snprintf(filename, sizeof(filename), "history/host-%s.bin", date);
+            snprintf(filename, sizeof(filename), "host-%s.bin", date);
             break;
         case STORAGE_KIND_DISK:
-            snprintf(filename, sizeof(filename), "history/disk-%s-%s.bin",
+            snprintf(filename, sizeof(filename), "disk-%s-%s.bin",
                      use_series, date);
             break;
         case STORAGE_KIND_MOUNT:
-            snprintf(filename, sizeof(filename), "history/mount-%s-%s.bin",
+            snprintf(filename, sizeof(filename), "mount-%s-%s.bin",
                      use_series, date);
             break;
         case STORAGE_KIND_SERVICE:
-            snprintf(filename, sizeof(filename), "history/svc-%s-%s.bin",
+            snprintf(filename, sizeof(filename), "svc-%s-%s.bin",
                      use_series, date);
             break;
         }
-        if (path_join(path, sizeof(path), storage_dir, filename) != 0) {
-            return STORAGE_ERR_INVALID;
+        int rc = read_file_stream_at(hfd, filename, magic, rec_size, start,
+                                     end, cb, user, stats);
+        if (rc != STORAGE_OK) {
+            close(hfd);
+            return rc;
         }
-        int rc = read_file_stream(path, magic, rec_size, start, end, cb, user,
-                                  stats);
-        if (rc != STORAGE_OK) return rc;
         if (i + 1 < days) {
             char next[STORAGE_DATE_LEN];
             if (util_date_add_days(date, 1, next) != 0) {
+                close(hfd);
                 return STORAGE_ERR_INVALID;
             }
             memcpy(date, next, sizeof(date));
         }
     }
+    close(hfd);
     return STORAGE_OK;
 }
 
@@ -1488,20 +1524,6 @@ static int load_tsv_stream(FILE *fp, tsv_fields_t **out_rows,
     return STORAGE_OK;
 }
 
-static int load_tsv(const char *path, tsv_fields_t **out_rows,
-                    size_t *out_count) {
-    *out_rows = NULL;
-    *out_count = 0;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        if (errno == ENOENT) return STORAGE_OK;
-        return STORAGE_ERR_IO;
-    }
-    int rc = load_tsv_stream(fp, out_rows, out_count);
-    fclose(fp);
-    return rc;
-}
-
 /* Read a TSV file relative to an already validated directory fd without
  * following a final symlink. A missing file yields an empty table. */
 static int load_tsv_at(int dirfd, const char *name, tsv_fields_t **out_rows,
@@ -1534,61 +1556,25 @@ static void free_tsv_rows(tsv_fields_t *rows, size_t count) {
     free(rows);
 }
 
-static int write_atomic_text(const char *path, const char *content,
-                             size_t len) {
-    char tmp[STORAGE_PATH_MAX + 64];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
-    if (n < 0 || (size_t)n >= sizeof(tmp)) return STORAGE_ERR_INVALID;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return STORAGE_ERR_IO;
-    int rc = STORAGE_OK;
-    if (write_all_fd(fd, (const uint8_t *)content, len) != 0) rc = STORAGE_ERR_IO;
-    if (rc == STORAGE_OK && fsync(fd) != 0) rc = STORAGE_ERR_IO;
-    if (close(fd) != 0 && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
-    if (rc != STORAGE_OK) {
-        unlink(tmp);
-        return rc;
-    }
-    if (rename(tmp, path) != 0) {
-        unlink(tmp);
-        return STORAGE_ERR_IO;
-    }
-    /* Best-effort directory fsync so the rename/state update is durable. */
-    char dirbuf[STORAGE_PATH_MAX];
-    snprintf(dirbuf, sizeof(dirbuf), "%s", path);
-    char *slash = strrchr(dirbuf, '/');
-    if (slash) {
-        if (slash == dirbuf) {
-            slash[1] = '\0';
-        } else {
-            *slash = '\0';
-        }
-        int dfd = open(dirbuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd >= 0) {
-            int frc = fsync(dfd);
-            int saved = errno;
-            close(dfd);
-            if (frc != 0 && saved != EINVAL && saved != EROFS &&
-                saved != EBADF) {
-                return STORAGE_ERR_IO;
-            }
-        }
-    }
-    return STORAGE_OK;
-}
-
 /* Atomic create/write/fsync/rename relative to an already validated
  * directory fd; never follows a final symlink in either temp or target. */
 static int write_atomic_text_at(int dirfd, const char *name,
                                 const char *content, size_t len) {
     static unsigned long seq = 0;
     char tmp[256];
-    int n = snprintf(tmp, sizeof(tmp), ".tmp-%s-%ld-%lu", name,
-                     (long)getpid(), ++seq);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) return STORAGE_ERR_INVALID;
-    int fd = openat(dirfd, tmp,
+    int fd = -1;
+    for (int attempt = 0; attempt < 128; attempt++) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int n = snprintf(tmp, sizeof(tmp), ".tmp-%s-%ld-%lu-%ld-%d", name,
+                         (long)getpid(), ++seq, (long)ts.tv_nsec, attempt);
+        if (n < 0 || (size_t)n >= sizeof(tmp)) return STORAGE_ERR_INVALID;
+        fd = openat(dirfd, tmp,
                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
                     0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return STORAGE_ERR_IO;
+    }
     if (fd < 0) return STORAGE_ERR_IO;
     int rc = STORAGE_OK;
     if (write_all_fd(fd, (const uint8_t *)content, len) != 0) {
@@ -1596,8 +1582,7 @@ static int write_atomic_text_at(int dirfd, const char *name,
     }
     if (rc == STORAGE_OK && fsync(fd) != 0) rc = STORAGE_ERR_IO;
     if (close(fd) != 0 && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
-    if (rc == STORAGE_OK &&
-        renameat(dirfd, tmp, dirfd, name) != 0) {
+    if (rc == STORAGE_OK && renameat(dirfd, tmp, dirfd, name) != 0) {
         rc = STORAGE_ERR_IO;
     }
     if (rc != STORAGE_OK) {
@@ -1610,17 +1595,6 @@ static int write_atomic_text_at(int dirfd, const char *name,
         return STORAGE_ERR_IO;
     }
     return STORAGE_OK;
-}
-
-static int meta_paths(const char *storage_dir, char *mounts, size_t msz,
-                      char *services, size_t ssz) {
-    if (path_join(mounts, msz, storage_dir, "meta/mounts.tsv") != 0) {
-        return -1;
-    }
-    if (path_join(services, ssz, storage_dir, "meta/services.tsv") != 0) {
-        return -1;
-    }
-    return 0;
 }
 
 static void copy_field(char *dst, size_t dstsz, const char *src) {
@@ -1658,56 +1632,6 @@ static int parse_service_row(const tsv_fields_t *f, storage_service_meta_t *s) {
                       sizeof(s->path));
     tsv_unescape_into(f->cols[2], strlen(f->cols[2]), s->name, sizeof(s->name));
     return 0;
-}
-
-static int rewrite_mounts_file(const char *path,
-                               const storage_mount_meta_t *entries,
-                               size_t count) {
-    dbuf_t b;
-    dbuf_init(&b);
-    for (size_t i = 0; i < count; i++) {
-        tsv_escape_into(&b, entries[i].hash);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].key);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].mount);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].device);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].fstype);
-        dbuf_putc(&b, '\n');
-    }
-    int rc = STORAGE_OK;
-    if (b.oom) {
-        rc = STORAGE_ERR_NOMEM;
-    } else {
-        rc = write_atomic_text(path, b.buf ? b.buf : "", b.len);
-    }
-    dbuf_free(&b);
-    return rc;
-}
-
-static int rewrite_services_file(const char *path,
-                                 const storage_service_meta_t *entries,
-                                 size_t count) {
-    dbuf_t b;
-    dbuf_init(&b);
-    for (size_t i = 0; i < count; i++) {
-        tsv_escape_into(&b, entries[i].hash);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].path);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].name);
-        dbuf_putc(&b, '\n');
-    }
-    int rc = STORAGE_OK;
-    if (b.oom) {
-        rc = STORAGE_ERR_NOMEM;
-    } else {
-        rc = write_atomic_text(path, b.buf ? b.buf : "", b.len);
-    }
-    dbuf_free(&b);
-    return rc;
 }
 
 static int rewrite_mounts_file_at(int dirfd, const char *name,
@@ -1763,23 +1687,20 @@ static int rewrite_services_file_at(int dirfd, const char *name,
 int storage_meta_upsert_mounts(const char *storage_dir,
                                const storage_mount_meta_t *items, size_t count) {
     if (!storage_dir || (count > 0 && !items)) return STORAGE_ERR_INVALID;
-    char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
-    if (meta_paths(storage_dir, mounts_path, sizeof(mounts_path),
-                   services_path, sizeof(services_path)) != 0) {
-        return STORAGE_ERR_INVALID;
-    }
-    char errbuf[256];
-    if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) != STORAGE_OK) {
-        return STORAGE_ERR_IO;
-    }
+    int meta_fd = open_subdir_checked(storage_dir, "meta", 1);
+    if (meta_fd < 0) return STORAGE_ERR_IO;
     tsv_fields_t *rows = NULL;
     size_t row_count = 0;
-    int rc = load_tsv(mounts_path, &rows, &row_count);
-    if (rc != STORAGE_OK) return rc;
+    int rc = load_tsv_at(meta_fd, "mounts.tsv", &rows, &row_count);
+    if (rc != STORAGE_OK) {
+        close(meta_fd);
+        return rc;
+    }
     storage_mount_meta_t *entries = malloc((row_count + count + 1) *
                                            sizeof(storage_mount_meta_t));
     if (!entries) {
         free_tsv_rows(rows, row_count);
+        close(meta_fd);
         return STORAGE_ERR_NOMEM;
     }
     size_t n = 0;
@@ -1830,9 +1751,10 @@ int storage_meta_upsert_mounts(const char *storage_dir,
         }
     }
     if (rc == STORAGE_OK && changed) {
-        rc = rewrite_mounts_file(mounts_path, entries, n);
+        rc = rewrite_mounts_file_at(meta_fd, "mounts.tsv", entries, n);
     }
     free(entries);
+    close(meta_fd);
     return rc;
 }
 
@@ -1840,23 +1762,20 @@ int storage_meta_upsert_services(const char *storage_dir,
                                  const storage_service_meta_t *items,
                                  size_t count) {
     if (!storage_dir || (count > 0 && !items)) return STORAGE_ERR_INVALID;
-    char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
-    if (meta_paths(storage_dir, mounts_path, sizeof(mounts_path),
-                   services_path, sizeof(services_path)) != 0) {
-        return STORAGE_ERR_INVALID;
-    }
-    char errbuf[256];
-    if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) != STORAGE_OK) {
-        return STORAGE_ERR_IO;
-    }
+    int meta_fd = open_subdir_checked(storage_dir, "meta", 1);
+    if (meta_fd < 0) return STORAGE_ERR_IO;
     tsv_fields_t *rows = NULL;
     size_t row_count = 0;
-    int rc = load_tsv(services_path, &rows, &row_count);
-    if (rc != STORAGE_OK) return rc;
+    int rc = load_tsv_at(meta_fd, "services.tsv", &rows, &row_count);
+    if (rc != STORAGE_OK) {
+        close(meta_fd);
+        return rc;
+    }
     storage_service_meta_t *entries = malloc((row_count + count + 1) *
                                              sizeof(storage_service_meta_t));
     if (!entries) {
         free_tsv_rows(rows, row_count);
+        close(meta_fd);
         return STORAGE_ERR_NOMEM;
     }
     size_t tcap = 16;
@@ -1865,6 +1784,7 @@ int storage_meta_upsert_services(const char *storage_dir,
     if (!table) {
         free(entries);
         free_tsv_rows(rows, row_count);
+        close(meta_fd);
         return STORAGE_ERR_NOMEM;
     }
     for (size_t i = 0; i < tcap; i++) table[i] = -1;
@@ -1929,29 +1849,25 @@ int storage_meta_upsert_services(const char *storage_dir,
         }
     }
     if (rc == STORAGE_OK && changed) {
-        rc = rewrite_services_file(services_path, entries, n);
+        rc = rewrite_services_file_at(meta_fd, "services.tsv", entries, n);
     }
     free(table);
     free(entries);
+    close(meta_fd);
     return rc;
 }
 
 int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
                               storage_mount_meta_t *out) {
     if (!storage_dir || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
-    int mchk = subdir_check(storage_dir, "meta");
-    if (mchk < 0) return STORAGE_ERR_IO;
-    if (mchk == 0) return 0;
     char norm[STORAGE_HASH_HEX_SIZE];
     if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
-    char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
-    if (meta_paths(storage_dir, mounts_path, sizeof(mounts_path),
-                   services_path, sizeof(services_path)) != 0) {
-        return STORAGE_ERR_INVALID;
-    }
+    int meta_fd = open_subdir_checked(storage_dir, "meta", 0);
+    if (meta_fd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
     tsv_fields_t *rows = NULL;
     size_t row_count = 0;
-    int rc = load_tsv(mounts_path, &rows, &row_count);
+    int rc = load_tsv_at(meta_fd, "mounts.tsv", &rows, &row_count);
+    close(meta_fd);
     if (rc != STORAGE_OK) return rc;
     int found = 0;
     for (size_t i = 0; i < row_count; i++) {
@@ -1970,19 +1886,14 @@ int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
 int storage_meta_lookup_service(const char *storage_dir, const char *hash,
                                 storage_service_meta_t *out) {
     if (!storage_dir || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
-    int mchk = subdir_check(storage_dir, "meta");
-    if (mchk < 0) return STORAGE_ERR_IO;
-    if (mchk == 0) return 0;
     char norm[STORAGE_HASH_HEX_SIZE];
     if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
-    char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
-    if (meta_paths(storage_dir, mounts_path, sizeof(mounts_path),
-                   services_path, sizeof(services_path)) != 0) {
-        return STORAGE_ERR_INVALID;
-    }
+    int meta_fd = open_subdir_checked(storage_dir, "meta", 0);
+    if (meta_fd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
     tsv_fields_t *rows = NULL;
     size_t row_count = 0;
-    int rc = load_tsv(services_path, &rows, &row_count);
+    int rc = load_tsv_at(meta_fd, "services.tsv", &rows, &row_count);
+    close(meta_fd);
     if (rc != STORAGE_OK) return rc;
     int found = 0;
     for (size_t i = 0; i < row_count; i++) {
@@ -2073,6 +1984,11 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
             dbuf_json_escape(&b, extra->reason ? extra->reason : "");
             dbuf_putc(&b, '"');
         }
+        if (extra->has_report_date) {
+            dbuf_puts(&b, ",\"report_date\":\"");
+            dbuf_json_escape(&b, extra->report_date ? extra->report_date : "");
+            dbuf_putc(&b, '"');
+        }
         if (extra->has_counts) {
             dbuf_appendf(&b,
                          ",\"history_removed\":%zu,\"events_removed\":%zu,"
@@ -2088,41 +2004,37 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
     }
     char date[STORAGE_DATE_LEN];
     util_format_local_date(ts, date);
-    char rel[128];
-    snprintf(rel, sizeof(rel), "events/events-%s.log", date);
-    char path[STORAGE_PATH_MAX];
-    if (path_join(path, sizeof(path), storage_dir, rel) != 0) {
-        dbuf_free(&b);
-        return STORAGE_ERR_INVALID;
-    }
-    int echk = subdir_check(storage_dir, "events");
-    if (echk < 0) {
+    char filename[128];
+    snprintf(filename, sizeof(filename), "events-%s.log", date);
+    int efd = open_subdir_checked(storage_dir, "events", 1);
+    if (efd < 0) {
         dbuf_free(&b);
         return STORAGE_ERR_IO;
     }
-    if (echk == 0) {
-        char errbuf[256];
-        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
-            STORAGE_OK) {
-            dbuf_free(&b);
-            return STORAGE_ERR_IO;
-        }
-    }
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0 && errno == ENOENT) {
-        char errbuf[256];
-        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
-            STORAGE_OK) {
-            dbuf_free(&b);
-            return STORAGE_ERR_IO;
-        }
-        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    }
+    int fd = open_regular_at(efd, filename, O_RDWR | O_CREAT);
     if (fd < 0) {
+        close(efd);
         dbuf_free(&b);
         return STORAGE_ERR_IO;
     }
-    while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {
+    /* Keep the validated events dirfd only through openat; the opened regular
+       file fd is then used for flock, tail repair and append. */
+    close(efd);
+    int lock_rc = 0;
+    if (getenv("MTRTOOL_TEST_EVENT_FLOCK_FAIL")) {
+        errno = EIO;
+        lock_rc = -1;
+    } else {
+        do {
+            lock_rc = flock(fd, LOCK_EX);
+        } while (lock_rc != 0 && errno == EINTR);
+    }
+    if (lock_rc != 0) {
+        /* Never inspect/repair/append the event log without holding the
+           writer lock. */
+        close(fd);
+        dbuf_free(&b);
+        return STORAGE_ERR_IO;
     }
     struct stat est;
     if (fstat(fd, &est) != 0 || !S_ISREG(est.st_mode)) {
@@ -2190,30 +2102,37 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                              int64_t end, storage_event_line_cb_t cb,
                              void *user, storage_read_stats_t *stats) {
     if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
-    int echk = subdir_check(storage_dir, "events");
-    if (echk < 0) return STORAGE_ERR_IO;
-    if (echk == 0) return STORAGE_OK;
+    int efd = open_subdir_checked(storage_dir, "events", 0);
+    if (efd < 0) {
+        return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    }
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
     int64_t days = date_range_for(storage_dir, start, end, start_date,
                                   end_date);
-    if (days <= 0) return STORAGE_ERR_INVALID;
+    if (days <= 0) {
+        close(efd);
+        return STORAGE_ERR_INVALID;
+    }
     char date[STORAGE_DATE_LEN];
     memcpy(date, start_date, sizeof(date));
     for (int64_t i = 0; i < days; i++) {
-        char rel[128];
-        snprintf(rel, sizeof(rel), "events/events-%s.log", date);
-        char path[STORAGE_PATH_MAX];
-        if (path_join(path, sizeof(path), storage_dir, rel) != 0) {
-            return STORAGE_ERR_INVALID;
-        }
-        FILE *fp = fopen(path, "rb");
-        if (!fp) {
+        char filename[128];
+        snprintf(filename, sizeof(filename), "events-%s.log", date);
+        int fd = open_regular_at(efd, filename, O_RDONLY);
+        if (fd < 0) {
             if (errno == ENOENT) {
                 if (stats) stats->files_missing++;
             } else {
+                close(efd);
                 return STORAGE_ERR_IO;
             }
         } else {
+            FILE *fp = fdopen(fd, "rb");
+            if (!fp) {
+                close(fd);
+                close(efd);
+                return STORAGE_ERR_IO;
+            }
             if (stats) stats->files_opened++;
             char *line = NULL;
             size_t cap = 0;
@@ -2229,12 +2148,14 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                 if (crc != 0) {
                     free(line);
                     fclose(fp);
+                    close(efd);
                     return crc;
                 }
             }
             free(line);
             if (ferror(fp)) {
                 fclose(fp);
+                close(efd);
                 return STORAGE_ERR_IO;
             }
             fclose(fp);
@@ -2242,11 +2163,13 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
         if (i + 1 < days) {
             char next[STORAGE_DATE_LEN];
             if (util_date_add_days(date, 1, next) != 0) {
+                close(efd);
                 return STORAGE_ERR_INVALID;
             }
             memcpy(date, next, sizeof(date));
         }
     }
+    close(efd);
     return STORAGE_OK;
 }
 
@@ -2265,13 +2188,15 @@ static void trim_eol(char *s) {
 int storage_state_load(const char *storage_dir, storage_state_t *st) {
     if (!storage_dir || !st) return STORAGE_ERR_INVALID;
     storage_state_init(st);
-    char path[STORAGE_PATH_MAX];
-    if (path_join(path, sizeof(path), storage_dir, "state") != 0) {
-        return STORAGE_ERR_INVALID;
-    }
-    FILE *fp = fopen(path, "rb");
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int fd = open_regular_at(rootfd, "state", O_RDONLY);
+    int saved = errno;
+    close(rootfd);
+    if (fd < 0) return saved == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    FILE *fp = fdopen(fd, "rb");
     if (!fp) {
-        if (errno == ENOENT) return STORAGE_OK;
+        close(fd);
         return STORAGE_ERR_IO;
     }
     char *line = NULL;
@@ -2320,10 +2245,8 @@ int storage_state_save(const char *storage_dir, const storage_state_t *st) {
     if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) != STORAGE_OK) {
         return STORAGE_ERR_IO;
     }
-    char path[STORAGE_PATH_MAX];
-    if (path_join(path, sizeof(path), storage_dir, "state") != 0) {
-        return STORAGE_ERR_INVALID;
-    }
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return STORAGE_ERR_IO;
     dbuf_t b;
     dbuf_init(&b);
     dbuf_appendf(&b, "last_report_date=%s\n", st->last_report_date);
@@ -2335,9 +2258,10 @@ int storage_state_save(const char *storage_dir, const storage_state_t *st) {
     if (b.oom) {
         rc = STORAGE_ERR_NOMEM;
     } else {
-        rc = write_atomic_text(path, b.buf ? b.buf : "", b.len);
+        rc = write_atomic_text_at(rootfd, "state", b.buf ? b.buf : "", b.len);
     }
     dbuf_free(&b);
+    close(rootfd);
     return rc;
 }
 
@@ -2713,6 +2637,30 @@ int storage_cleanup(const char *storage_dir, int raw_retention_days,
             meta_fd = open_storage_subdir_at(rootfd, "meta");
             if (meta_fd >= 0) {
                 meta_ok = 1;
+                /* Test-only synchronization barrier: signals that the
+                   validated meta dirfd is open, then waits for the test to
+                   swap the path before metadata is read/rewritten. */
+                const char *barrier =
+                    getenv("MTRTOOL_TEST_CLEANUP_META_BARRIER");
+                if (barrier && barrier[0] != '\0') {
+                    char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
+                    int rn = snprintf(ready, sizeof(ready),
+                                      "%s/ready", barrier);
+                    int gn =
+                        snprintf(go, sizeof(go), "%s/go", barrier);
+                    if (rn > 0 && (size_t)rn < sizeof(ready) && gn > 0 &&
+                        (size_t)gn < sizeof(go)) {
+                        int bfd = open(ready,
+                                       O_WRONLY | O_CREAT | O_TRUNC |
+                                           O_CLOEXEC,
+                                       0600);
+                        if (bfd >= 0) close(bfd);
+                        for (int bi = 0; bi < 1000; bi++) {
+                            if (access(go, F_OK) == 0) break;
+                            usleep(10000);
+                        }
+                    }
+                }
             } else if (errno != ENOENT) {
                 errors++;
             }
