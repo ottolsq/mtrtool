@@ -75,7 +75,7 @@ typedef struct {
 
 typedef struct {
     char display[128];
-    char path[256]; /* relative cgroup path, e.g. "system.slice/x.service" */
+    char *path; /* full relative cgroup path (heap-owned), e.g. "system.slice/x.service" */
     int seen;
     unsigned long long seen_gen;
     int has_identity;
@@ -92,6 +92,13 @@ typedef struct {
     int has_w;
     double w_last_time;
     double w_last_value;
+    /* Latest published sample values (for independent persistence iteration). */
+    unsigned int tasks;
+    double cpu_pct;
+    double memory_bytes;
+    double input_bps;
+    double output_bps;
+    double sample_time;
 } service_state_t;
 
 typedef enum {
@@ -373,6 +380,14 @@ void collectors_paths_default(collectors_paths_t *paths) {
     if (ov && ov[0]) {
         copy_str(paths->mount_probe_helper,
                  sizeof(paths->mount_probe_helper), ov);
+    }
+    ov = getenv("MTRTOOL_PROC_DISKSTATS");
+    if (ov && ov[0]) {
+        copy_str(paths->proc_diskstats, sizeof(paths->proc_diskstats), ov);
+    }
+    ov = getenv("MTRTOOL_SYS_BLOCK_ROOT");
+    if (ov && ov[0]) {
+        copy_str(paths->sys_block_root, sizeof(paths->sys_block_root), ov);
     }
 }
 
@@ -1996,6 +2011,7 @@ static int alloc_service_state_slot(collectors_ctx_t *ctx) {
     if (ctx->service_free_head >= 0) {
         int slot = ctx->service_free_head;
         ctx->service_free_head = ctx->services[slot].free_next;
+        free(ctx->services[slot].path);
         memset(&ctx->services[slot], 0, sizeof(ctx->services[slot]));
         ctx->services[slot].free_next = -1;
         return slot;
@@ -2084,8 +2100,39 @@ int collectors_ctx_service_path(const collectors_ctx_t *ctx, uint64_t path_hash,
     int slot = service_index_find(ctx, path_hash);
     if (slot < 0 || (size_t)slot >= ctx->service_count) return -1;
     const service_state_t *ss = &ctx->services[slot];
-    if (!ss->has_identity || ss->path[0] == '\0') return -1;
-    copy_str(out, outsz, ss->path);
+    if (!ss->has_identity || !ss->path || ss->path[0] == '\0') return -1;
+    size_t len = strlen(ss->path);
+    if (len + 1 > outsz) {
+        out[0] = '\0';
+        return -1; /* caller buffer too small; never return a truncated path */
+    }
+    memcpy(out, ss->path, len + 1);
+    return 0;
+}
+
+int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
+                                    collectors_service_iter_fn cb, void *user) {
+    if (!ctx || !cb) return MTRTOOL_ERR_INVALID_ARG;
+    for (size_t i = 0; i < ctx->service_count; i++) {
+        const service_state_t *ss = &ctx->services[i];
+        if (!ss->has_identity || ss->seen_gen != ctx->service_generation) {
+            continue;
+        }
+        collectors_service_sample_t sample;
+        memset(&sample, 0, sizeof(sample));
+        copy_str(sample.svc.name, sizeof(sample.svc.name), ss->display);
+        sample.svc.tasks = ss->tasks;
+        sample.svc.cpu_pct = ss->cpu_pct;
+        sample.svc.memory_bytes = ss->memory_bytes;
+        sample.svc.input_bps = ss->input_bps;
+        sample.svc.output_bps = ss->output_bps;
+        sample.svc.path_hash = ss->path_hash;
+        sample.svc.dev = (unsigned long long)ss->dev;
+        sample.svc.ino = (unsigned long long)ss->ino;
+        sample.sample_time = ss->sample_time;
+        int rc = cb(&sample, ss->path ? ss->path : "", user);
+        if (rc != 0) return rc;
+    }
     return 0;
 }
 
@@ -2195,23 +2242,22 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
         uint64_t h = base_hash;
         if (depth > 0) h = fnv_byte(h, (unsigned char)'/');
         h = fnv_str(h, ent->d_name);
-        char child_path[256];
+        size_t parent_len = parent_path ? strlen(parent_path) : 0;
+        size_t name_len = strlen(ent->d_name);
+        size_t child_len = parent_len + (depth > 0 ? 1 : 0) + name_len;
+        char *child_path = malloc(child_len + 1);
+        if (!child_path) {
+            close(cfd);
+            continue;
+        }
         size_t cpo = 0;
-        if (depth > 0 && parent_path[0] != '\0') {
-            size_t plen = strlen(parent_path);
-            if (plen > sizeof(child_path) - 2) {
-                plen = sizeof(child_path) - 2;
-            }
-            memcpy(child_path, parent_path, plen);
-            cpo = plen;
+        if (depth > 0 && parent_len > 0) {
+            memcpy(child_path, parent_path, parent_len);
+            cpo = parent_len;
             child_path[cpo++] = '/';
         }
-        size_t nlen = strlen(ent->d_name);
-        if (nlen > sizeof(child_path) - 1 - cpo) {
-            nlen = sizeof(child_path) - 1 - cpo;
-        }
-        memcpy(child_path + cpo, ent->d_name, nlen);
-        cpo += nlen;
+        memcpy(child_path + cpo, ent->d_name, name_len);
+        cpo += name_len;
         child_path[cpo] = '\0';
 
         char display[128];
@@ -2249,7 +2295,13 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                         }
                     }
                     copy_str(ss->display, sizeof(ss->display), display);
-                    copy_str(ss->path, sizeof(ss->path), child_path);
+                    if (!ss->path || strcmp(ss->path, child_path) != 0) {
+                        char *copy = strdup(child_path);
+                        if (copy) {
+                            free(ss->path);
+                            ss->path = copy;
+                        }
+                    }
                     ss->seen = 1;
                     ss->seen_gen = ctx->service_generation;
 
@@ -2289,6 +2341,13 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                         &ss->has_w, &ss->w_last_time, &ss->w_last_value,
                         have_w, sum_w, now, 1.0);
 
+                    ss->tasks = (unsigned int)pids;
+                    ss->cpu_pct = cpu_pct;
+                    ss->memory_bytes = mem_bytes;
+                    ss->input_bps = in_bps;
+                    ss->output_bps = out_bps;
+                    ss->sample_time = now;
+
                     metrics_service_t svc;
                     memset(&svc, 0, sizeof(svc));
                     copy_str(svc.name, sizeof(svc.name), display);
@@ -2307,12 +2366,17 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
             }
         }
         scan_cgroup_dir(ctx, cfd, depth + 1, h, child_path, now);
+        free(child_path);
     }
     closedir(dir);
 }
 
 static void free_service_tables(collectors_ctx_t *ctx) {
     if (!ctx) return;
+    for (size_t i = 0; i < ctx->service_count; i++) {
+        free(ctx->services[i].path);
+        ctx->services[i].path = NULL;
+    }
     free(ctx->services);
     ctx->services = NULL;
     ctx->service_count = 0;
@@ -2350,6 +2414,7 @@ static void sample_services(collectors_ctx_t *ctx, double now,
     for (size_t i = 0; i < ctx->service_count; i++) {
         if (ctx->services[i].has_identity &&
             ctx->services[i].seen_gen != ctx->service_generation) {
+            free(ctx->services[i].path);
             memset(&ctx->services[i], 0, sizeof(ctx->services[i]));
             ctx->services[i].free_next = ctx->service_free_head;
             ctx->service_free_head = (int)i;
@@ -2473,7 +2538,7 @@ static double parse_nvidia_number(const char *start, const char *end) {
     if (tmp[0] == '[') return NAN; /* [N/A], [Not Supported], ... */
     errno = 0;
     char *ep = NULL;
-    double v = strtod(tmp, &ep);
+    double v = util_parse_double_c(tmp, &ep);
     if (errno != 0 || ep == tmp || !isfinite(v) || v < 0.0) return NAN;
     while (*ep == ' ' || *ep == '\t') ep++;
     if (*ep != '\0') return NAN;

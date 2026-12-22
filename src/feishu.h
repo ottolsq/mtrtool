@@ -80,6 +80,16 @@ int feishu_send_text(const config_t *cfg, const char *text, char *errbuf,
                      size_t errbuf_sz);
 
 /*
+ * Start sending arbitrary plain text asynchronously through the same single
+ * in-flight curl job machinery used by alerts. Returns MTRTOOL_OK after the
+ * child is launched; the caller must drive completion with feishu_poll_async()
+ * and cancel/reap with feishu_cancel_async(). Returns MTRTOOL_ERR_BUSY when
+ * another send is already active.
+ */
+int feishu_send_text_async(const config_t *cfg, const char *text,
+                           char *errbuf, size_t errbuf_sz);
+
+/*
  * Compute Base64(HMAC-SHA256(key=secret, msg=timestamp + "\n" + secret)).
  * Empty timestamp/secret, NULL arguments or too small an output buffer return
  * MTRTOOL_ERR_INVALID_ARG. Output is NUL-terminated.

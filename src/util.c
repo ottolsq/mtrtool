@@ -468,3 +468,47 @@ int util_parse_epoch_or_iso(const char *s, int64_t *out_epoch) {
     *out_epoch = epoch;
     return 0;
 }
+
+static locale_t c_numeric_locale(void) {
+    static locale_t cached = (locale_t)0;
+    static int initialized = 0;
+    if (!initialized) {
+        initialized = 1;
+        cached = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    }
+    return cached;
+}
+
+int util_format_double_c(char *out, size_t outsz, const char *fmt, double v) {
+    if (!out || outsz == 0 || !fmt) return -1;
+    out[0] = '\0';
+    locale_t c_loc = c_numeric_locale();
+    locale_t old = (locale_t)0;
+    if (c_loc) old = uselocale(c_loc);
+    int n = snprintf(out, outsz, fmt, v);
+    if (c_loc && old) (void)uselocale(old);
+    if (c_loc) {
+        /* Defensive: if the C locale somehow still emitted a comma decimal
+           separator, normalize the first separator to '.' for machine
+           readability. */
+        for (char *p = out; *p; p++) {
+            if (*p == ',') {
+                *p = '.';
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+double util_parse_double_c(const char *s, char **endptr) {
+    locale_t c_loc = c_numeric_locale();
+    locale_t old = (locale_t)0;
+    if (c_loc) old = uselocale(c_loc);
+    errno = 0;
+    double v = strtod(s, endptr);
+    int saved_errno = errno;
+    if (c_loc && old) (void)uselocale(old);
+    errno = saved_errno;
+    return v;
+}

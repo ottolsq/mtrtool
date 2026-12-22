@@ -536,7 +536,9 @@ int main(int argc, char **argv) {
                 fputs(msg, stderr);
             }
             config_free(&cfg);
-            return 0;
+            /* No data is an explicit non-zero outcome (header-only CSV still
+               written for inspection). */
+            return rows == 0 ? 1 : 0;
         }
         if (ex_err[0] != '\0') {
             fputs(ex_err, stderr);

@@ -1,15 +1,18 @@
 # Example systemd SYSTEM service for the mtrtool v0.4a persistent daemon.
 #
 # Maintenance notes (this unit is an example; the agent does not install it):
-#   - Config file: /etc/mtrtool/config.ini (0600 ubuntu:ubuntu; contains
-#     [storage] dir and thresholds/webhook if not using the env file).
+#   - Config directory /etc/mtrtool must be readable by User=ubuntu:
+#     root:ubuntu 0750. The config file itself should be root:ubuntu 0640
+#     (or ubuntu:ubuntu 0600) so the service can read it without exposing it
+#     to other users.
 #   - Secrets: put MTRTOOL_FEISHU_WEBHOOK / MTRTOOL_FEISHU_SECRET in
-#     /etc/mtrtool/feishu.env (root 0600) which systemd reads as root.
+#     /etc/mtrtool/feishu.env (root:root 0600). systemd reads EnvironmentFile
+#     as root before dropping privileges, so User=ubuntu does not need access.
 #   - StateDirectory=mtrtool creates /var/lib/mtrtool owned by User/Group.
 #   - Install commands (run by the maintainer, not by the agent):
 #       sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
-#       sudo install -d -m 0750 /etc/mtrtool
-#       sudo install -m 0600 config.ini /etc/mtrtool/config.ini
+#       sudo install -d -o root -g ubuntu -m 0750 /etc/mtrtool
+#       sudo install -o root -g ubuntu -m 0640 config.ini /etc/mtrtool/config.ini
 #       sudo install -m 0644 systemd/mtrtool.service /etc/systemd/system/mtrtool.service
 #       sudo systemctl daemon-reload
 #       sudo systemctl enable --now mtrtool.service

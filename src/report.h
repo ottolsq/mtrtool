@@ -92,6 +92,8 @@ typedef struct {
     int sent;
     int no_data;
     int archived;
+    int in_flight;        /* async Feishu send started; poll/report lock held */
+    int state_save_failed;/* delivered but state persistence failed */
     int64_t now_epoch;
     int64_t window_start;
     int64_t window_end;
@@ -100,6 +102,61 @@ typedef struct {
     char error[CONFIG_STR_MAX];
     report_meta_t meta;
 } report_attempt_result_t;
+
+/*
+ * Daemon-side asynchronous report state machine. Reuses the existing Feishu
+ * async single-in-flight poll/cancel machinery, holds <dir>/report.lock
+ * across state reload -> archive -> send -> state save, and retries state
+ * persistence after a delivered report without resending the webhook.
+ */
+typedef struct {
+    int in_flight;
+    int state_retry;
+    int lock_held;
+    storage_lock_t lock;
+    storage_state_t state;
+    int64_t now_epoch;
+    char today_date[16];
+    char archive_path[STORAGE_PATH_MAX];
+    int64_t last_state_error_epoch;
+} report_async_t;
+
+void report_async_init(report_async_t *ctx);
+
+/*
+ * Called by the daemon when no report operation is active and Feishu is
+ * idle. Tries report.lock non-blocking, reloads state from disk, checks
+ * report_should_attempt() (unless manual != 0), and starts an attempt.
+ * Returns 0 when nothing was attempted (not due or lock busy), STORAGE_OK
+ * when an attempt ran, or a negative status on storage error. If
+ * res->in_flight == 1, the async send is in progress and report.lock is held
+ * until report_async_poll() completes (or report_async_cancel()).
+ */
+int report_async_begin(const config_t *cfg, i18n_lang_t lang,
+                       int64_t now_epoch, int daily_hour, int daily_min,
+                       int retry_interval_seconds, int max_attempts,
+                       int manual, report_async_t *ctx,
+                       report_attempt_result_t *res);
+
+/* Advance an in-flight async report send without blocking. Returns 1 when
+ * the attempt completed during this call (res filled), 0 while still in
+ * flight. On delivered-success + state-save failure res.state_save_failed is
+ * set and ctx->state_retry remains active for report_async_retry_state(). */
+int report_async_poll(const config_t *cfg, i18n_lang_t lang,
+                      int64_t now_epoch, report_async_t *ctx,
+                      report_attempt_result_t *res);
+
+/* Retry persisting state after a delivered report whose state save failed
+ * (never resends the report). Returns 1 when state was saved (res->sent=1,
+ * archive path filled), 0 while still failing. */
+int report_async_retry_state(const config_t *cfg, i18n_lang_t lang,
+                             int64_t now_epoch, report_async_t *ctx,
+                             report_attempt_result_t *res);
+
+/* Cancel (SIGKILL/reap) any in-flight report send and release the report
+ * lock; best-effort state update/retry on shutdown. */
+void report_async_cancel(const config_t *cfg, i18n_lang_t lang,
+                         report_async_t *ctx);
 
 /*
  * Generate + (when data exists) archive + send + persist state + write
@@ -111,8 +168,10 @@ typedef struct {
  * now_epoch), written and fsynced before sending. On success state gets
  * last_report_date = today and pending/fail state is cleared; on failure the
  * pending date/count/last attempt epoch are persisted for the retry scheduler.
- * Returns STORAGE_OK when the attempt completed (inspect res->sent/no_data),
- * or a negative status on invalid arguments / storage directory failure.
+ * Serialized via <storage>/report.lock and reloads fresh state from disk
+ * under that lock (copied back to *state on return). Returns STORAGE_OK when
+ * the attempt completed (inspect res->sent/no_data/state_save_failed), or a
+ * negative status on invalid arguments / storage directory / lock failure.
  */
 int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
                    storage_state_t *state, int manual,

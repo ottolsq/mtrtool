@@ -11,6 +11,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include "i18n.h"
+#include "util.h"
+
 static int g_warnings_enabled = 1;
 
 void config_set_warnings_enabled(int enabled) {
@@ -232,7 +235,7 @@ static int parse_nonneg_double(const char *s, double *out) {
     if (!s || *s == '\0') return -1;
     errno = 0;
     char *end = NULL;
-    double v = strtod(s, &end);
+    double v = util_parse_double_c(s, &end);
     if (errno != 0 || end == s || *end != '\0') return -1;
     if (!isfinite(v) || v < 0.0) return -1;
     *out = v;
@@ -272,9 +275,8 @@ static int set_int_range_field(const char *val, int *dst, int min_value,
     int parsed = 0;
     if (parse_positive_int(val, &parsed) != 0 || parsed < min_value ||
         parsed > max_value) {
-        set_error(errbuf, errbuf_sz,
-                  "%s:%d: %s must be an integer between %d and %d (got '%s')",
-                  path, lineno, key, min_value, max_value, val);
+        i18n_format(errbuf, errbuf_sz, "config.err.int_range", path, lineno,
+                    key, min_value, max_value, val);
         return -1;
     }
     *dst = parsed;
@@ -532,10 +534,8 @@ static int apply_value(section_id_t sec, const char *key, const char *val,
         }
         if (strcmp(key, "dir") == 0) {
             if (val[0] != '/' || val[0] == '\0') {
-                set_error(errbuf, errbuf_sz,
-                          "%s:%d: storage.dir must be a non-empty absolute "
-                          "path (got '%s')",
-                          path, lineno, val);
+                i18n_format(errbuf, errbuf_sz, "config.err.storage_dir", path,
+                            lineno, val);
                 return -1;
             }
             return set_string_field(cfg->storage_dir,
@@ -571,10 +571,8 @@ static int apply_value(section_id_t sec, const char *key, const char *val,
         }
         if (strcmp(key, "daily_time") == 0) {
             if (config_parse_hhmm(val, NULL, NULL) != 0) {
-                set_error(errbuf, errbuf_sz,
-                          "%s:%d: report.daily_time must be HH:MM "
-                          "(00:00-23:59) (got '%s')",
-                          path, lineno, val);
+                i18n_format(errbuf, errbuf_sz, "config.err.daily_time", path,
+                            lineno, val);
                 return -1;
             }
             return set_string_field(cfg->report_daily_time,
@@ -587,10 +585,8 @@ static int apply_value(section_id_t sec, const char *key, const char *val,
         if (strcmp(key, "default_range") == 0) {
             config_range_t range;
             if (config_range_from_string(val, &range) != 0) {
-                set_error(errbuf, errbuf_sz,
-                          "%s:%d: ui.default_range must be one of "
-                          "1h, 24h, 7d (got '%s')",
-                          path, lineno, val);
+                i18n_format(errbuf, errbuf_sz, "config.err.default_range",
+                            path, lineno, val);
                 return -1;
             }
             cfg->ui_default_range = range;
@@ -764,15 +760,13 @@ static int apply_env_overrides(config_t *cfg, char *errbuf, size_t errbuf_sz) {
     if (storage_dir && storage_dir[0] != '\0') {
         size_t len = strlen(storage_dir);
         if (len >= sizeof(cfg->storage_dir)) {
-            set_error(errbuf, errbuf_sz,
-                      "MTRTOOL_STORAGE_DIR is too long (max %zu characters)",
-                      sizeof(cfg->storage_dir) - 1);
+            i18n_format(errbuf, errbuf_sz, "config.err.storage_env_too_long",
+                        sizeof(cfg->storage_dir) - 1);
             return -1;
         }
         if (storage_dir[0] != '/') {
-            set_error(errbuf, errbuf_sz,
-                      "MTRTOOL_STORAGE_DIR must be an absolute path (got '%s')",
-                      storage_dir);
+            i18n_format(errbuf, errbuf_sz, "config.err.storage_env_abs",
+                        storage_dir);
             return -1;
         }
         memcpy(cfg->storage_dir, storage_dir, len + 1);
@@ -809,20 +803,17 @@ static int validate_config(const config_t *cfg, const char *path,
         cfg->raw_retention_days < 1 || cfg->raw_retention_days > 3650 ||
         cfg->event_retention_days < 1 || cfg->event_retention_days > 3650 ||
         cfg->report_retention_days < 1 || cfg->report_retention_days > 3650) {
-        set_error(errbuf, errbuf_sz,
-                  "%s: invalid [storage] settings (dir must be an absolute "
-                  "path; raw_interval_seconds 1-300; retention days 1-3650)",
-                  path);
+        i18n_format(errbuf, errbuf_sz, "config.err.validate_storage", path);
         return -1;
     }
     if (config_parse_hhmm(cfg->report_daily_time, NULL, NULL) != 0) {
-        set_error(errbuf, errbuf_sz, "%s: invalid report.daily_time '%s'", path,
-                  cfg->report_daily_time);
+        i18n_format(errbuf, errbuf_sz, "config.err.validate_daily_time", path,
+                    cfg->report_daily_time);
         return -1;
     }
     if (cfg->ui_default_range < CONFIG_RANGE_1H ||
         cfg->ui_default_range >= CONFIG_RANGE_COUNT) {
-        set_error(errbuf, errbuf_sz, "%s: invalid ui.default_range", path);
+        i18n_format(errbuf, errbuf_sz, "config.err.validate_range", path);
         return -1;
     }
 

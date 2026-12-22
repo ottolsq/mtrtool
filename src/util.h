@@ -96,6 +96,21 @@ int util_date_diff_days(const char *later8, const char *earlier8);
  */
 int util_parse_epoch_or_iso(const char *s, int64_t *out_epoch);
 
+/*
+ * Format one double with C numeric-locale rules (decimal point '.'), using
+ * printf-style fmt containing exactly one floating conversion. Independent
+ * of the process's current LC_NUMERIC; intended for machine-readable output
+ * (JSONL, CSV, state/meta numbers). Returns the snprintf result.
+ */
+int util_format_double_c(char *out, size_t outsz, const char *fmt, double v);
+
+/*
+ * Parse a floating-point number using C numeric-locale rules (decimal point
+ * '.'), independent of the process's current LC_NUMERIC. Behaves like
+ * strtod() and stores the end pointer in *endptr when non-NULL.
+ */
+double util_parse_double_c(const char *s, char **endptr);
+
 /* Convert a local civil time to epoch seconds via mktime(); returns -1 on
  * invalid fields. */
 int64_t util_epoch_from_local(int y, int m, int d, int hh, int mm, int ss);

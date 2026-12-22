@@ -1524,8 +1524,8 @@ int feishu_send_test(const config_t *cfg, char *errbuf, size_t errbuf_sz) {
     return MTRTOOL_ERR_IO;
 }
 
-int feishu_send_text(const config_t *cfg, const char *text, char *errbuf,
-                     size_t errbuf_sz) {
+int feishu_send_text_async(const config_t *cfg, const char *text,
+                           char *errbuf, size_t errbuf_sz) {
     if (errbuf && errbuf_sz > 0) errbuf[0] = '\0';
     i18n_lang_t lang;
     int vrc = validate_send_config(cfg, &lang, errbuf, errbuf_sz);
@@ -1553,6 +1553,13 @@ int feishu_send_text(const config_t *cfg, const char *text, char *errbuf,
     }
     int src = job_start(cfg, lang, payload, strlen(payload), errbuf, errbuf_sz);
     free(payload);
+    return src;
+}
+
+int feishu_send_text(const config_t *cfg, const char *text, char *errbuf,
+                     size_t errbuf_sz) {
+    i18n_lang_t lang = cfg_lang(cfg);
+    int src = feishu_send_text_async(cfg, text, errbuf, errbuf_sz);
     if (src != MTRTOOL_OK) return src;
     wait_until_job_completes((double)cfg->feishu_timeout_seconds + 3.0);
     if (g_state == FEISHU_ASYNC_SUCCESS) return MTRTOOL_OK;

@@ -111,13 +111,35 @@ int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
 double collectors_ctx_next_due(const collectors_ctx_t *ctx);
 
 /*
- * Look up the cgroup v2 relative path (e.g. "system.slice/x.service") for a
- * service path_hash observed by ctx. Returns 0 and writes a NUL-terminated
- * path on success, -1 when unknown. Used by the v0.4a daemon to populate
- * meta/services.tsv.
+ * Look up the full cgroup v2 relative path (e.g. "system.slice/x.service")
+ * for a service path_hash observed by ctx. Returns 0 and writes a
+ * NUL-terminated path on success, -1 when unknown or when out/outsz cannot
+ * hold the complete path (never returns a truncated path).
  */
 int collectors_ctx_service_path(const collectors_ctx_t *ctx, uint64_t path_hash,
                                 char *out, size_t outsz);
+
+/*
+ * Complete active-service sample for independent persistence (not capped by
+ * the TUI top-K snapshot union): includes the latest published values and the
+ * monotonic collection timestamp for each active cgroup service tracked by
+ * ctx, plus its full relative cgroup path (never truncated).
+ */
+typedef struct {
+    metrics_service_t svc;
+    double sample_time;
+} collectors_service_sample_t;
+
+typedef int (*collectors_service_iter_fn)(const collectors_service_sample_t *sample,
+                                          const char *path, void *user);
+
+/*
+ * Iterate all active services currently tracked (seen in the latest services
+ * generation), in stored slot order. Stops and returns a non-zero callback
+ * result; returns MTRTOOL_OK otherwise (or MTRTOOL_ERR_INVALID_ARG).
+ */
+int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
+                                    collectors_service_iter_fn cb, void *user);
 
 /* Current CLOCK_MONOTONIC time in seconds. */
 double collectors_monotonic_now(void);

@@ -347,6 +347,21 @@ static int path_join(char *out, size_t outsz, const char *dir,
     return 0;
 }
 
+static int open_storage_root_dir(const char *storage_dir);
+static int open_storage_subdir_at(int rootfd, const char *sub);
+
+/* Returns 1 for a real (non-symlink) subdir, 0 when missing, -1 on error. */
+static int subdir_check(const char *storage_dir, const char *sub) {
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? 0 : -1;
+    int fd = open_storage_subdir_at(rootfd, sub);
+    int saved = errno;
+    if (fd >= 0) close(fd);
+    close(rootfd);
+    if (fd >= 0) return 1;
+    return saved == ENOENT ? 0 : -1;
+}
+
 static int mkdir_p(const char *path, mode_t mode, char *errbuf,
                    size_t errbuf_sz) {
     if (!path || path[0] == '\0') {
@@ -374,9 +389,12 @@ static int mkdir_p(const char *path, mode_t mode, char *errbuf,
             return -1;
         }
         struct stat st;
-        if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            S_ISLNK(st.st_mode)) {
             if (errbuf && errbuf_sz) {
-                snprintf(errbuf, errbuf_sz, "%s: exists but is not a directory",
+                snprintf(errbuf, errbuf_sz,
+                         "%s: exists but is not a real directory "
+                         "(symlink rejected)",
                          tmp);
             }
             return -1;
@@ -391,9 +409,12 @@ static int mkdir_p(const char *path, mode_t mode, char *errbuf,
         return -1;
     }
     struct stat st;
-    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        S_ISLNK(st.st_mode)) {
         if (errbuf && errbuf_sz) {
-            snprintf(errbuf, errbuf_sz, "%s: exists but is not a directory",
+            snprintf(errbuf, errbuf_sz,
+                     "%s: exists but is not a real directory "
+                     "(symlink rejected)",
                      tmp);
         }
         return -1;
@@ -420,18 +441,67 @@ int storage_ensure_dirs(const char *storage_dir, char *errbuf,
     if (mkdir_p(storage_dir, 0700, errbuf, errbuf_sz) != 0) {
         return STORAGE_ERR_IO;
     }
-    for (size_t i = 0; i < sizeof(k_subdirs) / sizeof(k_subdirs[0]); i++) {
-        char sub[STORAGE_PATH_MAX];
-        if (path_join(sub, sizeof(sub), storage_dir, k_subdirs[i]) != 0) {
-            if (errbuf && errbuf_sz) {
-                snprintf(errbuf, errbuf_sz, "path too long");
-            }
-            return STORAGE_ERR_IO;
+    int rootfd = open(storage_dir,
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (rootfd < 0) {
+        if (errbuf && errbuf_sz) {
+            snprintf(errbuf, errbuf_sz,
+                     "%s: cannot open storage directory without following "
+                     "symlinks: %s",
+                     storage_dir, strerror(errno));
         }
-        if (mkdir_p(sub, 0700, errbuf, errbuf_sz) != 0) {
-            return STORAGE_ERR_IO;
-        }
+        return STORAGE_ERR_IO;
     }
+    for (size_t i = 0; i < sizeof(k_subdirs) / sizeof(k_subdirs[0]); i++) {
+        const char *sub = k_subdirs[i];
+        int sfd = openat(rootfd, sub,
+                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (sfd < 0 && errno == ENOENT) {
+            if (mkdirat(rootfd, sub, 0700) != 0 && errno != EEXIST) {
+                if (errbuf && errbuf_sz) {
+                    snprintf(errbuf, errbuf_sz,
+                             "%s/%s: cannot create directory: %s",
+                             storage_dir, sub, strerror(errno));
+                }
+                close(rootfd);
+                return STORAGE_ERR_IO;
+            }
+            sfd = openat(rootfd, sub,
+                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        }
+        if (sfd < 0) {
+            if (errbuf && errbuf_sz) {
+                snprintf(errbuf, errbuf_sz,
+                         "%s/%s: must be a real directory (symlinks are "
+                         "rejected): %s",
+                         storage_dir, sub, strerror(errno));
+            }
+            close(rootfd);
+            return STORAGE_ERR_IO;
+        }
+        struct stat sst;
+        if (fstat(sfd, &sst) != 0 || !S_ISDIR(sst.st_mode)) {
+            if (errbuf && errbuf_sz) {
+                snprintf(errbuf, errbuf_sz, "%s/%s: not a directory",
+                         storage_dir, sub);
+            }
+            close(sfd);
+            close(rootfd);
+            return STORAGE_ERR_IO;
+        }
+        if (faccessat(sfd, ".", W_OK | X_OK, 0) != 0) {
+            if (errbuf && errbuf_sz) {
+                snprintf(errbuf, errbuf_sz,
+                         "%s/%s: directory is not writable: %s", storage_dir,
+                         sub, strerror(errno));
+            }
+            close(sfd);
+            close(rootfd);
+            return STORAGE_ERR_IO;
+        }
+        close(sfd);
+    }
+    close(rootfd);
     return STORAGE_OK;
 }
 
@@ -461,16 +531,33 @@ static int append_record(const char *storage_dir, const char *relname,
     if (path_join(path, sizeof(path), storage_dir, relname) != 0) {
         return STORAGE_ERR_INVALID;
     }
-    int fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    int sub = subdir_check(storage_dir, "history");
+    if (sub < 0) return STORAGE_ERR_IO;
+    if (sub == 0) {
+        char errbuf[256];
+        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
+            STORAGE_OK) {
+            return STORAGE_ERR_IO;
+        }
+    }
+    int fd = open(path,
+                  O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0 && errno == ENOENT) {
         char errbuf[256];
         if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
             STORAGE_OK) {
             return STORAGE_ERR_IO;
         }
-        fd = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        fd = open(path,
+                  O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     }
     if (fd < 0) return STORAGE_ERR_IO;
+    /* Serialize with other writers on this file (the daemon also holds the
+       storage-wide lock, but library callers may append independently). */
+    if (flock(fd, LOCK_EX) != 0) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
 
     struct stat st;
     if (fstat(fd, &st) != 0) {
@@ -498,6 +585,18 @@ static int append_record(const char *storage_dir, const char *relname,
         if (vrc != STORAGE_OK) {
             close(fd);
             return vrc;
+        }
+        /* Repair an interrupted tail write: truncate incomplete trailing
+           bytes back to the last complete record boundary before appending. */
+        off_t data_len = size - STORAGE_HEADER_SIZE;
+        off_t rem = data_len % (off_t)record_size;
+        if (rem != 0) {
+            off_t aligned = size - rem;
+            if (aligned < STORAGE_HEADER_SIZE ||
+                ftruncate(fd, aligned) != 0) {
+                close(fd);
+                return STORAGE_ERR_IO;
+            }
         }
     } else {
         uint8_t hdr[STORAGE_HEADER_SIZE];
@@ -739,6 +838,9 @@ static int read_series_range(const char *storage_dir, storage_kind_t kind,
         if (normalize_hash_hex(series, norm) != 0) return STORAGE_ERR_INVALID;
         use_series = norm;
     }
+    int hchk = subdir_check(storage_dir, "history");
+    if (hchk < 0) return STORAGE_ERR_IO;
+    if (hchk == 0) return STORAGE_OK;
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
     int64_t days = date_range_for(storage_dir, start, end, start_date,
                                   end_date);
@@ -957,13 +1059,19 @@ int storage_list_dates(const char *storage_dir, storage_kind_t kind,
     if (build_series_prefix(kind, name, prefix, sizeof(prefix)) != 0) {
         return STORAGE_ERR_INVALID;
     }
-    char dirpath[STORAGE_PATH_MAX];
-    if (path_join(dirpath, sizeof(dirpath), storage_dir, "history") != 0) {
-        return STORAGE_ERR_INVALID;
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int hfd = open_storage_subdir_at(rootfd, "history");
+    int he = errno;
+    close(rootfd);
+    if (hfd < 0) {
+        return he == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     }
-    DIR *dir = opendir(dirpath);
+    int dupfd = dup(hfd);
+    DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
+    close(hfd);
     if (!dir) {
-        if (errno == ENOENT) return STORAGE_OK;
+        if (dupfd >= 0) close(dupfd);
         return STORAGE_ERR_IO;
     }
     strlist_t dates;
@@ -971,7 +1079,14 @@ int storage_list_dates(const char *storage_dir, storage_kind_t kind,
     size_t plen = strlen(prefix);
     struct dirent *ent;
     int rc = STORAGE_OK;
-    while ((ent = readdir(dir)) != NULL) {
+    int read_err = 0;
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) read_err = 1;
+            break;
+        }
         const char *fn = ent->d_name;
         if (strncmp(fn, prefix, plen) != 0) continue;
         char date[STORAGE_DATE_LEN];
@@ -983,6 +1098,7 @@ int storage_list_dates(const char *storage_dir, storage_kind_t kind,
         if (rc != STORAGE_OK) break;
     }
     closedir(dir);
+    if (read_err) rc = STORAGE_ERR_IO;
     if (rc != STORAGE_OK) {
         strlist_free(&dates);
         return rc;
@@ -1005,13 +1121,19 @@ int storage_list_series(const char *storage_dir, storage_kind_t kind,
                         storage_series_cb_t cb, void *user) {
     if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
     if (kind == STORAGE_KIND_HOST) return STORAGE_OK;
-    char dirpath[STORAGE_PATH_MAX];
-    if (path_join(dirpath, sizeof(dirpath), storage_dir, "history") != 0) {
-        return STORAGE_ERR_INVALID;
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int hfd = open_storage_subdir_at(rootfd, "history");
+    int he = errno;
+    close(rootfd);
+    if (hfd < 0) {
+        return he == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     }
-    DIR *dir = opendir(dirpath);
+    int dupfd = dup(hfd);
+    DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
+    close(hfd);
     if (!dir) {
-        if (errno == ENOENT) return STORAGE_OK;
+        if (dupfd >= 0) close(dupfd);
         return STORAGE_ERR_IO;
     }
     const char *prefix = storage_kind_filename_prefix(kind);
@@ -1020,7 +1142,14 @@ int storage_list_series(const char *storage_dir, storage_kind_t kind,
     memset(&names, 0, sizeof(names));
     struct dirent *ent;
     int rc = STORAGE_OK;
-    while ((ent = readdir(dir)) != NULL) {
+    int read_err = 0;
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) read_err = 1;
+            break;
+        }
         const char *fn = ent->d_name;
         if (strncmp(fn, prefix, plen) != 0) continue;
         size_t flen = strlen(fn);
@@ -1045,6 +1174,7 @@ int storage_list_series(const char *storage_dir, storage_kind_t kind,
         if (rc != STORAGE_OK) break;
     }
     closedir(dir);
+    if (read_err) rc = STORAGE_ERR_IO;
     if (rc != STORAGE_OK) {
         strlist_free(&names);
         return rc;
@@ -1136,10 +1266,50 @@ static void dbuf_appendf(dbuf_t *b, const char *fmt, ...) {
     va_end(ap2);
 }
 
+/* Length of a well-formed UTF-8 sequence starting at s, or 0 if invalid. */
+static size_t valid_utf8_seq_len(const unsigned char *s) {
+    unsigned char c = s[0];
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) {
+        return (s[1] & 0xC0) == 0x80 ? 2 : 0;
+    }
+    if (c >= 0xE0 && c <= 0xEF) {
+        if ((s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80) return 0;
+        if (c == 0xE0 && s[1] < 0xA0) return 0;
+        if (c == 0xED && s[1] >= 0xA0) return 0;
+        return 3;
+    }
+    if (c >= 0xF0 && c <= 0xF4) {
+        if ((s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80 ||
+            (s[3] & 0xC0) != 0x80) {
+            return 0;
+        }
+        if (c == 0xF0 && s[1] < 0x90) return 0;
+        if (c == 0xF4 && s[1] >= 0x90) return 0;
+        return 4;
+    }
+    return 0;
+}
+
 static void dbuf_json_escape(dbuf_t *b, const char *s) {
     if (!s) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
         unsigned char c = *p;
+        if (c >= 0x80) {
+            /* Only copy a complete valid UTF-8 sequence; replace invalid
+               bytes and truncated trailing sequences with U+FFFD so the JSONL
+               line is always valid UTF-8/JSON. */
+            size_t seq = valid_utf8_seq_len(p);
+            if (seq == 0) {
+                dbuf_puts(b, "\xEF\xBF\xBD");
+                p++;
+                continue;
+            }
+            dbuf_append_n(b, (const char *)p, seq);
+            p += seq;
+            continue;
+        }
         switch (c) {
         case '"':
             dbuf_puts(b, "\\\"");
@@ -1170,7 +1340,14 @@ static void dbuf_json_escape(dbuf_t *b, const char *s) {
             }
             break;
         }
+        p++;
     }
+}
+
+static void dbuf_append_double_c(dbuf_t *b, const char *fmt, double v) {
+    char tmp[64];
+    util_format_double_c(tmp, sizeof(tmp), fmt, v);
+    dbuf_puts(b, tmp);
 }
 
 /* ---------------- meta TSV ---------------- */
@@ -1341,6 +1518,27 @@ static int write_atomic_text(const char *path, const char *content,
     if (rename(tmp, path) != 0) {
         unlink(tmp);
         return STORAGE_ERR_IO;
+    }
+    /* Best-effort directory fsync so the rename/state update is durable. */
+    char dirbuf[STORAGE_PATH_MAX];
+    snprintf(dirbuf, sizeof(dirbuf), "%s", path);
+    char *slash = strrchr(dirbuf, '/');
+    if (slash) {
+        if (slash == dirbuf) {
+            slash[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+        int dfd = open(dirbuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            int frc = fsync(dfd);
+            int saved = errno;
+            close(dfd);
+            if (frc != 0 && saved != EINVAL && saved != EROFS &&
+                saved != EBADF) {
+                return STORAGE_ERR_IO;
+            }
+        }
     }
     return STORAGE_OK;
 }
@@ -1599,6 +1797,9 @@ int storage_meta_upsert_services(const char *storage_dir,
 int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
                               storage_mount_meta_t *out) {
     if (!storage_dir || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
+    int mchk = subdir_check(storage_dir, "meta");
+    if (mchk < 0) return STORAGE_ERR_IO;
+    if (mchk == 0) return 0;
     char norm[STORAGE_HASH_HEX_SIZE];
     if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
     char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
@@ -1627,6 +1828,9 @@ int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
 int storage_meta_lookup_service(const char *storage_dir, const char *hash,
                                 storage_service_meta_t *out) {
     if (!storage_dir || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
+    int mchk = subdir_check(storage_dir, "meta");
+    if (mchk < 0) return STORAGE_ERR_IO;
+    if (mchk == 0) return 0;
     char norm[STORAGE_HASH_HEX_SIZE];
     if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
     char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
@@ -1692,31 +1896,35 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
         }
         if (extra->has_value) {
             if (isfinite(extra->value)) {
-                dbuf_appendf(&b, ",\"value\":%.6g", extra->value);
+                dbuf_puts(&b, ",\"value\":");
+                dbuf_append_double_c(&b, "%.6g", extra->value);
             } else {
                 dbuf_puts(&b, ",\"value\":null");
             }
         }
         if (extra->has_threshold) {
             if (isfinite(extra->threshold)) {
-                dbuf_appendf(&b, ",\"threshold\":%.6g", extra->threshold);
+                dbuf_puts(&b, ",\"threshold\":");
+                dbuf_append_double_c(&b, "%.6g", extra->threshold);
             } else {
                 dbuf_puts(&b, ",\"threshold\":null");
             }
         }
         if (extra->has_duration) {
             if (isfinite(extra->duration_seconds)) {
-                dbuf_appendf(&b, ",\"duration_seconds\":%.3f",
-                             extra->duration_seconds);
+                dbuf_puts(&b, ",\"duration_seconds\":");
+                dbuf_append_double_c(&b, "%.3f", extra->duration_seconds);
             } else {
                 dbuf_puts(&b, ",\"duration_seconds\":null");
             }
         }
         if (extra->has_gap_seconds && isfinite(extra->gap_seconds)) {
-            dbuf_appendf(&b, ",\"gap_seconds\":%.3f", extra->gap_seconds);
+            dbuf_puts(&b, ",\"gap_seconds\":");
+            dbuf_append_double_c(&b, "%.3f", extra->gap_seconds);
         }
         if (extra->has_delta_seconds && isfinite(extra->delta_seconds)) {
-            dbuf_appendf(&b, ",\"delta_seconds\":%.3f", extra->delta_seconds);
+            dbuf_puts(&b, ",\"delta_seconds\":");
+            dbuf_append_double_c(&b, "%.3f", extra->delta_seconds);
         }
         if (extra->has_reason) {
             dbuf_puts(&b, ",\"reason\":\"");
@@ -1744,6 +1952,19 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
     if (path_join(path, sizeof(path), storage_dir, rel) != 0) {
         dbuf_free(&b);
         return STORAGE_ERR_INVALID;
+    }
+    int echk = subdir_check(storage_dir, "events");
+    if (echk < 0) {
+        dbuf_free(&b);
+        return STORAGE_ERR_IO;
+    }
+    if (echk == 0) {
+        char errbuf[256];
+        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
+            STORAGE_OK) {
+            dbuf_free(&b);
+            return STORAGE_ERR_IO;
+        }
     }
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0 && errno == ENOENT) {
@@ -1774,6 +1995,9 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                              int64_t end, storage_event_line_cb_t cb,
                              void *user, storage_read_stats_t *stats) {
     if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
+    int echk = subdir_check(storage_dir, "events");
+    if (echk < 0) return STORAGE_ERR_IO;
+    if (echk == 0) return STORAGE_OK;
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
     int64_t days = date_range_for(storage_dir, start, end, start_date,
                                   end_date);
@@ -1930,11 +2154,12 @@ void storage_lock_init(storage_lock_t *lock) {
     lock->path[0] = '\0';
 }
 
-int storage_lock_acquire(const char *storage_dir, storage_lock_t *lock) {
+static int lock_acquire_named(const char *storage_dir, const char *filename,
+                              int wait_ms, storage_lock_t *lock) {
     if (!storage_dir || !lock) return STORAGE_ERR_INVALID;
     storage_lock_init(lock);
     char path[STORAGE_PATH_MAX];
-    if (path_join(path, sizeof(path), storage_dir, "lock") != 0) {
+    if (path_join(path, sizeof(path), storage_dir, filename) != 0) {
         return STORAGE_ERR_INVALID;
     }
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1947,12 +2172,32 @@ int storage_lock_acquire(const char *storage_dir, storage_lock_t *lock) {
         fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     }
     if (fd < 0) return STORAGE_ERR_IO;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        int flags = LOCK_EX;
+        if (wait_ms >= 0) flags |= LOCK_NB;
+        if (flock(fd, flags) == 0) break;
         int saved = errno;
-        close(fd);
+        if (saved == EINTR) continue;
         if (saved == EWOULDBLOCK || saved == EAGAIN) {
-            return STORAGE_ERR_LOCKED;
+            if (wait_ms == 0) {
+                close(fd);
+                return STORAGE_ERR_LOCKED;
+            }
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L +
+                              (now.tv_nsec - start.tv_nsec) / 1000000L;
+            if (wait_ms > 0 && elapsed_ms >= wait_ms) {
+                close(fd);
+                return STORAGE_ERR_LOCKED;
+            }
+            struct timespec pause = {0, 20 * 1000 * 1000};
+            nanosleep(&pause, NULL);
+            continue;
         }
+        close(fd);
         return STORAGE_ERR_IO;
     }
     if (ftruncate(fd, 0) == 0) {
@@ -1963,6 +2208,15 @@ int storage_lock_acquire(const char *storage_dir, storage_lock_t *lock) {
     lock->fd = fd;
     copy_field(lock->path, sizeof(lock->path), path);
     return STORAGE_OK;
+}
+
+int storage_lock_acquire(const char *storage_dir, storage_lock_t *lock) {
+    return lock_acquire_named(storage_dir, "lock", 0, lock);
+}
+
+int storage_report_lock_acquire(const char *storage_dir, int wait_ms,
+                                storage_lock_t *lock) {
+    return lock_acquire_named(storage_dir, "report.lock", wait_ms, lock);
 }
 
 void storage_lock_release(storage_lock_t *lock) {
@@ -1983,50 +2237,183 @@ static int file_date_age_gt(const char *file_date, const char *today,
     return diff > retention_days;
 }
 
-static int unlink_if_old(const char *dirpath, const char *filename,
-                         const char *today, int retention_days,
-                         int kind, size_t *removed, size_t *errors) {
-    const char *date_ptr = NULL;
-    char date[STORAGE_DATE_LEN];
-    size_t len = strlen(filename);
-    if (kind == 0) { /* history: ...-YYYYMMDD.bin */
-        if (!parse_history_date(filename, date)) return 0;
-        date_ptr = date;
-        (void)len;
-    } else if (kind == 1) { /* events-YYYYMMDD.log */
-        if (len != 19 || strncmp(filename, "events-", 7) != 0 ||
-            strcmp(filename + 15, ".log") != 0) {
-            return 0;
-        }
-        memcpy(date, filename + 7, 8);
-        date[8] = '\0';
-        if (!util_date_valid(date)) return 0;
-        date_ptr = date;
-    } else { /* report-YYYYMMDD-HHMM.txt */
-        if (len != 24 || strncmp(filename, "report-", 7) != 0 ||
-            filename[15] != '-' || strcmp(filename + 20, ".txt") != 0) {
-            return 0;
-        }
-        for (int i = 16; i < 20; i++) {
-            if (!isdigit((unsigned char)filename[i])) return 0;
-        }
-        memcpy(date, filename + 7, 8);
-        date[8] = '\0';
-        if (!util_date_valid(date)) return 0;
-        date_ptr = date;
+static int open_storage_root_dir(const char *storage_dir) {
+    return open(storage_dir,
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+static int open_storage_subdir_at(int rootfd, const char *sub) {
+    int fd = openat(rootfd, sub,
+                    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = ENOTDIR;
+        return -1;
     }
-    if (!file_date_age_gt(date_ptr, today, retention_days)) return 0;
-    char path[STORAGE_PATH_MAX];
-    if (path_join(path, sizeof(path), dirpath, filename) != 0) {
-        if (errors) (*errors)++;
+    return fd;
+}
+
+/*
+ * Strict filename matchers for retention cleanup. Only exact formats written
+ * by this library are eligible; unrelated dated files are never deleted.
+ * history kind: 0 host, 1 disk, 2 mount, 3 svc. Returns 1 and fills date/hash
+ * (hash only for kind 2/3) on a strict match.
+ */
+static int strict_history_name(const char *filename, int *out_kind,
+                               char date[STORAGE_DATE_LEN],
+                               char hash[STORAGE_HASH_HEX_SIZE]) {
+    size_t len = strlen(filename);
+    if (out_kind) *out_kind = -1;
+    if (hash) hash[0] = '\0';
+    /* host-YYYYMMDD.bin */
+    if (len == 5 + 8 + 4 && strncmp(filename, "host-", 5) == 0 &&
+        strcmp(filename + 13, ".bin") == 0) {
+        memcpy(date, filename + 5, 8);
+        date[8] = '\0';
+        if (!util_date_valid(date)) return 0;
+        if (out_kind) *out_kind = 0;
+        return 1;
+    }
+    /* disk-<name>-YYYYMMDD.bin */
+    if (len > 5 + 1 + 8 + 4 && strncmp(filename, "disk-", 5) == 0 &&
+        strcmp(filename + len - 4, ".bin") == 0 &&
+        filename[len - 13] == '-') {
+        size_t nlen = len - 18;
+        char dev[STORAGE_DEVICE_MAX];
+        if (nlen == 0 || nlen >= sizeof(dev)) return 0;
+        memcpy(dev, filename + 5, nlen);
+        dev[nlen] = '\0';
+        if (!valid_device_name(dev)) return 0;
+        memcpy(date, filename + len - 12, 8);
+        date[8] = '\0';
+        if (!util_date_valid(date)) return 0;
+        if (out_kind) *out_kind = 1;
+        return 1;
+    }
+    /* mount-<16hex>-YYYYMMDD.bin */
+    if (len == 35 && strncmp(filename, "mount-", 6) == 0 &&
+        filename[22] == '-' && strcmp(filename + 31, ".bin") == 0) {
+        char h[STORAGE_HASH_HEX_SIZE];
+        memcpy(h, filename + 6, 16);
+        h[16] = '\0';
+        for (int i = 0; i < 16; i++) {
+            if (!(isdigit((unsigned char)h[i]) ||
+                  (h[i] >= 'a' && h[i] <= 'f'))) {
+                return 0;
+            }
+        }
+        memcpy(date, filename + 23, 8);
+        date[8] = '\0';
+        if (!util_date_valid(date)) return 0;
+        if (hash) memcpy(hash, h, sizeof(h));
+        if (out_kind) *out_kind = 2;
+        return 1;
+    }
+    /* svc-<16hex>-YYYYMMDD.bin */
+    if (len == 33 && strncmp(filename, "svc-", 4) == 0 &&
+        filename[20] == '-' && strcmp(filename + 29, ".bin") == 0) {
+        char h[STORAGE_HASH_HEX_SIZE];
+        memcpy(h, filename + 4, 16);
+        h[16] = '\0';
+        for (int i = 0; i < 16; i++) {
+            if (!(isdigit((unsigned char)h[i]) ||
+                  (h[i] >= 'a' && h[i] <= 'f'))) {
+                return 0;
+            }
+        }
+        memcpy(date, filename + 21, 8);
+        date[8] = '\0';
+        if (!util_date_valid(date)) return 0;
+        if (hash) memcpy(hash, h, sizeof(h));
+        if (out_kind) *out_kind = 3;
+        return 1;
+    }
+    return 0;
+}
+
+static int strict_events_name(const char *filename,
+                              char date[STORAGE_DATE_LEN]) {
+    size_t len = strlen(filename);
+    if (len != 19 || strncmp(filename, "events-", 7) != 0 ||
+        strcmp(filename + 15, ".log") != 0) {
         return 0;
     }
-    if (unlink(path) == 0) {
-        if (removed) (*removed)++;
-    } else if (errno != ENOENT) {
-        if (errors) (*errors)++;
+    memcpy(date, filename + 7, 8);
+    date[8] = '\0';
+    return util_date_valid(date);
+}
+
+static int strict_report_name(const char *filename,
+                              char date[STORAGE_DATE_LEN]) {
+    size_t len = strlen(filename);
+    if (len != 24 || strncmp(filename, "report-", 7) != 0 ||
+        filename[15] != '-' || strcmp(filename + 20, ".txt") != 0) {
+        return 0;
     }
-    return 1;
+    for (int i = 16; i < 20; i++) {
+        if (!isdigit((unsigned char)filename[i])) return 0;
+    }
+    int hh = (filename[16] - '0') * 10 + (filename[17] - '0');
+    int mm = (filename[18] - '0') * 10 + (filename[19] - '0');
+    if (hh > 23 || mm > 59) return 0;
+    memcpy(date, filename + 7, 8);
+    date[8] = '\0';
+    return util_date_valid(date);
+}
+
+/*
+ * Enumerate an opened directory fd by name via fdopendir(), deleting strict
+ * matching files older than retention via unlinkat() relative to that known
+ * dirfd (never re-resolving a path). Returns 0 on success, -1 on readdir
+ * error (errno preserved).
+ */
+static int cleanup_dir_by_type(int dirfd, int kind, const char *today,
+                               int retention_days, size_t *removed,
+                               size_t *errors) {
+    int dupfd = dup(dirfd);
+    if (dupfd < 0) return -1;
+    DIR *dir = fdopendir(dupfd);
+    if (!dir) {
+        close(dupfd);
+        return -1;
+    }
+    int saved = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (!ent) {
+            saved = errno;
+            break;
+        }
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        char date[STORAGE_DATE_LEN];
+        int match = 0;
+        if (kind == 0) {
+            int hkind = -1;
+            match = strict_history_name(name, &hkind, date, NULL) &&
+                    hkind >= 0;
+        } else if (kind == 1) {
+            match = strict_events_name(name, date);
+        } else {
+            match = strict_report_name(name, date);
+        }
+        if (!match) continue;
+        if (!file_date_age_gt(date, today, retention_days)) continue;
+        if (unlinkat(dirfd, name, 0) == 0) {
+            if (removed) (*removed)++;
+        } else if (errno != ENOENT) {
+            if (errors) (*errors)++;
+        }
+    }
+    closedir(dir);
+    if (saved != 0) {
+        errno = saved;
+        return -1;
+    }
+    return 0;
 }
 
 int storage_cleanup(const char *storage_dir, int raw_retention_days,
@@ -2042,171 +2429,195 @@ int storage_cleanup(const char *storage_dir, int raw_retention_days,
     if (!util_date_valid(today)) return STORAGE_ERR_INVALID;
     size_t history_removed = 0, events_removed = 0, reports_removed = 0;
     size_t errors = 0;
+    size_t mount_removed = 0, service_removed = 0;
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) {
+        if (errno == ENOENT) {
+            return STORAGE_OK;
+        }
+        if (result) result->errors = 1;
+        return STORAGE_ERR_IO;
+    }
+    int history_scan_ok = 0;
 
     /* History files. */
-    char history_dir[STORAGE_PATH_MAX];
-    int history_ok = 0;
-    if (path_join(history_dir, sizeof(history_dir), storage_dir, "history") ==
-        0) {
-        DIR *dir = opendir(history_dir);
-        if (dir) {
-            history_ok = 1;
-            struct dirent *ent;
-            while ((ent = readdir(dir)) != NULL) {
-                if (ent->d_name[0] == '.') continue;
-                unlink_if_old(history_dir, ent->d_name, today,
-                              raw_retention_days, 0, &history_removed,
-                              &errors);
+    {
+        int hfd = open_storage_subdir_at(rootfd, "history");
+        if (hfd >= 0) {
+            if (cleanup_dir_by_type(hfd, 0, today, raw_retention_days,
+                                    &history_removed, &errors) != 0) {
+                errors++;
+                history_scan_ok = 0;
+            } else {
+                history_scan_ok = 1;
             }
-            closedir(dir);
+            close(hfd);
         } else if (errno != ENOENT) {
             errors++;
         }
     }
     /* Event files. */
-    char events_dir[STORAGE_PATH_MAX];
-    if (path_join(events_dir, sizeof(events_dir), storage_dir, "events") == 0) {
-        DIR *dir = opendir(events_dir);
-        if (dir) {
-            struct dirent *ent;
-            while ((ent = readdir(dir)) != NULL) {
-                if (ent->d_name[0] == '.') continue;
-                unlink_if_old(events_dir, ent->d_name, today,
-                              event_retention_days, 1, &events_removed,
-                              &errors);
+    {
+        int efd = open_storage_subdir_at(rootfd, "events");
+        if (efd >= 0) {
+            if (cleanup_dir_by_type(efd, 1, today, event_retention_days,
+                                    &events_removed, &errors) != 0) {
+                errors++;
             }
-            closedir(dir);
+            close(efd);
         } else if (errno != ENOENT) {
             errors++;
         }
     }
     /* Report archive files. */
-    char reports_dir[STORAGE_PATH_MAX];
-    if (path_join(reports_dir, sizeof(reports_dir), storage_dir, "reports") ==
-        0) {
-        DIR *dir = opendir(reports_dir);
-        if (dir) {
-            struct dirent *ent;
-            while ((ent = readdir(dir)) != NULL) {
-                if (ent->d_name[0] == '.') continue;
-                unlink_if_old(reports_dir, ent->d_name, today,
-                              report_retention_days, 2, &reports_removed,
-                              &errors);
+    {
+        int rfd = open_storage_subdir_at(rootfd, "reports");
+        if (rfd >= 0) {
+            if (cleanup_dir_by_type(rfd, 2, today, report_retention_days,
+                                    &reports_removed, &errors) != 0) {
+                errors++;
             }
-            closedir(dir);
+            close(rfd);
         } else if (errno != ENOENT) {
             errors++;
         }
     }
 
-    /* Meta cleanup: keep only entries referenced by remaining history files. */
-    size_t mount_removed = 0, service_removed = 0;
-    if (history_ok) {
+    /* Meta cleanup: keep only entries referenced by remaining history files.
+       Only prune when the full history scan and meta directory validation
+       complete successfully; never drop names on a partial scan. */
+    if (history_scan_ok) {
+        int meta_fd = open_storage_subdir_at(rootfd, "meta");
+        int meta_ok = 0;
+        if (meta_fd >= 0) {
+            meta_ok = 1;
+            close(meta_fd);
+        } else if (errno != ENOENT) {
+            errors++;
+        }
         strlist_t mount_refs, svc_refs;
         memset(&mount_refs, 0, sizeof(mount_refs));
         memset(&svc_refs, 0, sizeof(svc_refs));
-        DIR *dir = opendir(history_dir);
-        if (dir) {
-            struct dirent *ent;
-            while ((ent = readdir(dir)) != NULL) {
-                const char *fn = ent->d_name;
-                char date[STORAGE_DATE_LEN];
-                if (!parse_history_date(fn, date)) continue;
-                size_t len = strlen(fn);
-                if (strncmp(fn, "mount-", 6) == 0) {
-                    if (len != 6 + 16 + 13 || fn[22] != '-') continue;
-                    char hash[STORAGE_HASH_HEX_SIZE];
-                    memcpy(hash, fn + 6, 16);
-                    hash[16] = '\0';
-                    if (storage_is_hash_hex(hash) &&
-                        !strlist_contains(&mount_refs, hash)) {
-                        if (strlist_add(&mount_refs, hash) ==
-                            STORAGE_ERR_NOMEM) {
-                            errors++;
+        int scan_ok = 0;
+        if (meta_ok) {
+            int hfd2 = open_storage_subdir_at(rootfd, "history");
+            if (hfd2 >= 0) {
+                int dupfd = dup(hfd2);
+                DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
+                if (!dir) {
+                    if (dupfd >= 0) close(dupfd);
+                } else {
+                    scan_ok = 1;
+                    for (;;) {
+                        errno = 0;
+                        struct dirent *ent = readdir(dir);
+                        if (!ent) {
+                            if (errno != 0) scan_ok = 0;
+                            break;
+                        }
+                        int hkind = -1;
+                        char date[STORAGE_DATE_LEN];
+                        char hash[STORAGE_HASH_HEX_SIZE];
+                        if (!strict_history_name(ent->d_name, &hkind, date,
+                                                 hash)) {
+                            continue;
+                        }
+                        strlist_t *list =
+                            hkind == 2 ? &mount_refs
+                                       : (hkind == 3 ? &svc_refs : NULL);
+                        if (!list || strlist_contains(list, hash)) continue;
+                        if (strlist_add(list, hash) != STORAGE_OK) {
+                            scan_ok = 0;
+                            break;
                         }
                     }
-                } else if (strncmp(fn, "svc-", 4) == 0) {
-                    if (len != 4 + 16 + 13 || fn[20] != '-') continue;
-                    char hash[STORAGE_HASH_HEX_SIZE];
-                    memcpy(hash, fn + 4, 16);
-                    hash[16] = '\0';
-                    if (storage_is_hash_hex(hash) &&
-                        !strlist_contains(&svc_refs, hash)) {
-                        if (strlist_add(&svc_refs, hash) ==
-                            STORAGE_ERR_NOMEM) {
-                            errors++;
-                        }
-                    }
+                    closedir(dir);
                 }
+                close(hfd2);
             }
-            closedir(dir);
+        } else {
+            scan_ok = 0;
         }
-        /* Mounts meta. */
-        char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
-        if (meta_paths(storage_dir, mounts_path, sizeof(mounts_path),
-                       services_path, sizeof(services_path)) == 0) {
-            tsv_fields_t *rows = NULL;
-            size_t row_count = 0;
-            if (load_tsv(mounts_path, &rows, &row_count) == STORAGE_OK) {
-                storage_mount_meta_t *keep =
-                    malloc((row_count + 1) * sizeof(storage_mount_meta_t));
-                if (!keep) {
+        if (!scan_ok) {
+            /* Incomplete reference scan: skip meta pruning and report error. */
+            errors++;
+        } else {
+            char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
+            if (meta_paths(storage_dir, mounts_path, sizeof(mounts_path),
+                           services_path, sizeof(services_path)) == 0) {
+                tsv_fields_t *rows = NULL;
+                size_t row_count = 0;
+                int lrc = load_tsv(mounts_path, &rows, &row_count);
+                if (lrc != STORAGE_OK) {
                     errors++;
                 } else {
-                    size_t n = 0;
-                    for (size_t i = 0; i < row_count; i++) {
-                        storage_mount_meta_t m;
-                        if (parse_mount_row(&rows[i], &m) != 0) continue;
-                        if (strlist_contains(&mount_refs, m.hash)) {
-                            keep[n++] = m;
-                        } else {
-                            mount_removed++;
+                    storage_mount_meta_t *keep =
+                        malloc((row_count + 1) * sizeof(storage_mount_meta_t));
+                    if (!keep) {
+                        errors++;
+                    } else {
+                        size_t n = 0;
+                        for (size_t i = 0; i < row_count; i++) {
+                            storage_mount_meta_t m;
+                            if (parse_mount_row(&rows[i], &m) != 0) continue;
+                            if (strlist_contains(&mount_refs, m.hash)) {
+                                keep[n++] = m;
+                            } else {
+                                mount_removed++;
+                            }
                         }
-                    }
-                    if (mount_removed > 0) {
-                        if (rewrite_mounts_file(mounts_path, keep, n) !=
-                            STORAGE_OK) {
-                            errors++;
-                            mount_removed = 0;
+                        if (mount_removed > 0) {
+                            if (rewrite_mounts_file(mounts_path, keep, n) !=
+                                STORAGE_OK) {
+                                errors++;
+                                mount_removed = 0;
+                            }
                         }
+                        free(keep);
                     }
-                    free(keep);
+                    free_tsv_rows(rows, row_count);
                 }
-                free_tsv_rows(rows, row_count);
-            }
-            rows = NULL;
-            row_count = 0;
-            if (load_tsv(services_path, &rows, &row_count) == STORAGE_OK) {
-                storage_service_meta_t *keep =
-                    malloc((row_count + 1) * sizeof(storage_service_meta_t));
-                if (!keep) {
+                rows = NULL;
+                row_count = 0;
+                lrc = load_tsv(services_path, &rows, &row_count);
+                if (lrc != STORAGE_OK) {
                     errors++;
                 } else {
-                    size_t n = 0;
-                    for (size_t i = 0; i < row_count; i++) {
-                        storage_service_meta_t s;
-                        if (parse_service_row(&rows[i], &s) != 0) continue;
-                        if (strlist_contains(&svc_refs, s.hash)) {
-                            keep[n++] = s;
-                        } else {
-                            service_removed++;
+                    storage_service_meta_t *keep =
+                        malloc((row_count + 1) *
+                               sizeof(storage_service_meta_t));
+                    if (!keep) {
+                        errors++;
+                    } else {
+                        size_t n = 0;
+                        for (size_t i = 0; i < row_count; i++) {
+                            storage_service_meta_t s;
+                            if (parse_service_row(&rows[i], &s) != 0) continue;
+                            if (strlist_contains(&svc_refs, s.hash)) {
+                                keep[n++] = s;
+                            } else {
+                                service_removed++;
+                            }
                         }
-                    }
-                    if (service_removed > 0) {
-                        if (rewrite_services_file(services_path, keep, n) !=
-                            STORAGE_OK) {
-                            errors++;
-                            service_removed = 0;
+                        if (service_removed > 0) {
+                            if (rewrite_services_file(services_path, keep,
+                                                      n) != STORAGE_OK) {
+                                errors++;
+                                service_removed = 0;
+                            }
                         }
+                        free(keep);
                     }
-                    free(keep);
+                    free_tsv_rows(rows, row_count);
                 }
-                free_tsv_rows(rows, row_count);
+            } else {
+                errors++;
             }
         }
         strlist_free(&mount_refs);
         strlist_free(&svc_refs);
     }
+    close(rootfd);
 
     if (result) {
         result->history_removed = history_removed;
@@ -2216,5 +2627,5 @@ int storage_cleanup(const char *storage_dir, int raw_retention_days,
         result->service_meta_removed = service_removed;
         result->errors = errors;
     }
-    return STORAGE_OK;
+    return errors > 0 ? STORAGE_ERR_IO : STORAGE_OK;
 }

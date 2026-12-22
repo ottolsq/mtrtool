@@ -1,11 +1,15 @@
 #include "history.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include "i18n.h"
@@ -109,10 +113,14 @@ static int compute_bucket_layout(int64_t start, int64_t end, int bucket_seconds,
         bucket_seconds > 604800) {
         return STORAGE_ERR_INVALID;
     }
-    int64_t first = (start / bucket_seconds) * (int64_t)bucket_seconds;
-    int64_t last = (end / bucket_seconds) * (int64_t)bucket_seconds;
-    int64_t count = (last - first) / (int64_t)bucket_seconds + 1;
-    if (count <= 0 || count > 200000) return STORAGE_ERR_INVALID;
+    int64_t first_idx = start / (int64_t)bucket_seconds;
+    int64_t last_idx = end / (int64_t)bucket_seconds;
+    /* Compute the bucket count in unsigned arithmetic before adding one so
+       start=0,end=INT64_MAX,bucket=1 never overflows signed int64. */
+    uint64_t count = (uint64_t)(last_idx - first_idx) + 1u;
+    if (count == 0 || count > 200000u) return STORAGE_ERR_INVALID;
+    int64_t first = first_idx * (int64_t)bucket_seconds;
+    if (first < 0) return STORAGE_ERR_INVALID;
     *out_first = first;
     *out_count = (size_t)count;
     return STORAGE_OK;
@@ -421,7 +429,9 @@ static void csv_number(FILE *fp, double v) {
         fputs("--", fp);
         return;
     }
-    fprintf(fp, "%.10g", v);
+    char buf[64];
+    util_format_double_c(buf, sizeof(buf), "%.10g", v);
+    fputs(buf, fp);
 }
 
 static void csv_epoch_time(FILE *fp, int64_t epoch) {
@@ -620,6 +630,104 @@ static int collect_series_cb(const char *name, void *user) {
     char *copy = strdup(name);
     if (!copy) return STORAGE_ERR_NOMEM;
     list->items[list->count++] = copy;
+    return 0;
+}
+
+static int resolve_path_for_compare(const char *path, char *out,
+                                    size_t outsz) {
+    char tmp[PATH_MAX];
+    if (realpath(path, tmp) != NULL) {
+        int n = snprintf(out, outsz, "%s", tmp);
+        return n > 0 && (size_t)n < outsz ? 0 : -1;
+    }
+    char buf[STORAGE_PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(buf)) return -1;
+    memcpy(buf, path, len + 1);
+    char dir[STORAGE_PATH_MAX];
+    char base[STORAGE_PATH_MAX];
+    char *slash = strrchr(buf, '/');
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+        snprintf(base, sizeof(base), "%s", buf);
+    } else if (slash == buf) {
+        snprintf(dir, sizeof(dir), "/");
+        snprintf(base, sizeof(base), "%s", slash + 1);
+    } else {
+        *slash = '\0';
+        snprintf(dir, sizeof(dir), "%s", buf);
+        snprintf(base, sizeof(base), "%s", slash + 1);
+    }
+    if (base[0] == '\0') return -1;
+    char pdir[PATH_MAX];
+    if (realpath(dir, pdir) == NULL) {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) == NULL) return -1;
+        if (dir[0] == '/') {
+            snprintf(pdir, sizeof(pdir), "%.4090s", dir);
+        } else {
+            snprintf(pdir, sizeof(pdir), "%.2000s/%.2000s", cwd, dir);
+        }
+    }
+    int n = snprintf(out, outsz, "%.2040s/%.2040s", pdir, base);
+    return n > 0 && (size_t)n < outsz ? 0 : -1;
+}
+
+/*
+ * Return 1 when out_path aliases a history storage file (relative paths,
+ * symlinks and realpath resolution, plus existing hard links), 0 otherwise.
+ */
+static int export_out_aliases_history(const char *storage_dir,
+                                      const char *out_path) {
+    char hraw[STORAGE_PATH_MAX];
+    if (snprintf(hraw, sizeof(hraw), "%s/history", storage_dir) >=
+        (int)sizeof(hraw)) {
+        return 0;
+    }
+    char hres[PATH_MAX];
+    if (realpath(hraw, hres) == NULL) {
+        char rootres[PATH_MAX];
+        if (realpath(storage_dir, rootres) != NULL) {
+            if (snprintf(hres, sizeof(hres), "%s/history", rootres) >=
+                (int)sizeof(hres)) {
+                return 0;
+            }
+        } else {
+            snprintf(hres, sizeof(hres), "%s", hraw);
+        }
+    }
+    char ores[PATH_MAX];
+    if (resolve_path_for_compare(out_path, ores, sizeof(ores)) != 0) {
+        return 0;
+    }
+    size_t hlen = strlen(hres);
+    if (strcmp(ores, hres) == 0 ||
+        (strncmp(ores, hres, hlen) == 0 && ores[hlen] == '/')) {
+        return 1;
+    }
+    /* Existing hard link to a history file outside the history directory. */
+    struct stat ost;
+    if (stat(out_path, &ost) == 0 && S_ISREG(ost.st_mode)) {
+        DIR *dir = opendir(hraw);
+        if (dir) {
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL) {
+                if (ent->d_name[0] == '.') continue;
+                char p[STORAGE_PATH_MAX];
+                if (snprintf(p, sizeof(p), "%s/%s", hraw, ent->d_name) >=
+                    (int)sizeof(p)) {
+                    continue;
+                }
+                struct stat st;
+                if (lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                if (st.st_dev == ost.st_dev && st.st_ino == ost.st_ino) {
+                    closedir(dir);
+                    return 1;
+                }
+            }
+            closedir(dir);
+        }
+    }
     return 0;
 }
 
@@ -891,10 +999,33 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
         name[0] == '\0') {
         return -2;
     }
-    FILE *fp = fopen(out_path, "wb");
-    if (!fp) {
+    if (export_out_aliases_history(cfg->storage_dir, out_path)) {
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
+        return -1;
+    }
+    /* Write to a same-directory temporary file and atomically rename on
+       success so a read/write failure never truncates an existing output. */
+    char tmpl[STORAGE_PATH_MAX + 32];
+    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", out_path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmpl)) {
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
+                        strerror(ENAMETOOLONG));
+        return -1;
+    }
+    int tfd = mkstemp(tmpl);
+    if (tfd < 0) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
                         strerror(errno));
+        return -1;
+    }
+    (void)fchmod(tfd, 0644);
+    FILE *fp = fdopen(tfd, "wb");
+    if (!fp) {
+        int saved = errno;
+        close(tfd);
+        unlink(tmpl);
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
+                        strerror(saved));
         return -1;
     }
     csv_ctx_t csv;
@@ -927,8 +1058,17 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                             strerror(errno));
         }
-        unlink(out_path);
         rc = -1;
+    }
+    if (rc == 0) {
+        if (rename(tmpl, out_path) != 0) {
+            i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
+                            strerror(errno));
+            rc = -1;
+        }
+    }
+    if (rc != 0) {
+        unlink(tmpl);
     }
     if (rc == -2 && errbuf && errbuf_sz > 0) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.read",

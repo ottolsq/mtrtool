@@ -61,7 +61,7 @@ extern "C" {
 #define STORAGE_MOUNT_LABEL_MAX 128
 #define STORAGE_DEVICE_MAX 64
 #define STORAGE_FSTYPE_MAX 32
-#define STORAGE_SERVICE_PATH_MAX 256
+#define STORAGE_SERVICE_PATH_MAX 4096
 #define STORAGE_SERVICE_NAME_MAX 128
 #define STORAGE_DATE_LEN 9
 #define STORAGE_EVENT_MESSAGE_MAX 512
@@ -391,6 +391,18 @@ void storage_lock_init(storage_lock_t *lock);
  * STORAGE_ERR_LOCKED when another process holds it, or STORAGE_ERR_IO. */
 int storage_lock_acquire(const char *storage_dir, storage_lock_t *lock);
 void storage_lock_release(storage_lock_t *lock);
+
+/*
+ * Serialize report generation/sending/state updates across the daemon and
+ * manual `mtrtool report --send` via a separate <dir>/report.lock (the daemon
+ * keeps <dir>/lock exclusively for its lifetime, so reports need their own
+ * lock). wait_ms == 0 tries once (LOCKED returned when busy); wait_ms > 0
+ * retries up to wait_ms milliseconds; wait_ms < 0 blocks until acquired.
+ * Uses the same storage_lock_t type and must be released with
+ * storage_lock_release().
+ */
+int storage_report_lock_acquire(const char *storage_dir, int wait_ms,
+                                storage_lock_t *lock);
 
 /* ---------------- retention cleanup ---------------- */
 

@@ -226,6 +226,7 @@ typedef struct {
     double cur_use_pct;
     history_stat_t peak_use_pct;
     history_stat_t prev_peak_use_pct;
+    int compare_ok;
 } mount_entry_t;
 
 typedef struct {
@@ -241,6 +242,11 @@ typedef struct {
 typedef struct {
     int64_t cur_start;
     int64_t prev_start;
+    int64_t prev_end;
+    int64_t cur_first;
+    int64_t cur_last;
+    int64_t prev_first;
+    int64_t prev_last;
     int has_current;
     int64_t current_epoch;
     int last_stale;
@@ -255,6 +261,24 @@ static int mount_scan2_cb(const storage_mount_record_t *rec, void *user) {
     mount_scan_ctx_t *ctx = (mount_scan_ctx_t *)user;
     int stale = (rec->flags & STORAGE_MOUNT_FLAG_STALE) ? 1 : 0;
     double pct = stale ? NAN : rec->use_pct;
+    if (isfinite(pct)) {
+        if (rec->epoch >= ctx->cur_start) {
+            if (ctx->cur_peak.count == 0 || rec->epoch < ctx->cur_first) {
+                ctx->cur_first = rec->epoch;
+            }
+            if (ctx->cur_peak.count == 0 || rec->epoch > ctx->cur_last) {
+                ctx->cur_last = rec->epoch;
+            }
+        } else if (rec->epoch >= ctx->prev_start &&
+                   rec->epoch <= ctx->prev_end) {
+            if (ctx->prev_peak.count == 0 || rec->epoch < ctx->prev_first) {
+                ctx->prev_first = rec->epoch;
+            }
+            if (ctx->prev_peak.count == 0 || rec->epoch > ctx->prev_last) {
+                ctx->prev_last = rec->epoch;
+            }
+        }
+    }
     if (rec->epoch < ctx->cur_start) {
         if (rec->epoch >= ctx->prev_start) {
             history_stat_add(&ctx->prev_peak, pct);
@@ -527,6 +551,7 @@ int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
             scan.cur_start = effective_start;
             scan.prev_start = effective_start - window_seconds;
             if (scan.prev_start < 0) scan.prev_start = 0;
+            scan.prev_end = effective_start;
             history_stat_init(&scan.cur_peak);
             history_stat_init(&scan.prev_peak);
             rc = storage_read_mount_range(cfg->storage_dir,
@@ -575,6 +600,16 @@ int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
             me->cur_use_pct = scan.cur_use_pct;
             me->peak_use_pct = scan.cur_peak;
             me->prev_peak_use_pct = scan.prev_peak;
+            int64_t tol = (int64_t)raw_interval * 2;
+            int cur_cov = scan.cur_peak.count > 0 &&
+                          scan.cur_first <= effective_start + tol &&
+                          scan.cur_last >= now_epoch - tol;
+            int prev_cov = scan.prev_peak.count > 0 &&
+                           scan.prev_start >= 0 &&
+                           scan.prev_first <= scan.prev_start + tol &&
+                           scan.prev_last >= scan.prev_end - tol;
+            me->compare_ok =
+                (!m.data_less_than_window && cur_cov && prev_cov) ? 1 : 0;
             mounts.count++;
         }
     }
@@ -778,7 +813,7 @@ int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
             const char *stale_str =
                 me->last_stale ? i18n_get_for(lang, "report.mount_stale") : "";
             char delta_str[64];
-            if (me->prev_peak_use_pct.count > 0 &&
+            if (me->compare_ok && me->prev_peak_use_pct.count > 0 &&
                 me->peak_use_pct.count > 0) {
                 double delta = me->peak_use_pct.max -
                                me->prev_peak_use_pct.max;
@@ -937,7 +972,12 @@ int report_should_attempt(const storage_state_t *state, int64_t now_epoch,
         memcpy(today_date, today, 16);
     }
     if (today[0] == '\0') return 0;
-    if (strcmp(state->last_report_date, today) == 0) return 0;
+    /* Non-decreasing high-water mark: suppress today and any earlier date
+       (e.g. after a clock rollback) once a report has been sent. */
+    if (state->last_report_date[0] != '\0' &&
+        strcmp(today, state->last_report_date) <= 0) {
+        return 0;
+    }
     int hh = 0, mm = 0;
     if (util_local_hms(now_epoch, &hh, &mm, NULL) != 0) return 0;
     if (strcmp(state->pending_report_date, today) == 0) {
@@ -1031,13 +1071,61 @@ static void report_event(const config_t *cfg, i18n_lang_t lang,
                                i18n_get_for(lang, message_key), &extra);
 }
 
-int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
-                   storage_state_t *state, int manual,
-                   report_attempt_result_t *res) {
-    (void)manual;
-    if (!cfg || !state || !res || now_epoch < 0) {
-        return MTRTOOL_ERR_INVALID_ARG;
+static void report_state_save_error_event(const config_t *cfg,
+                                          i18n_lang_t lang,
+                                          int64_t now_epoch,
+                                          const char *detail) {
+    if (!cfg->storage_enabled) return;
+    storage_event_extra_t extra;
+    memset(&extra, 0, sizeof(extra));
+    extra.has_reason = 1;
+    extra.reason = detail ? detail : "";
+    (void)storage_event_append(cfg->storage_dir, now_epoch, "storage_error",
+                               "error",
+                               i18n_get_for(lang, "event.storage_error"),
+                               &extra);
+}
+
+static void report_state_mark_sent(storage_state_t *state,
+                                   const char *today_date) {
+    /* Never move the sent-date watermark backwards. */
+    if (state->last_report_date[0] == '\0' ||
+        strcmp(today_date, state->last_report_date) > 0) {
+        snprintf(state->last_report_date, sizeof(state->last_report_date),
+                 "%s", today_date);
     }
+    state->pending_report_date[0] = '\0';
+    state->report_fail_count = 0;
+    state->report_last_attempt_epoch = 0;
+}
+
+static void report_state_mark_failed(storage_state_t *state,
+                                     const char *today_date,
+                                     int64_t now_epoch) {
+    if (strcmp(state->pending_report_date, today_date) != 0) {
+        state->report_fail_count = 0;
+    }
+    snprintf(state->pending_report_date, sizeof(state->pending_report_date),
+             "%s", today_date);
+    if (state->report_fail_count < 1000000) state->report_fail_count++;
+    state->report_last_attempt_epoch = now_epoch;
+}
+
+/* Save state and record an explicit storage_error event on failure. */
+static int report_save_state_checked(const config_t *cfg, i18n_lang_t lang,
+                                     int64_t now_epoch,
+                                     const storage_state_t *state,
+                                     char *detail, size_t detail_sz) {
+    int rc = storage_state_save(cfg->storage_dir, state);
+    if (rc != STORAGE_OK) {
+        snprintf(detail, detail_sz, "%s", storage_strerror(rc));
+        report_state_save_error_event(cfg, lang, now_epoch, detail);
+    }
+    return rc;
+}
+
+static void report_fill_result_common(report_attempt_result_t *res,
+                                      int64_t now_epoch) {
     memset(res, 0, sizeof(*res));
     res->now_epoch = now_epoch;
     res->window_end = now_epoch;
@@ -1045,7 +1133,20 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
     if (res->window_start < 0) res->window_start = 0;
     format_today_date(now_epoch, res->today_date);
     res->attempted = 1;
+}
 
+/*
+ * Core attempt logic; caller must hold report.lock and pass fresh state.
+ * use_async starts the Feishu send asynchronously (in_flight=1) and leaves
+ * state update/event emission for report_async_poll().
+ */
+static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
+                             int64_t now_epoch, storage_state_t *state,
+                             int manual, int use_async,
+                             report_attempt_result_t *res,
+                             report_async_t *ctx) {
+    (void)manual;
+    report_fill_result_common(res, now_epoch);
     char *text = NULL;
     int rc = report_generate(cfg, lang, now_epoch,
                              REPORT_DEFAULT_WINDOW_SECONDS, &text, &res->meta);
@@ -1053,16 +1154,11 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         snprintf(res->error, sizeof(res->error), "%s", storage_strerror(rc));
         report_event(cfg, lang, now_epoch, "report_failed", "error",
                      "event.report_failed", res->error);
-        if (cfg->storage_enabled) {
-            if (strcmp(state->pending_report_date, res->today_date) != 0) {
-                state->report_fail_count = 0;
-            }
-            snprintf(state->pending_report_date,
-                     sizeof(state->pending_report_date), "%s",
-                     res->today_date);
-            state->report_fail_count++;
-            state->report_last_attempt_epoch = now_epoch;
-            (void)storage_state_save(cfg->storage_dir, state);
+        report_state_mark_failed(state, res->today_date, now_epoch);
+        char detail[64];
+        if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
+                                      sizeof(detail)) != STORAGE_OK) {
+            res->state_save_failed = 1;
         }
         free(text);
         return rc != STORAGE_OK ? rc : STORAGE_ERR_IO;
@@ -1070,14 +1166,10 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
     res->window_start = res->meta.window_start;
     res->window_end = res->meta.window_end;
     if (!res->meta.has_data) {
+        /* No data: skip without marking the date as sent so a restart/later
+           catch-up can still send once data exists. */
         report_event(cfg, lang, now_epoch, "report_skipped", "info",
                      "event.report_skipped", NULL);
-        snprintf(state->last_report_date, sizeof(state->last_report_date),
-                 "%s", res->today_date);
-        state->pending_report_date[0] = '\0';
-        state->report_fail_count = 0;
-        state->report_last_attempt_epoch = 0;
-        (void)storage_state_save(cfg->storage_dir, state);
         res->no_data = 1;
         free(text);
         return STORAGE_OK;
@@ -1092,14 +1184,12 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         snprintf(res->error, sizeof(res->error), "%s", arch_err);
         report_event(cfg, lang, now_epoch, "report_failed", "error",
                      "event.report_failed", res->error);
-        if (strcmp(state->pending_report_date, res->today_date) != 0) {
-            state->report_fail_count = 0;
+        report_state_mark_failed(state, res->today_date, now_epoch);
+        char detail[64];
+        if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
+                                      sizeof(detail)) != STORAGE_OK) {
+            res->state_save_failed = 1;
         }
-        snprintf(state->pending_report_date,
-                 sizeof(state->pending_report_date), "%s", res->today_date);
-        state->report_fail_count++;
-        state->report_last_attempt_epoch = now_epoch;
-        (void)storage_state_save(cfg->storage_dir, state);
         free(text);
         return STORAGE_OK;
     }
@@ -1107,18 +1197,52 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
 
     char send_err[CONFIG_STR_MAX];
     send_err[0] = '\0';
+    if (use_async) {
+        int src = feishu_send_text_async(cfg, text, send_err,
+                                         sizeof(send_err));
+        free(text);
+        if (src == MTRTOOL_OK) {
+            res->in_flight = 1;
+            if (ctx) {
+                ctx->state = *state;
+                ctx->now_epoch = now_epoch;
+                snprintf(ctx->today_date, sizeof(ctx->today_date), "%s",
+                         res->today_date);
+                snprintf(ctx->archive_path, sizeof(ctx->archive_path), "%s",
+                         res->archive_path);
+            }
+            return STORAGE_OK;
+        }
+        res->sent = 0;
+        snprintf(res->error, sizeof(res->error), "%s",
+                 send_err[0] ? send_err
+                             : mtrtool_status_str((mtrtool_status_t)src));
+        report_event(cfg, lang, now_epoch, "report_failed", "error",
+                     "event.report_failed", res->error);
+        report_state_mark_failed(state, res->today_date, now_epoch);
+        char detail[64];
+        if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
+                                      sizeof(detail)) != STORAGE_OK) {
+            res->state_save_failed = 1;
+        }
+        return STORAGE_OK;
+    }
+
     int src = feishu_send_text(cfg, text, send_err, sizeof(send_err));
     free(text);
     if (src == MTRTOOL_OK) {
         res->sent = 1;
         report_event(cfg, lang, now_epoch, "report_sent", "info",
                      "event.report_sent", NULL);
-        snprintf(state->last_report_date, sizeof(state->last_report_date),
-                 "%s", res->today_date);
-        state->pending_report_date[0] = '\0';
-        state->report_fail_count = 0;
-        state->report_last_attempt_epoch = 0;
-        (void)storage_state_save(cfg->storage_dir, state);
+        report_state_mark_sent(state, res->today_date);
+        char detail[64];
+        if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
+                                      sizeof(detail)) != STORAGE_OK) {
+            /* Delivered but state did not persist: report explicitly and do
+               not silently treat it as a clean success. */
+            res->state_save_failed = 1;
+            snprintf(res->error, sizeof(res->error), "%s", detail);
+        }
         return STORAGE_OK;
     }
     res->sent = 0;
@@ -1126,15 +1250,202 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
              send_err[0] ? send_err : mtrtool_status_str((mtrtool_status_t)src));
     report_event(cfg, lang, now_epoch, "report_failed", "error",
                  "event.report_failed", res->error);
-    if (strcmp(state->pending_report_date, res->today_date) != 0) {
-        state->report_fail_count = 0;
+    report_state_mark_failed(state, res->today_date, now_epoch);
+    char detail[64];
+    if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
+                                  sizeof(detail)) != STORAGE_OK) {
+        res->state_save_failed = 1;
     }
-    snprintf(state->pending_report_date, sizeof(state->pending_report_date),
-             "%s", res->today_date);
-    state->report_fail_count++;
-    state->report_last_attempt_epoch = now_epoch;
-    (void)storage_state_save(cfg->storage_dir, state);
     return STORAGE_OK;
+}
+
+void report_async_init(report_async_t *ctx) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    storage_lock_init(&ctx->lock);
+}
+
+int report_async_begin(const config_t *cfg, i18n_lang_t lang,
+                       int64_t now_epoch, int daily_hour, int daily_min,
+                       int retry_interval_seconds, int max_attempts,
+                       int manual, report_async_t *ctx,
+                       report_attempt_result_t *res) {
+    if (!cfg || !ctx || !res || now_epoch < 0) return STORAGE_ERR_INVALID;
+    memset(res, 0, sizeof(*res));
+    if (ctx->in_flight || ctx->state_retry) return 0;
+    if (feishu_has_async()) return 0; /* an alert send is in flight */
+    int lrc = storage_report_lock_acquire(cfg->storage_dir, 0, &ctx->lock);
+    if (lrc == STORAGE_ERR_LOCKED) return 0;
+    if (lrc != STORAGE_OK) return lrc;
+    ctx->lock_held = 1;
+    storage_state_t fresh;
+    storage_state_init(&fresh);
+    int loadrc = storage_state_load(cfg->storage_dir, &fresh);
+    if (loadrc != STORAGE_OK) {
+        storage_state_init(&fresh);
+        report_state_save_error_event(cfg, lang, now_epoch,
+                                      "state load: failed");
+    }
+    if (!manual) {
+        char today[16];
+        int is_retry = 0;
+        if (!report_should_attempt(&fresh, now_epoch, daily_hour, daily_min,
+                                   retry_interval_seconds, max_attempts,
+                                   today, &is_retry)) {
+            storage_lock_release(&ctx->lock);
+            ctx->lock_held = 0;
+            return 0;
+        }
+    }
+    int rc = report_core_begin(cfg, lang, now_epoch, &fresh, manual, 1, res,
+                               ctx);
+    if (rc != STORAGE_OK || !res->in_flight) {
+        storage_lock_release(&ctx->lock);
+        ctx->lock_held = 0;
+        return rc;
+    }
+    ctx->in_flight = 1;
+    ctx->last_state_error_epoch = 0;
+    return STORAGE_OK;
+}
+
+int report_async_poll(const config_t *cfg, i18n_lang_t lang,
+                      int64_t now_epoch, report_async_t *ctx,
+                      report_attempt_result_t *res) {
+    if (!cfg || !ctx || !res || !ctx->in_flight) return 0;
+    if (feishu_has_async()) {
+        if (!feishu_poll_async()) return 0;
+    }
+    report_fill_result_common(res, now_epoch);
+    res->archived = 1;
+    snprintf(res->today_date, sizeof(res->today_date), "%s",
+             ctx->today_date);
+    snprintf(res->archive_path, sizeof(res->archive_path), "%s",
+             ctx->archive_path);
+    if (feishu_async_state() == FEISHU_ASYNC_SUCCESS) {
+        res->sent = 1;
+        report_event(cfg, lang, now_epoch, "report_sent", "info",
+                     "event.report_sent", NULL);
+        report_state_mark_sent(&ctx->state, ctx->today_date);
+        ctx->in_flight = 0;
+        int sav = storage_state_save(cfg->storage_dir, &ctx->state);
+        if (sav == STORAGE_OK) {
+            ctx->state_retry = 0;
+            if (ctx->lock_held) {
+                storage_lock_release(&ctx->lock);
+                ctx->lock_held = 0;
+            }
+            return 1;
+        }
+        res->state_save_failed = 1;
+        snprintf(res->error, sizeof(res->error), "%s", storage_strerror(sav));
+        report_state_save_error_event(cfg, lang, now_epoch, res->error);
+        ctx->state_retry = 1;
+        ctx->last_state_error_epoch = now_epoch;
+        return 1;
+    }
+    const char *reason = feishu_async_message();
+    res->sent = 0;
+    snprintf(res->error, sizeof(res->error), "%s",
+             reason && reason[0] ? reason
+                                 : mtrtool_status_str(MTRTOOL_ERR_IO));
+    report_event(cfg, lang, now_epoch, "report_failed", "error",
+                 "event.report_failed", res->error);
+    report_state_mark_failed(&ctx->state, ctx->today_date, now_epoch);
+    ctx->in_flight = 0;
+    char detail[64];
+    if (report_save_state_checked(cfg, lang, now_epoch, &ctx->state, detail,
+                                  sizeof(detail)) != STORAGE_OK) {
+        res->state_save_failed = 1;
+    }
+    ctx->state_retry = 0;
+    if (ctx->lock_held) {
+        storage_lock_release(&ctx->lock);
+        ctx->lock_held = 0;
+    }
+    return 1;
+}
+
+int report_async_retry_state(const config_t *cfg, i18n_lang_t lang,
+                             int64_t now_epoch, report_async_t *ctx,
+                             report_attempt_result_t *res) {
+    if (!cfg || !ctx || !res || !ctx->state_retry) return 0;
+    report_fill_result_common(res, now_epoch);
+    res->attempted = 1;
+    res->archived = 1;
+    res->sent = 1;
+    snprintf(res->today_date, sizeof(res->today_date), "%s",
+             ctx->today_date);
+    snprintf(res->archive_path, sizeof(res->archive_path), "%s",
+             ctx->archive_path);
+    int sav = storage_state_save(cfg->storage_dir, &ctx->state);
+    if (sav == STORAGE_OK) {
+        ctx->state_retry = 0;
+        if (ctx->lock_held) {
+            storage_lock_release(&ctx->lock);
+            ctx->lock_held = 0;
+        }
+        return 1;
+    }
+    res->state_save_failed = 1;
+    if (ctx->last_state_error_epoch == 0 ||
+        now_epoch - ctx->last_state_error_epoch >= 60) {
+        ctx->last_state_error_epoch = now_epoch;
+        snprintf(res->error, sizeof(res->error), "%s", storage_strerror(sav));
+        report_state_save_error_event(cfg, lang, now_epoch, res->error);
+    }
+    return 0;
+}
+
+void report_async_cancel(const config_t *cfg, i18n_lang_t lang,
+                         report_async_t *ctx) {
+    if (!ctx) return;
+    if (ctx->in_flight) {
+        feishu_cancel_async();
+        if (cfg) {
+            report_event(cfg, lang, ctx->now_epoch, "report_failed", "error",
+                         "event.report_failed", "canceled");
+            report_state_mark_failed(&ctx->state, ctx->today_date,
+                                     ctx->now_epoch);
+            (void)storage_state_save(cfg->storage_dir, &ctx->state);
+        }
+        ctx->in_flight = 0;
+        ctx->state_retry = 0;
+    } else if (ctx->state_retry) {
+        if (cfg) (void)storage_state_save(cfg->storage_dir, &ctx->state);
+        ctx->state_retry = 0;
+    }
+    if (ctx->lock_held) {
+        storage_lock_release(&ctx->lock);
+        ctx->lock_held = 0;
+    }
+}
+
+int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
+                   storage_state_t *state, int manual,
+                   report_attempt_result_t *res) {
+    if (!cfg || !state || !res || now_epoch < 0) {
+        return MTRTOOL_ERR_INVALID_ARG;
+    }
+    /* Serialize all report sends (daemon or manual) and reload fresh state
+       under the same lock so concurrent processes cannot lose updates or
+       resend the same day. */
+    storage_lock_t lock;
+    int lrc = storage_report_lock_acquire(cfg->storage_dir, 5000, &lock);
+    if (lrc != STORAGE_OK) return lrc;
+    storage_state_t fresh;
+    storage_state_init(&fresh);
+    int loadrc = storage_state_load(cfg->storage_dir, &fresh);
+    if (loadrc != STORAGE_OK) {
+        storage_state_init(&fresh);
+        report_state_save_error_event(cfg, lang, now_epoch,
+                                      "state load: failed");
+    }
+    int rc = report_core_begin(cfg, lang, now_epoch, &fresh, manual, 0, res,
+                               NULL);
+    *state = fresh;
+    storage_lock_release(&lock);
+    return rc;
 }
 
 int report_cli_run(const config_t *cfg, int send) {
@@ -1185,17 +1496,16 @@ int report_cli_run(const config_t *cfg, int send) {
         return 1;
     }
     storage_state_t state;
-    int lrc = storage_state_load(cfg->storage_dir, &state);
-    if (lrc != STORAGE_OK) {
-        char msg[768];
-        i18n_format_for(lang, msg, sizeof(msg), "report.err.storage_init",
-                        storage_strerror(lrc));
-        fputs(msg, stderr);
-        return 1;
-    }
+    storage_state_init(&state);
     report_attempt_result_t res;
     int rc = report_attempt(cfg, lang, now, &state, 1, &res);
     if (rc != STORAGE_OK) {
+        if (rc == STORAGE_ERR_LOCKED) {
+            char msg[512];
+            i18n_format_for(lang, msg, sizeof(msg), "report.err.locked");
+            fputs(msg, stderr);
+            return 1;
+        }
         char msg[768];
         i18n_format_for(lang, msg, sizeof(msg), "report.failed",
                         storage_strerror(rc));
@@ -1205,6 +1515,13 @@ int report_cli_run(const config_t *cfg, int send) {
     if (res.no_data) {
         char msg[512];
         i18n_format_for(lang, msg, sizeof(msg), "report.err.no_data");
+        fputs(msg, stderr);
+        return 1;
+    }
+    if (res.state_save_failed) {
+        char msg[1024];
+        i18n_format_for(lang, msg, sizeof(msg), "report.err.state_save",
+                        res.error);
         fputs(msg, stderr);
         return 1;
     }
