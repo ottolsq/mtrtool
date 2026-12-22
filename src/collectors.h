@@ -128,6 +128,7 @@ int collectors_ctx_service_path(const collectors_ctx_t *ctx, uint64_t path_hash,
 typedef struct {
     metrics_service_t svc;
     double sample_time;
+    int64_t wall_epoch;
 } collectors_service_sample_t;
 
 typedef int (*collectors_service_iter_fn)(const collectors_service_sample_t *sample,
@@ -140,6 +141,16 @@ typedef int (*collectors_service_iter_fn)(const collectors_service_sample_t *sam
  */
 int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
                                     collectors_service_iter_fn cb, void *user);
+
+/*
+ * Configure the wall-clock epoch used for sample publication timestamps.
+ * injected=0 uses time(NULL) at the exact collection/publication moment;
+ * injected=1 maps monotonic timestamps as base_epoch + (mono - base_mono)
+ * (truncated to whole seconds) for deterministic tests and daemon clock
+ * injection. Must be called before the first collection.
+ */
+void collectors_ctx_set_wall_clock(collectors_ctx_t *ctx, int injected,
+                                   int64_t base_epoch, double base_mono);
 
 /* Current CLOCK_MONOTONIC time in seconds. */
 double collectors_monotonic_now(void);

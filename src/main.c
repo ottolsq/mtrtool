@@ -223,7 +223,7 @@ static int validate_export_name(const char *type, const char *name,
             return -1;
         }
     } else {
-        if (strlen(name) > 1024) {
+        if (strlen(name) >= STORAGE_SERVICE_PATH_MAX) {
             i18n_format(errbuf, errbuf_sz, "export.err.invalid_name", name);
             fputs(errbuf, stderr);
             return -1;
@@ -525,8 +525,8 @@ int main(int argc, char **argv) {
         int erc = history_export_run(&cfg, export_start, export_end, type_str,
                                      name_str, out_str, &rows, &stats, ex_err,
                                      sizeof(ex_err));
-        if (erc == 0) {
-            if (rows == 0) {
+        if (erc == 0 || erc == HISTORY_EXPORT_NO_DATA) {
+            if (erc == HISTORY_EXPORT_NO_DATA) {
                 fputs(i18n_get("export.no_data"), stderr);
             }
             if (stats.files_corrupt > 0) {
@@ -536,9 +536,7 @@ int main(int argc, char **argv) {
                 fputs(msg, stderr);
             }
             config_free(&cfg);
-            /* No data is an explicit non-zero outcome (header-only CSV still
-               written for inspection). */
-            return rows == 0 ? 1 : 0;
+            return erc == HISTORY_EXPORT_NO_DATA ? 1 : 0;
         }
         if (ex_err[0] != '\0') {
             fputs(ex_err, stderr);

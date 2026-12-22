@@ -673,9 +673,60 @@ static int resolve_path_for_compare(const char *path, char *out,
     return n > 0 && (size_t)n < outsz ? 0 : -1;
 }
 
+/* Resolve only the parent directory (never the final directory entry), so a
+ * symlink entry itself can be compared without following it. */
+static int resolve_entry_for_compare(const char *path, char *out,
+                                     size_t outsz) {
+    char buf[STORAGE_PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(buf)) return -1;
+    memcpy(buf, path, len + 1);
+    while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
+    char dir[STORAGE_PATH_MAX];
+    char base[STORAGE_PATH_MAX];
+    char *slash = strrchr(buf, '/');
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+        snprintf(base, sizeof(base), "%.4090s", buf);
+    } else if (slash == buf) {
+        snprintf(dir, sizeof(dir), "/");
+        snprintf(base, sizeof(base), "%.4090s", slash + 1);
+    } else {
+        *slash = '\0';
+        snprintf(dir, sizeof(dir), "%.4090s", buf);
+        snprintf(base, sizeof(base), "%.4090s", slash + 1);
+    }
+    if (base[0] == '\0') return -1;
+    char pdir[PATH_MAX];
+    if (realpath(dir, pdir) == NULL) {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd)) == NULL) return -1;
+        if (dir[0] == '/') {
+            snprintf(pdir, sizeof(pdir), "%.4090s", dir);
+        } else {
+            snprintf(pdir, sizeof(pdir), "%.2000s/%.2000s", cwd, dir);
+        }
+    }
+    int n = snprintf(out, outsz, "%.2040s/%.2040s", pdir, base);
+    return n > 0 && (size_t)n < outsz ? 0 : -1;
+}
+
+static int path_same_or_under(const char *path, const char *dir) {
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') dlen--;
+    if (strlen(path) < dlen) return 0;
+    if (strncmp(path, dir, dlen) != 0) return 0;
+    return path[dlen] == '\0' || path[dlen] == '/';
+}
+
 /*
  * Return 1 when out_path aliases a history storage file (relative paths,
  * symlinks and realpath resolution, plus existing hard links), 0 otherwise.
+ * Both the directory entry (resolved parent + original basename, including a
+ * symlink entry itself) and the dereferenced target are compared against the
+ * history directory, and every history entry's resolved target/inode is
+ * checked so a history file that is itself a symlink to an external binary is
+ * protected too.
  */
 static int export_out_aliases_history(const char *storage_dir,
                                       const char *out_path) {
@@ -697,36 +748,52 @@ static int export_out_aliases_history(const char *storage_dir,
         }
     }
     char ores[PATH_MAX];
-    if (resolve_path_for_compare(out_path, ores, sizeof(ores)) != 0) {
-        return 0;
-    }
-    size_t hlen = strlen(hres);
-    if (strcmp(ores, hres) == 0 ||
-        (strncmp(ores, hres, hlen) == 0 && ores[hlen] == '/')) {
+    int have_target = resolve_path_for_compare(out_path, ores,
+                                               sizeof(ores)) == 0;
+    char oentry[PATH_MAX];
+    int have_entry = resolve_entry_for_compare(out_path, oentry,
+                                               sizeof(oentry)) == 0;
+    if ((have_target && path_same_or_under(ores, hres)) ||
+        (have_entry && path_same_or_under(oentry, hres))) {
         return 1;
     }
-    /* Existing hard link to a history file outside the history directory. */
+    /* Existing hard link or symlink target matching any history entry. */
     struct stat ost;
-    if (stat(out_path, &ost) == 0 && S_ISREG(ost.st_mode)) {
-        DIR *dir = opendir(hraw);
-        if (dir) {
-            struct dirent *ent;
-            while ((ent = readdir(dir)) != NULL) {
-                if (ent->d_name[0] == '.') continue;
-                char p[STORAGE_PATH_MAX];
-                if (snprintf(p, sizeof(p), "%s/%s", hraw, ent->d_name) >=
-                    (int)sizeof(p)) {
-                    continue;
+    int have_out_stat = stat(out_path, &ost) == 0;
+    DIR *dir = opendir(hraw);
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 ||
+                strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+            char p[STORAGE_PATH_MAX];
+            int pn = snprintf(p, sizeof(p), "%s/%s", hraw, ent->d_name);
+            if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
+            char eres[PATH_MAX];
+            if (realpath(p, eres) != NULL) {
+                if ((have_target && strcmp(eres, ores) == 0) ||
+                    (have_entry && strcmp(eres, oentry) == 0)) {
+                    closedir(dir);
+                    return 1;
                 }
-                struct stat st;
-                if (lstat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-                if (st.st_dev == ost.st_dev && st.st_ino == ost.st_ino) {
+                if (have_entry && path_same_or_under(oentry, eres) &&
+                    strcmp(oentry, eres) == 0) {
                     closedir(dir);
                     return 1;
                 }
             }
-            closedir(dir);
+            if (have_out_stat) {
+                struct stat est;
+                if (stat(p, &est) == 0 &&
+                    est.st_dev == ost.st_dev && est.st_ino == ost.st_ino) {
+                    closedir(dir);
+                    return 1;
+                }
+            }
         }
+        closedir(dir);
     }
     return 0;
 }
@@ -1018,7 +1085,8 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
                         strerror(errno));
         return -1;
     }
-    (void)fchmod(tfd, 0644);
+    /* Keep the temporary/output file private (0600): never widen permissions
+       or bypass umask when committing the result. */
     FILE *fp = fdopen(tfd, "wb");
     if (!fp) {
         int saved = errno;
@@ -1060,14 +1128,18 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
         }
         rc = -1;
     }
-    if (rc == 0) {
+    if (rc == 0 && csv.rows == 0) {
+        /* No data must not create or touch the destination file. */
+        unlink(tmpl);
+        rc = HISTORY_EXPORT_NO_DATA;
+    } else if (rc == 0) {
         if (rename(tmpl, out_path) != 0) {
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                             strerror(errno));
             rc = -1;
         }
     }
-    if (rc != 0) {
+    if (rc != 0 && rc != HISTORY_EXPORT_NO_DATA) {
         unlink(tmpl);
     }
     if (rc == -2 && errbuf && errbuf_sz > 0) {

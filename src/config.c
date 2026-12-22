@@ -359,6 +359,20 @@ static int set_bool_field(const char *val, int *dst, const char *path, int linen
     return 0;
 }
 
+static int set_bool_field_localized(const char *val, int *dst,
+                                    const char *path, int lineno,
+                                    const char *key, char *errbuf,
+                                    size_t errbuf_sz) {
+    int parsed = 0;
+    if (parse_bool(val, &parsed) != 0) {
+        i18n_format(errbuf, errbuf_sz, "config.err.bool_value", path, lineno,
+                    key, val);
+        return -1;
+    }
+    *dst = parsed;
+    return 0;
+}
+
 static int set_double_field(const char *val, double *dst, const char *path,
                             int lineno, const char *key,
                             char *errbuf, size_t errbuf_sz) {
@@ -529,8 +543,8 @@ static int apply_value(section_id_t sec, const char *key, const char *val,
 
     case SEC_STORAGE:
         if (strcmp(key, "enabled") == 0) {
-            return set_bool_field(val, &cfg->storage_enabled, path, lineno,
-                                  key, errbuf, errbuf_sz);
+            return set_bool_field_localized(val, &cfg->storage_enabled, path,
+                                            lineno, key, errbuf, errbuf_sz);
         }
         if (strcmp(key, "dir") == 0) {
             if (val[0] != '/' || val[0] == '\0') {
@@ -566,8 +580,8 @@ static int apply_value(section_id_t sec, const char *key, const char *val,
 
     case SEC_REPORT:
         if (strcmp(key, "enabled") == 0) {
-            return set_bool_field(val, &cfg->report_enabled, path, lineno,
-                                  key, errbuf, errbuf_sz);
+            return set_bool_field_localized(val, &cfg->report_enabled, path,
+                                            lineno, key, errbuf, errbuf_sz);
         }
         if (strcmp(key, "daily_time") == 0) {
             if (config_parse_hhmm(val, NULL, NULL) != 0) {

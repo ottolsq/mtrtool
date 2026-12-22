@@ -1445,14 +1445,8 @@ static int parse_tsv_line(const char *line, tsv_fields_t *out) {
     return 0;
 }
 
-static int load_tsv(const char *path, tsv_fields_t **out_rows, size_t *out_count) {
-    *out_rows = NULL;
-    *out_count = 0;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        if (errno == ENOENT) return STORAGE_OK;
-        return STORAGE_ERR_IO;
-    }
+static int load_tsv_stream(FILE *fp, tsv_fields_t **out_rows,
+                           size_t *out_count) {
     char *line = NULL;
     size_t cap = 0;
     ssize_t nread;
@@ -1484,7 +1478,6 @@ static int load_tsv(const char *path, tsv_fields_t **out_rows, size_t *out_count
     }
     if (ferror(fp) && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
     free(line);
-    fclose(fp);
     if (rc != STORAGE_OK) {
         for (size_t i = 0; i < count; i++) tsv_fields_free(&rows[i]);
         free(rows);
@@ -1493,6 +1486,47 @@ static int load_tsv(const char *path, tsv_fields_t **out_rows, size_t *out_count
     *out_rows = rows;
     *out_count = count;
     return STORAGE_OK;
+}
+
+static int load_tsv(const char *path, tsv_fields_t **out_rows,
+                    size_t *out_count) {
+    *out_rows = NULL;
+    *out_count = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (errno == ENOENT) return STORAGE_OK;
+        return STORAGE_ERR_IO;
+    }
+    int rc = load_tsv_stream(fp, out_rows, out_count);
+    fclose(fp);
+    return rc;
+}
+
+/* Read a TSV file relative to an already validated directory fd without
+ * following a final symlink. A missing file yields an empty table. */
+static int load_tsv_at(int dirfd, const char *name, tsv_fields_t **out_rows,
+                       size_t *out_count) {
+    *out_rows = NULL;
+    *out_count = 0;
+    int fd = openat(dirfd, name,
+                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) return STORAGE_OK;
+        return STORAGE_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    int rc = load_tsv_stream(fp, out_rows, out_count);
+    fclose(fp);
+    return rc;
 }
 
 static void free_tsv_rows(tsv_fields_t *rows, size_t count) {
@@ -1539,6 +1573,41 @@ static int write_atomic_text(const char *path, const char *content,
                 return STORAGE_ERR_IO;
             }
         }
+    }
+    return STORAGE_OK;
+}
+
+/* Atomic create/write/fsync/rename relative to an already validated
+ * directory fd; never follows a final symlink in either temp or target. */
+static int write_atomic_text_at(int dirfd, const char *name,
+                                const char *content, size_t len) {
+    static unsigned long seq = 0;
+    char tmp[256];
+    int n = snprintf(tmp, sizeof(tmp), ".tmp-%s-%ld-%lu", name,
+                     (long)getpid(), ++seq);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return STORAGE_ERR_INVALID;
+    int fd = openat(dirfd, tmp,
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                    0600);
+    if (fd < 0) return STORAGE_ERR_IO;
+    int rc = STORAGE_OK;
+    if (write_all_fd(fd, (const uint8_t *)content, len) != 0) {
+        rc = STORAGE_ERR_IO;
+    }
+    if (rc == STORAGE_OK && fsync(fd) != 0) rc = STORAGE_ERR_IO;
+    if (close(fd) != 0 && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
+    if (rc == STORAGE_OK &&
+        renameat(dirfd, tmp, dirfd, name) != 0) {
+        rc = STORAGE_ERR_IO;
+    }
+    if (rc != STORAGE_OK) {
+        (void)unlinkat(dirfd, tmp, 0);
+        return rc;
+    }
+    int frc = fsync(dirfd);
+    int saved = errno;
+    if (frc != 0 && saved != EINVAL && saved != EROFS && saved != EBADF) {
+        return STORAGE_ERR_IO;
     }
     return STORAGE_OK;
 }
@@ -1636,6 +1705,56 @@ static int rewrite_services_file(const char *path,
         rc = STORAGE_ERR_NOMEM;
     } else {
         rc = write_atomic_text(path, b.buf ? b.buf : "", b.len);
+    }
+    dbuf_free(&b);
+    return rc;
+}
+
+static int rewrite_mounts_file_at(int dirfd, const char *name,
+                                  const storage_mount_meta_t *entries,
+                                  size_t count) {
+    dbuf_t b;
+    dbuf_init(&b);
+    for (size_t i = 0; i < count; i++) {
+        tsv_escape_into(&b, entries[i].hash);
+        dbuf_putc(&b, '\t');
+        tsv_escape_into(&b, entries[i].key);
+        dbuf_putc(&b, '\t');
+        tsv_escape_into(&b, entries[i].mount);
+        dbuf_putc(&b, '\t');
+        tsv_escape_into(&b, entries[i].device);
+        dbuf_putc(&b, '\t');
+        tsv_escape_into(&b, entries[i].fstype);
+        dbuf_putc(&b, '\n');
+    }
+    int rc = STORAGE_OK;
+    if (b.oom) {
+        rc = STORAGE_ERR_NOMEM;
+    } else {
+        rc = write_atomic_text_at(dirfd, name, b.buf ? b.buf : "", b.len);
+    }
+    dbuf_free(&b);
+    return rc;
+}
+
+static int rewrite_services_file_at(int dirfd, const char *name,
+                                    const storage_service_meta_t *entries,
+                                    size_t count) {
+    dbuf_t b;
+    dbuf_init(&b);
+    for (size_t i = 0; i < count; i++) {
+        tsv_escape_into(&b, entries[i].hash);
+        dbuf_putc(&b, '\t');
+        tsv_escape_into(&b, entries[i].path);
+        dbuf_putc(&b, '\t');
+        tsv_escape_into(&b, entries[i].name);
+        dbuf_putc(&b, '\n');
+    }
+    int rc = STORAGE_OK;
+    if (b.oom) {
+        rc = STORAGE_ERR_NOMEM;
+    } else {
+        rc = write_atomic_text_at(dirfd, name, b.buf ? b.buf : "", b.len);
     }
     dbuf_free(&b);
     return rc;
@@ -1740,21 +1859,37 @@ int storage_meta_upsert_services(const char *storage_dir,
         free_tsv_rows(rows, row_count);
         return STORAGE_ERR_NOMEM;
     }
+    size_t tcap = 16;
+    while (tcap < (row_count + count + 2) * 2) tcap *= 2;
+    int *table = malloc(tcap * sizeof(int));
+    if (!table) {
+        free(entries);
+        free_tsv_rows(rows, row_count);
+        return STORAGE_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < tcap; i++) table[i] = -1;
     size_t n = 0;
     for (size_t i = 0; i < row_count; i++) {
         storage_service_meta_t s;
         if (parse_service_row(&rows[i], &s) != 0) continue;
+        size_t slot = storage_hash_fnv1a64(s.hash) & (tcap - 1);
         int found = -1;
-        for (size_t j = 0; j < n; j++) {
-            if (strcmp(entries[j].hash, s.hash) == 0) {
-                found = (int)j;
+        for (;;) {
+            if (table[slot] < 0) break;
+            if (strcmp(entries[table[slot]].hash, s.hash) == 0) {
+                found = table[slot];
                 break;
             }
+            slot = (slot + 1) & (tcap - 1);
         }
         if (found >= 0) {
             entries[found] = s;
         } else {
-            entries[n++] = s;
+            size_t idx = n++;
+            entries[idx] = s;
+            slot = storage_hash_fnv1a64(s.hash) & (tcap - 1);
+            while (table[slot] >= 0) slot = (slot + 1) & (tcap - 1);
+            table[slot] = (int)idx;
         }
     }
     free_tsv_rows(rows, row_count);
@@ -1770,12 +1905,15 @@ int storage_meta_upsert_services(const char *storage_dir,
                 (char)tolower((unsigned char)normalized.hash[k]);
         }
         normalized.hash[16] = '\0';
+        size_t slot = storage_hash_fnv1a64(normalized.hash) & (tcap - 1);
         int found = -1;
-        for (size_t j = 0; j < n; j++) {
-            if (strcmp(entries[j].hash, normalized.hash) == 0) {
-                found = (int)j;
+        for (;;) {
+            if (table[slot] < 0) break;
+            if (strcmp(entries[table[slot]].hash, normalized.hash) == 0) {
+                found = table[slot];
                 break;
             }
+            slot = (slot + 1) & (tcap - 1);
         }
         if (found >= 0) {
             if (memcmp(&entries[found], &normalized, sizeof(normalized)) != 0) {
@@ -1783,13 +1921,17 @@ int storage_meta_upsert_services(const char *storage_dir,
                 changed = 1;
             }
         } else {
-            entries[n++] = normalized;
+            size_t idx = n++;
+            entries[idx] = normalized;
+            while (table[slot] >= 0) slot = (slot + 1) & (tcap - 1);
+            table[slot] = (int)idx;
             changed = 1;
         }
     }
     if (rc == STORAGE_OK && changed) {
         rc = rewrite_services_file(services_path, entries, n);
     }
+    free(table);
     free(entries);
     return rc;
 }
@@ -1966,7 +2108,7 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
             return STORAGE_ERR_IO;
         }
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0 && errno == ENOENT) {
         char errbuf[256];
         if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
@@ -1974,18 +2116,71 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
             dbuf_free(&b);
             return STORAGE_ERR_IO;
         }
-        fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     }
     if (fd < 0) {
         dbuf_free(&b);
         return STORAGE_ERR_IO;
     }
+    while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {
+    }
+    struct stat est;
+    if (fstat(fd, &est) != 0 || !S_ISREG(est.st_mode)) {
+        close(fd);
+        dbuf_free(&b);
+        return STORAGE_ERR_IO;
+    }
     int rc = STORAGE_OK;
-    if (write_all_fd(fd, (const uint8_t *)b.buf, b.len) != 0) {
+    /* Serialized append: if a prior interrupted/disk-full write left a
+       partial line without a trailing newline, truncate back to the last
+       complete line boundary so the new event starts a valid JSONL line. */
+    off_t end = lseek(fd, 0, SEEK_END);
+    if (end < 0) {
         rc = STORAGE_ERR_IO;
-    } else if (fsync(fd) != 0) {
+    } else if (end > 0) {
+        char last = '\n';
+        if (lseek(fd, end - 1, SEEK_SET) < 0 ||
+            read(fd, &last, 1) != 1) {
+            rc = STORAGE_ERR_IO;
+        } else if (last != '\n') {
+            off_t keep = 0;
+            int found = 0;
+            char chunk[4096];
+            off_t pos = end;
+            while (pos > 0 && !found) {
+                size_t want = pos > (off_t)sizeof(chunk)
+                                  ? sizeof(chunk)
+                                  : (size_t)pos;
+                pos -= (off_t)want;
+                if (lseek(fd, pos, SEEK_SET) < 0 ||
+                    read(fd, chunk, want) != (ssize_t)want) {
+                    rc = STORAGE_ERR_IO;
+                    break;
+                }
+                for (ssize_t i = (ssize_t)want - 1; i >= 0; i--) {
+                    if (chunk[i] == '\n') {
+                        keep = pos + i + 1;
+                        found = 1;
+                        break;
+                    }
+                }
+            }
+            if (rc == STORAGE_OK && ftruncate(fd, keep) != 0) {
+                rc = STORAGE_ERR_IO;
+            }
+        }
+    }
+    if (rc == STORAGE_OK && lseek(fd, 0, SEEK_END) < 0) {
         rc = STORAGE_ERR_IO;
     }
+    if (rc == STORAGE_OK &&
+        write_all_fd(fd, (const uint8_t *)b.buf, b.len) != 0) {
+        rc = STORAGE_ERR_IO;
+    }
+    if (rc == STORAGE_OK && fsync(fd) != 0) {
+        rc = STORAGE_ERR_IO;
+    }
+    (void)flock(fd, LOCK_UN);
     if (close(fd) != 0 && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
     dbuf_free(&b);
     return rc;
@@ -2162,15 +2357,33 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
     if (path_join(path, sizeof(path), storage_dir, filename) != 0) {
         return STORAGE_ERR_INVALID;
     }
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0 && errno == ENOENT) {
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0 && errno == ENOENT) {
         char errbuf[256];
         if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
             STORAGE_OK) {
             return STORAGE_ERR_IO;
         }
-        fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        rootfd = open_storage_root_dir(storage_dir);
     }
+    if (rootfd < 0) return STORAGE_ERR_IO;
+    int fd = openat(rootfd, filename,
+                    O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                    0600);
+    if (fd < 0 && errno == ENOENT) {
+        close(rootfd);
+        char errbuf[256];
+        if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) !=
+            STORAGE_OK) {
+            return STORAGE_ERR_IO;
+        }
+        rootfd = open_storage_root_dir(storage_dir);
+        if (rootfd < 0) return STORAGE_ERR_IO;
+        fd = openat(rootfd, filename,
+                    O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                    0600);
+    }
+    close(rootfd);
     if (fd < 0) return STORAGE_ERR_IO;
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -2197,6 +2410,13 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
             nanosleep(&pause, NULL);
             continue;
         }
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    /* Validate the opened entry (not a symlink, regular file, no hidden
+       hard-link alias) before truncating/rwriting the PID. */
+    struct stat lst;
+    if (fstat(fd, &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_nlink != 1) {
         close(fd);
         return STORAGE_ERR_IO;
     }
@@ -2486,20 +2706,22 @@ int storage_cleanup(const char *storage_dir, int raw_retention_days,
     /* Meta cleanup: keep only entries referenced by remaining history files.
        Only prune when the full history scan and meta directory validation
        complete successfully; never drop names on a partial scan. */
-    if (history_scan_ok) {
-        int meta_fd = open_storage_subdir_at(rootfd, "meta");
+    {
+        int meta_fd = -1;
         int meta_ok = 0;
-        if (meta_fd >= 0) {
-            meta_ok = 1;
-            close(meta_fd);
-        } else if (errno != ENOENT) {
-            errors++;
+        if (history_scan_ok) {
+            meta_fd = open_storage_subdir_at(rootfd, "meta");
+            if (meta_fd >= 0) {
+                meta_ok = 1;
+            } else if (errno != ENOENT) {
+                errors++;
+            }
         }
         strlist_t mount_refs, svc_refs;
         memset(&mount_refs, 0, sizeof(mount_refs));
         memset(&svc_refs, 0, sizeof(svc_refs));
         int scan_ok = 0;
-        if (meta_ok) {
+        if (history_scan_ok && meta_ok) {
             int hfd2 = open_storage_subdir_at(rootfd, "history");
             if (hfd2 >= 0) {
                 int dupfd = dup(hfd2);
@@ -2540,82 +2762,81 @@ int storage_cleanup(const char *storage_dir, int raw_retention_days,
         }
         if (!scan_ok) {
             /* Incomplete reference scan: skip meta pruning and report error. */
-            errors++;
+            if (history_scan_ok && meta_ok) errors++;
         } else {
-            char mounts_path[STORAGE_PATH_MAX], services_path[STORAGE_PATH_MAX];
-            if (meta_paths(storage_dir, mounts_path, sizeof(mounts_path),
-                           services_path, sizeof(services_path)) == 0) {
-                tsv_fields_t *rows = NULL;
-                size_t row_count = 0;
-                int lrc = load_tsv(mounts_path, &rows, &row_count);
-                if (lrc != STORAGE_OK) {
-                    errors++;
-                } else {
-                    storage_mount_meta_t *keep =
-                        malloc((row_count + 1) * sizeof(storage_mount_meta_t));
-                    if (!keep) {
-                        errors++;
-                    } else {
-                        size_t n = 0;
-                        for (size_t i = 0; i < row_count; i++) {
-                            storage_mount_meta_t m;
-                            if (parse_mount_row(&rows[i], &m) != 0) continue;
-                            if (strlist_contains(&mount_refs, m.hash)) {
-                                keep[n++] = m;
-                            } else {
-                                mount_removed++;
-                            }
-                        }
-                        if (mount_removed > 0) {
-                            if (rewrite_mounts_file(mounts_path, keep, n) !=
-                                STORAGE_OK) {
-                                errors++;
-                                mount_removed = 0;
-                            }
-                        }
-                        free(keep);
-                    }
-                    free_tsv_rows(rows, row_count);
-                }
-                rows = NULL;
-                row_count = 0;
-                lrc = load_tsv(services_path, &rows, &row_count);
-                if (lrc != STORAGE_OK) {
-                    errors++;
-                } else {
-                    storage_service_meta_t *keep =
-                        malloc((row_count + 1) *
-                               sizeof(storage_service_meta_t));
-                    if (!keep) {
-                        errors++;
-                    } else {
-                        size_t n = 0;
-                        for (size_t i = 0; i < row_count; i++) {
-                            storage_service_meta_t s;
-                            if (parse_service_row(&rows[i], &s) != 0) continue;
-                            if (strlist_contains(&svc_refs, s.hash)) {
-                                keep[n++] = s;
-                            } else {
-                                service_removed++;
-                            }
-                        }
-                        if (service_removed > 0) {
-                            if (rewrite_services_file(services_path, keep,
-                                                      n) != STORAGE_OK) {
-                                errors++;
-                                service_removed = 0;
-                            }
-                        }
-                        free(keep);
-                    }
-                    free_tsv_rows(rows, row_count);
-                }
-            } else {
+            tsv_fields_t *rows = NULL;
+            size_t row_count = 0;
+            int lrc = load_tsv_at(meta_fd, "mounts.tsv", &rows, &row_count);
+            if (lrc != STORAGE_OK) {
                 errors++;
+            } else {
+                storage_mount_meta_t *keep =
+                    malloc((row_count + 1) * sizeof(storage_mount_meta_t));
+                if (!keep) {
+                    errors++;
+                } else {
+                    size_t n = 0;
+                    size_t local_removed = 0;
+                    for (size_t i = 0; i < row_count; i++) {
+                        storage_mount_meta_t m;
+                        if (parse_mount_row(&rows[i], &m) != 0) continue;
+                        if (strlist_contains(&mount_refs, m.hash)) {
+                            keep[n++] = m;
+                        } else {
+                            local_removed++;
+                        }
+                    }
+                    if (local_removed > 0) {
+                        if (rewrite_mounts_file_at(meta_fd, "mounts.tsv", keep,
+                                                   n) != STORAGE_OK) {
+                            errors++;
+                        } else {
+                            mount_removed += local_removed;
+                        }
+                    }
+                    free(keep);
+                }
+                free_tsv_rows(rows, row_count);
+            }
+            rows = NULL;
+            row_count = 0;
+            lrc = load_tsv_at(meta_fd, "services.tsv", &rows, &row_count);
+            if (lrc != STORAGE_OK) {
+                errors++;
+            } else {
+                storage_service_meta_t *keep =
+                    malloc((row_count + 1) *
+                           sizeof(storage_service_meta_t));
+                if (!keep) {
+                    errors++;
+                } else {
+                    size_t n = 0;
+                    size_t local_removed = 0;
+                    for (size_t i = 0; i < row_count; i++) {
+                        storage_service_meta_t s;
+                        if (parse_service_row(&rows[i], &s) != 0) continue;
+                        if (strlist_contains(&svc_refs, s.hash)) {
+                            keep[n++] = s;
+                        } else {
+                            local_removed++;
+                        }
+                    }
+                    if (local_removed > 0) {
+                        if (rewrite_services_file_at(meta_fd, "services.tsv",
+                                                     keep, n) != STORAGE_OK) {
+                            errors++;
+                        } else {
+                            service_removed += local_removed;
+                        }
+                    }
+                    free(keep);
+                }
+                free_tsv_rows(rows, row_count);
             }
         }
         strlist_free(&mount_refs);
         strlist_free(&svc_refs);
+        if (meta_fd >= 0) close(meta_fd);
     }
     close(rootfd);
 

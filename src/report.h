@@ -94,6 +94,7 @@ typedef struct {
     int archived;
     int in_flight;        /* async Feishu send started; poll/report lock held */
     int state_save_failed;/* delivered but state persistence failed */
+    int already_sent;     /* this local date already has delivery proof */
     int64_t now_epoch;
     int64_t window_start;
     int64_t window_end;
@@ -119,6 +120,8 @@ typedef struct {
     char today_date[16];
     char archive_path[STORAGE_PATH_MAX];
     int64_t last_state_error_epoch;
+    int phase;            /* internal async preparation/send phase */
+    void *prep;           /* internal report preparation child state */
 } report_async_t;
 
 void report_async_init(report_async_t *ctx);
@@ -176,6 +179,14 @@ void report_async_cancel(const config_t *cfg, i18n_lang_t lang,
 int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
                    storage_state_t *state, int manual,
                    report_attempt_result_t *res);
+
+/*
+ * Startup reconciliation under report.lock: if a durable delivery receipt or
+ * a report_sent event proves that a report was delivered, backfill
+ * state.last_report_date and persist it (retrying state save if it fails).
+ */
+int report_reconcile_startup(const config_t *cfg, i18n_lang_t lang,
+                             int64_t now_epoch);
 
 /*
  * `mtrtool report [--send]` CLI implementation. Without send: generate and

@@ -151,10 +151,12 @@ int history_aggregate_service(const char *storage_dir, const char *hash_hex,
  * service; rejected for host). With no name, all series of the type are
  * exported to the same CSV in ascending series-name order, each row carrying
  * its series identifier column. Non-finite numeric fields are written as
- * "--". Missing data still writes the header (rows are then 0). Returns 0 on
- * success, -1 on runtime error (with errbuf filled with a localized message),
- * -2 on invalid arguments.
+ * "--". Missing data does not create or touch out_path and returns
+ * HISTORY_EXPORT_NO_DATA. Returns 0 on success with rows > 0, -1 on runtime
+ * error (with errbuf filled with a localized message), -2 on invalid
+ * arguments.
  */
+#define HISTORY_EXPORT_NO_DATA 1
 int history_export_run(const config_t *cfg, int64_t start, int64_t end,
                        const char *type, const char *name,
                        const char *out_path, size_t *out_rows,

@@ -99,6 +99,7 @@ typedef struct {
     double input_bps;
     double output_bps;
     double sample_time;
+    int64_t sample_wall_epoch;
 } service_state_t;
 
 typedef enum {
@@ -150,6 +151,7 @@ typedef struct {
     int have_result;       /* fresh accepted result available (when !stale) */
     int publish_pending;   /* new observation not yet delivered to store */
     double result_time;    /* monotonic completion/sample timestamp */
+    int64_t result_wall_epoch; /* real wall epoch at completion */
     unsigned long long dev;
     double res_total;
     double res_used;
@@ -221,11 +223,26 @@ struct collectors_ctx {
     /* Optional clock override for deterministic tests. */
     collectors_clock_fn clock_fn;
     void *clock_userdata;
+    /* Optional wall-clock mapping for sample publication timestamps. */
+    int injected_clock;
+    int64_t injected_base_epoch;
+    double injected_base_mono;
 };
 
 static double ctx_now_seconds(const collectors_ctx_t *ctx) {
     if (ctx && ctx->clock_fn) return ctx->clock_fn(ctx->clock_userdata);
     return collectors_monotonic_now();
+}
+
+static int64_t collector_wall_epoch_at(const collectors_ctx_t *ctx,
+                                       double mono_now) {
+    if (ctx && ctx->injected_clock) {
+        double delta = mono_now - ctx->injected_base_mono;
+        if (!isfinite(delta) || delta < 0.0) delta = 0.0;
+        return ctx->injected_base_epoch + (int64_t)delta;
+    }
+    time_t now = time(NULL);
+    return now < 0 ? 0 : (int64_t)now;
 }
 
 /* ---------------- small I/O helpers ---------------- */
@@ -1270,7 +1287,8 @@ static void mount_probe_state_free(mount_probe_state_t *mp) {
  * stuck mount never accumulates helpers. Busy loops waiting on next due will
  * later SIGKILL if timeout expires.
  */
-static void mount_probe_state_reset(mount_probe_state_t *mp) {
+static void mount_probe_state_reset(collectors_ctx_t *ctx,
+                                    mount_probe_state_t *mp) {
     if (!mp) return;
     double real_now = collectors_monotonic_now();
     for (int i = 0; i < MOUNT_PROBE_MAX_SLOTS; i++) {
@@ -1282,6 +1300,8 @@ static void mount_probe_state_reset(mount_probe_state_t *mp) {
             slot->have_result = 0;
             slot->publish_pending = 1;
             slot->result_time = real_now;
+            slot->result_wall_epoch =
+                collector_wall_epoch_at(ctx, real_now);
             int status = 0;
             pid_t r = waitpid(slot->pid, &status, WNOHANG);
             if (r == slot->pid || (r < 0 && errno == ECHILD)) {
@@ -1381,15 +1401,17 @@ static int mount_probe_start_helper(collectors_ctx_t *ctx,
 }
 
 static void mount_probe_slot_mark_failed(mount_probe_slot_t *slot,
-                                         double timestamp) {
+                                         double timestamp,
+                                         int64_t wall_epoch) {
     slot->stale = 1;
     slot->have_result = 0;
     slot->publish_pending = 1;
     slot->result_time = timestamp;
+    slot->result_wall_epoch = wall_epoch;
 }
 
 static void mount_probe_poll_slot(mount_probe_slot_t *slot, double real_now,
-                                  double sample_now) {
+                                  double sample_now, int64_t wall_now) {
     if (!slot->present || slot->pid <= 0) return;
     if (slot->fd >= 0) {
         char chunk[512];
@@ -1427,7 +1449,7 @@ static void mount_probe_poll_slot(mount_probe_slot_t *slot, double real_now,
         real_now - slot->start_real >= MOUNT_PROBE_TIMEOUT_S) {
         mount_probe_state_kill_slot(slot, SIGKILL, real_now);
         slot->timed_out = 1;
-        mount_probe_slot_mark_failed(slot, sample_now);
+        mount_probe_slot_mark_failed(slot, sample_now, wall_now);
     }
     if (slot->fd < 0) {
         int status = 0;
@@ -1442,7 +1464,7 @@ static void mount_probe_poll_slot(mount_probe_slot_t *slot, double real_now,
         pid_t old_pid = slot->pid;
         slot->pid = 0;
         if (r != old_pid) {
-            mount_probe_slot_mark_failed(slot, sample_now);
+            mount_probe_slot_mark_failed(slot, sample_now, wall_now);
             return;
         }
         if (!slot->canceled && !slot->timed_out && !slot->overflow &&
@@ -1465,19 +1487,21 @@ static void mount_probe_poll_slot(mount_probe_slot_t *slot, double real_now,
                 slot->stale = 0;
                 slot->publish_pending = 1;
                 slot->result_time = sample_now;
+                slot->result_wall_epoch = wall_now;
                 return;
             }
         }
-        mount_probe_slot_mark_failed(slot, sample_now);
+        mount_probe_slot_mark_failed(slot, sample_now, wall_now);
     }
 }
 
 static void mount_probe_poll_slots(collectors_ctx_t *ctx, double sample_now) {
     if (!ctx || !ctx->mount_probe) return;
     double real_now = collectors_monotonic_now();
+    int64_t wall_now = collector_wall_epoch_at(ctx, sample_now);
     for (int i = 0; i < MOUNT_PROBE_MAX_SLOTS; i++) {
         mount_probe_poll_slot(&ctx->mount_probe->slots[i], real_now,
-                              sample_now);
+                              sample_now, wall_now);
     }
 }
 
@@ -1587,6 +1611,7 @@ static int mount_probe_publish(collectors_ctx_t *ctx, metrics_snapshot_t *snap) 
             mount_probe_fill_stale(slot, u);
             u->updated = slot->publish_pending ? 1 : 0;
             u->timestamp = slot->result_time;
+            u->wall_epoch = slot->result_wall_epoch;
             continue;
         }
         if (!slot->have_result) continue; /* initial probe in flight */
@@ -1610,6 +1635,7 @@ static int mount_probe_publish(collectors_ctx_t *ctx, metrics_snapshot_t *snap) 
         u->stale = 0;
         u->updated = slot->publish_pending ? 1 : 0;
         u->timestamp = slot->result_time;
+        u->wall_epoch = slot->result_wall_epoch;
         u->total_bytes = slot->res_total;
         u->used_bytes = slot->res_used;
         u->avail_bytes = slot->res_avail;
@@ -1669,6 +1695,7 @@ int mount_probe_due(collectors_ctx_t *ctx, metrics_snapshot_t *snap, double now)
             slot->have_result = 0;
             slot->publish_pending = 1;
             slot->result_time = now;
+            slot->result_wall_epoch = collector_wall_epoch_at(ctx, now);
             if (slot->pid > 0) {
                 mount_probe_state_kill_slot(slot, SIGKILL,
                                             collectors_monotonic_now());
@@ -1692,6 +1719,7 @@ int mount_probe_due(collectors_ctx_t *ctx, metrics_snapshot_t *snap, double now)
             slot->have_result = 0;
             slot->publish_pending = 1;
             slot->result_time = now;
+            slot->result_wall_epoch = collector_wall_epoch_at(ctx, now);
         } else {
             mount_probe_state_clear_slot(slot);
         }
@@ -1722,7 +1750,8 @@ int mount_probe_due(collectors_ctx_t *ctx, metrics_snapshot_t *snap, double now)
         slot->canceled = 0;
         slot->timed_out = 0;
         if (mount_probe_start_helper(ctx, slot) != 0) {
-            mount_probe_slot_mark_failed(slot, now);
+            mount_probe_slot_mark_failed(slot, now,
+                                         collector_wall_epoch_at(ctx, now));
         }
     }
     mount_probe_poll_slots(ctx, now);
@@ -2130,6 +2159,7 @@ int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
         sample.svc.dev = (unsigned long long)ss->dev;
         sample.svc.ino = (unsigned long long)ss->ino;
         sample.sample_time = ss->sample_time;
+        sample.wall_epoch = ss->sample_wall_epoch;
         int rc = cb(&sample, ss->path ? ss->path : "", user);
         if (rc != 0) return rc;
     }
@@ -2214,7 +2244,7 @@ static void service_topk_offer(collectors_ctx_t *ctx, int mode_idx,
  */
 static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                             uint64_t base_hash, const char *parent_path,
-                            double now) {
+                            double now, int64_t wall_epoch) {
     if (depth > COLLECTORS_MAX_CGROUP_DEPTH) {
         close(parent_dirfd);
         return;
@@ -2347,6 +2377,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                     ss->input_bps = in_bps;
                     ss->output_bps = out_bps;
                     ss->sample_time = now;
+                    ss->sample_wall_epoch = wall_epoch;
 
                     metrics_service_t svc;
                     memset(&svc, 0, sizeof(svc));
@@ -2365,7 +2396,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                 }
             }
         }
-        scan_cgroup_dir(ctx, cfd, depth + 1, h, child_path, now);
+        scan_cgroup_dir(ctx, cfd, depth + 1, h, child_path, now, wall_epoch);
         free(child_path);
     }
     closedir(dir);
@@ -2393,7 +2424,7 @@ static void free_service_tables(collectors_ctx_t *ctx) {
 }
 
 static void sample_services(collectors_ctx_t *ctx, double now,
-                            metrics_snapshot_t *snap) {
+                            metrics_snapshot_t *snap, int64_t wall_epoch) {
     snap->service_count = 0;
     ctx->service_generation++;
     if (ctx->service_generation == 0) {
@@ -2407,7 +2438,8 @@ static void sample_services(collectors_ctx_t *ctx, double now,
     int root_fd = open(ctx->paths.cgroup_root,
                        O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root_fd >= 0) {
-        scan_cgroup_dir(ctx, root_fd, 0, FNV_OFFSET_BASIS, "", now);
+        scan_cgroup_dir(ctx, root_fd, 0, FNV_OFFSET_BASIS, "", now,
+                        wall_epoch);
     }
     /* Prune disappeared cgroups and return their state slots to a free list
      * so baseline lookup/allocation stays O(1) amortized. */
@@ -2859,6 +2891,14 @@ void collectors_ctx_set_clock(collectors_ctx_t *ctx, collectors_clock_fn fn,
     ctx->clock_userdata = userdata;
 }
 
+void collectors_ctx_set_wall_clock(collectors_ctx_t *ctx, int injected,
+                                   int64_t base_epoch, double base_mono) {
+    if (!ctx) return;
+    ctx->injected_clock = injected ? 1 : 0;
+    ctx->injected_base_epoch = base_epoch;
+    ctx->injected_base_mono = base_mono;
+}
+
 void collectors_ctx_reset(collectors_ctx_t *ctx) {
     if (!ctx) return;
     config_t cfg = ctx->cfg;
@@ -2867,8 +2907,11 @@ void collectors_ctx_reset(collectors_ctx_t *ctx) {
     copy_str(card_path, sizeof(card_path), ctx->gpu_card_path);
     collectors_clock_fn clock_fn = ctx->clock_fn;
     void *clock_ud = ctx->clock_userdata;
+    int injected_clock = ctx->injected_clock;
+    int64_t injected_base_epoch = ctx->injected_base_epoch;
+    double injected_base_mono = ctx->injected_base_mono;
     mount_probe_state_t *mp = ctx->mount_probe;
-    mount_probe_state_reset(mp);
+    mount_probe_state_reset(ctx, mp);
     nvidia_shutdown_query(ctx);
     pid_t pending_reap = ctx->nv.reap_pid;
     free_service_tables(ctx);
@@ -2877,6 +2920,9 @@ void collectors_ctx_reset(collectors_ctx_t *ctx) {
     ctx->paths = paths;
     ctx->clock_fn = clock_fn;
     ctx->clock_userdata = clock_ud;
+    ctx->injected_clock = injected_clock;
+    ctx->injected_base_epoch = injected_base_epoch;
+    ctx->injected_base_mono = injected_base_mono;
     ctx->mount_probe = mp;
     ctx->nv.fd = -1;
     ctx->service_free_head = -1;
@@ -2942,6 +2988,7 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
     if (!ctx || !out || !isfinite(now)) return MTRTOOL_ERR_INVALID_ARG;
     metrics_snapshot_t *snap = &ctx->last_snapshot;
     snap->updated = 0;
+    int64_t collect_wall_epoch = collector_wall_epoch_at(ctx, now);
     int mount_changed = mount_probe_poll(ctx, snap, now);
     int gpu_polled = poll_nvidia_query(ctx, now, snap);
     double gpu_ts = now;
@@ -2961,6 +3008,7 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
         sample_network(ctx, now, snap);
         sample_disk_io(ctx, snap);
         snap->fast_timestamp = now;
+        snap->fast_wall_epoch = collect_wall_epoch;
         snap->updated |= METRICS_UPDATE_FAST;
         ctx->fast_time = now;
         ctx->has_fast_time = 1;
@@ -2977,8 +3025,9 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
     }
     if (is_due(ctx->has_services_time, ctx->services_time, now,
                ctx->cfg.services_seconds)) {
-        sample_services(ctx, now, snap);
+        sample_services(ctx, now, snap, collect_wall_epoch);
         snap->services_timestamp = now;
+        snap->services_wall_epoch = collect_wall_epoch;
         snap->updated |= METRICS_UPDATE_SERVICES;
         ctx->services_time = now;
         ctx->has_services_time = 1;
