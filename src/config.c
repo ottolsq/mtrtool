@@ -111,6 +111,9 @@ typedef enum {
     SEC_RULES_DISK,
     SEC_RULES_IO_BUSY,
     SEC_RULES_AWAIT,
+    SEC_STORAGE,
+    SEC_REPORT,
+    SEC_UI,
     SEC_UNKNOWN
 } section_id_t;
 
@@ -126,6 +129,9 @@ static section_id_t section_from_name(const char *name) {
     if (strcmp(name, "rules.disk") == 0) return SEC_RULES_DISK;
     if (strcmp(name, "rules.io_busy") == 0) return SEC_RULES_IO_BUSY;
     if (strcmp(name, "rules.await") == 0) return SEC_RULES_AWAIT;
+    if (strcmp(name, "storage") == 0) return SEC_STORAGE;
+    if (strcmp(name, "report") == 0) return SEC_REPORT;
+    if (strcmp(name, "ui") == 0) return SEC_UI;
     return SEC_UNKNOWN;
 }
 
@@ -153,6 +159,12 @@ static const char *section_display_name(section_id_t sec) {
         return "rules.io_busy";
     case SEC_RULES_AWAIT:
         return "rules.await";
+    case SEC_STORAGE:
+        return "storage";
+    case SEC_REPORT:
+        return "report";
+    case SEC_UI:
+        return "ui";
     case SEC_NONE:
         return "";
     case SEC_UNKNOWN:
@@ -251,6 +263,85 @@ static int set_int_field(const char *val, int *dst, const char *path, int lineno
     }
     *dst = parsed;
     return 0;
+}
+
+static int set_int_range_field(const char *val, int *dst, int min_value,
+                               int max_value, const char *path, int lineno,
+                               const char *key, char *errbuf,
+                               size_t errbuf_sz) {
+    int parsed = 0;
+    if (parse_positive_int(val, &parsed) != 0 || parsed < min_value ||
+        parsed > max_value) {
+        set_error(errbuf, errbuf_sz,
+                  "%s:%d: %s must be an integer between %d and %d (got '%s')",
+                  path, lineno, key, min_value, max_value, val);
+        return -1;
+    }
+    *dst = parsed;
+    return 0;
+}
+
+int config_parse_hhmm(const char *value, int *hour, int *minute) {
+    if (!value) return -1;
+    size_t len = strlen(value);
+    if (len != 5) return -1;
+    if (!isdigit((unsigned char)value[0]) ||
+        !isdigit((unsigned char)value[1]) || value[2] != ':' ||
+        !isdigit((unsigned char)value[3]) ||
+        !isdigit((unsigned char)value[4])) {
+        return -1;
+    }
+    int hh = (value[0] - '0') * 10 + (value[1] - '0');
+    int mm = (value[3] - '0') * 10 + (value[4] - '0');
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return -1;
+    if (hour) *hour = hh;
+    if (minute) *minute = mm;
+    return 0;
+}
+
+const char *config_range_name(config_range_t range) {
+    switch (range) {
+    case CONFIG_RANGE_1H:
+        return "1h";
+    case CONFIG_RANGE_24H:
+        return "24h";
+    case CONFIG_RANGE_7D:
+        return "7d";
+    case CONFIG_RANGE_COUNT:
+    default:
+        return NULL;
+    }
+}
+
+int config_range_from_string(const char *value, config_range_t *out) {
+    if (!value || !out) return -1;
+    if (strcmp(value, "1h") == 0) {
+        *out = CONFIG_RANGE_1H;
+        return 0;
+    }
+    if (strcmp(value, "24h") == 0) {
+        *out = CONFIG_RANGE_24H;
+        return 0;
+    }
+    if (strcmp(value, "7d") == 0) {
+        *out = CONFIG_RANGE_7D;
+        return 0;
+    }
+    return -1;
+}
+
+int config_range_seconds(config_range_t range) {
+    switch (range) {
+    case CONFIG_RANGE_1H:
+        return 3600;
+    case CONFIG_RANGE_24H:
+        return 86400;
+    case CONFIG_RANGE_7D:
+        return 604800;
+    case CONFIG_RANGE_COUNT:
+    default:
+        return 0;
+    }
 }
 
 static int set_bool_field(const char *val, int *dst, const char *path, int lineno,
@@ -434,6 +525,79 @@ static int apply_value(section_id_t sec, const char *key, const char *val,
         }
         break;
 
+    case SEC_STORAGE:
+        if (strcmp(key, "enabled") == 0) {
+            return set_bool_field(val, &cfg->storage_enabled, path, lineno,
+                                  key, errbuf, errbuf_sz);
+        }
+        if (strcmp(key, "dir") == 0) {
+            if (val[0] != '/' || val[0] == '\0') {
+                set_error(errbuf, errbuf_sz,
+                          "%s:%d: storage.dir must be a non-empty absolute "
+                          "path (got '%s')",
+                          path, lineno, val);
+                return -1;
+            }
+            return set_string_field(cfg->storage_dir,
+                                    sizeof(cfg->storage_dir), val, path,
+                                    lineno, key, errbuf, errbuf_sz);
+        }
+        if (strcmp(key, "raw_interval_seconds") == 0) {
+            return set_int_range_field(val, &cfg->raw_interval_seconds, 1,
+                                       300, path, lineno, key, errbuf,
+                                       errbuf_sz);
+        }
+        if (strcmp(key, "raw_retention_days") == 0) {
+            return set_int_range_field(val, &cfg->raw_retention_days, 1,
+                                       3650, path, lineno, key, errbuf,
+                                       errbuf_sz);
+        }
+        if (strcmp(key, "event_retention_days") == 0) {
+            return set_int_range_field(val, &cfg->event_retention_days, 1,
+                                       3650, path, lineno, key, errbuf,
+                                       errbuf_sz);
+        }
+        if (strcmp(key, "report_retention_days") == 0) {
+            return set_int_range_field(val, &cfg->report_retention_days, 1,
+                                       3650, path, lineno, key, errbuf,
+                                       errbuf_sz);
+        }
+        break;
+
+    case SEC_REPORT:
+        if (strcmp(key, "enabled") == 0) {
+            return set_bool_field(val, &cfg->report_enabled, path, lineno,
+                                  key, errbuf, errbuf_sz);
+        }
+        if (strcmp(key, "daily_time") == 0) {
+            if (config_parse_hhmm(val, NULL, NULL) != 0) {
+                set_error(errbuf, errbuf_sz,
+                          "%s:%d: report.daily_time must be HH:MM "
+                          "(00:00-23:59) (got '%s')",
+                          path, lineno, val);
+                return -1;
+            }
+            return set_string_field(cfg->report_daily_time,
+                                    sizeof(cfg->report_daily_time), val, path,
+                                    lineno, key, errbuf, errbuf_sz);
+        }
+        break;
+
+    case SEC_UI:
+        if (strcmp(key, "default_range") == 0) {
+            config_range_t range;
+            if (config_range_from_string(val, &range) != 0) {
+                set_error(errbuf, errbuf_sz,
+                          "%s:%d: ui.default_range must be one of "
+                          "1h, 24h, 7d (got '%s')",
+                          path, lineno, val);
+                return -1;
+            }
+            cfg->ui_default_range = range;
+            return 0;
+        }
+        break;
+
     default:
         break;
     }
@@ -596,6 +760,23 @@ static int apply_env_overrides(config_t *cfg, char *errbuf, size_t errbuf_sz) {
         }
         memcpy(cfg->feishu_secret, secret, len + 1);
     }
+    const char *storage_dir = getenv("MTRTOOL_STORAGE_DIR");
+    if (storage_dir && storage_dir[0] != '\0') {
+        size_t len = strlen(storage_dir);
+        if (len >= sizeof(cfg->storage_dir)) {
+            set_error(errbuf, errbuf_sz,
+                      "MTRTOOL_STORAGE_DIR is too long (max %zu characters)",
+                      sizeof(cfg->storage_dir) - 1);
+            return -1;
+        }
+        if (storage_dir[0] != '/') {
+            set_error(errbuf, errbuf_sz,
+                      "MTRTOOL_STORAGE_DIR must be an absolute path (got '%s')",
+                      storage_dir);
+            return -1;
+        }
+        memcpy(cfg->storage_dir, storage_dir, len + 1);
+    }
     return 0;
 }
 
@@ -620,6 +801,28 @@ static int validate_config(const config_t *cfg, const char *path,
         cfg->feishu_timeout_seconds <= 0) {
         set_error(errbuf, errbuf_sz, "%s: sampling and timeout values must be positive",
                   path);
+        return -1;
+    }
+
+    if (cfg->storage_dir[0] != '/' ||
+        cfg->raw_interval_seconds < 1 || cfg->raw_interval_seconds > 300 ||
+        cfg->raw_retention_days < 1 || cfg->raw_retention_days > 3650 ||
+        cfg->event_retention_days < 1 || cfg->event_retention_days > 3650 ||
+        cfg->report_retention_days < 1 || cfg->report_retention_days > 3650) {
+        set_error(errbuf, errbuf_sz,
+                  "%s: invalid [storage] settings (dir must be an absolute "
+                  "path; raw_interval_seconds 1-300; retention days 1-3650)",
+                  path);
+        return -1;
+    }
+    if (config_parse_hhmm(cfg->report_daily_time, NULL, NULL) != 0) {
+        set_error(errbuf, errbuf_sz, "%s: invalid report.daily_time '%s'", path,
+                  cfg->report_daily_time);
+        return -1;
+    }
+    if (cfg->ui_default_range < CONFIG_RANGE_1H ||
+        cfg->ui_default_range >= CONFIG_RANGE_COUNT) {
+        set_error(errbuf, errbuf_sz, "%s: invalid ui.default_range", path);
         return -1;
     }
 
@@ -684,6 +887,20 @@ void config_set_defaults(config_t *cfg) {
     cfg->feishu_webhook[0] = '\0';
     cfg->feishu_secret[0] = '\0';
     cfg->feishu_timeout_seconds = 5;
+
+    cfg->storage_enabled = 1;
+    copy_literal(cfg->storage_dir, sizeof(cfg->storage_dir),
+                 "/var/lib/mtrtool");
+    cfg->raw_interval_seconds = 5;
+    cfg->raw_retention_days = 7;
+    cfg->event_retention_days = 30;
+    cfg->report_retention_days = 30;
+
+    cfg->report_enabled = 1;
+    copy_literal(cfg->report_daily_time, sizeof(cfg->report_daily_time),
+                 "10:00");
+
+    cfg->ui_default_range = CONFIG_RANGE_1H;
 
     static const config_rule_t k_rule_defaults[CONFIG_RULE_COUNT] = {
         /* enabled, warn, crit, for_seconds, cooldown_seconds */

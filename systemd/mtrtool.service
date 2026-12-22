@@ -1,28 +1,34 @@
-# Example systemd user unit for mtrtool watch mode.
-# Install:
-#   mkdir -p ~/.config/systemd/user ~/.local/bin
-#   install -m 0755 mtrtool ~/.local/bin/mtrtool
-#   cp systemd/mtrtool.service ~/.config/systemd/user/mtrtool.service
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now mtrtool.service
-# Check logs:
-#   journalctl --user -u mtrtool.service -f
+# Example systemd SYSTEM service for the mtrtool v0.4a persistent daemon.
+#
+# Maintenance notes (this unit is an example; the agent does not install it):
+#   - Config file: /etc/mtrtool/config.ini (0600 ubuntu:ubuntu; contains
+#     [storage] dir and thresholds/webhook if not using the env file).
+#   - Secrets: put MTRTOOL_FEISHU_WEBHOOK / MTRTOOL_FEISHU_SECRET in
+#     /etc/mtrtool/feishu.env (root 0600) which systemd reads as root.
+#   - StateDirectory=mtrtool creates /var/lib/mtrtool owned by User/Group.
+#   - Install commands (run by the maintainer, not by the agent):
+#       sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
+#       sudo install -d -m 0750 /etc/mtrtool
+#       sudo install -m 0600 config.ini /etc/mtrtool/config.ini
+#       sudo install -m 0644 systemd/mtrtool.service /etc/systemd/system/mtrtool.service
+#       sudo systemctl daemon-reload
+#       sudo systemctl enable --now mtrtool.service
+#     Logs: journalctl -u mtrtool.service -f
 [Unit]
-Description=mtrtool alert daemon (watch mode)
-# Uncomment if the daemon should wait for the network after boot.
-# After=network-online.target
-# Wants=network-online.target
+Description=mtrtool monitoring daemon
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-Type=simple
-ExecStart=%h/.local/bin/mtrtool watch --config %h/.config/mtrtool/config.ini
-Restart=on-failure
+User=ubuntu
+Group=ubuntu
+ExecStart=/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini
+Restart=always
 RestartSec=5
+StateDirectory=mtrtool
 Nice=10
 MemoryMax=64M
-# Optional: keep Feishu webhook/secret out of config.ini by loading a 0600 env
-# file containing MTRTOOL_FEISHU_WEBHOOK and MTRTOOL_FEISHU_SECRET.
-# EnvironmentFile=%h/.config/mtrtool/feishu.env
+EnvironmentFile=-/etc/mtrtool/feishu.env
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

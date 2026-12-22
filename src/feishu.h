@@ -60,6 +60,26 @@ int feishu_build_signed_payload(const feishu_alert_t *alert, const config_t *cfg
 int feishu_build_test_payload(const config_t *cfg, char *out, size_t outsz);
 
 /*
+ * Build a text-message payload for arbitrary plain text (e.g. the v0.4a
+ * daily report), signed when cfg->feishu_secret is non-empty using the
+ * current time. Returns MTRTOOL_OK, MTRTOOL_ERR_INVALID_ARG or
+ * MTRTOOL_ERR_BUFFER.
+ */
+int feishu_build_text_payload(const config_t *cfg, const char *text, char *out,
+                              size_t outsz);
+
+/*
+ * Synchronously send arbitrary plain text through the same validated,
+ * redacted curl job machinery as alerts/test messages. Returns MTRTOOL_OK
+ * only when the response confirms success; on failure writes a localized,
+ * redacted diagnostic to errbuf and returns a negative status. Only one
+ * send may be in flight (returns MTRTOOL_ERR_BUSY when an async alert send
+ * is active).
+ */
+int feishu_send_text(const config_t *cfg, const char *text, char *errbuf,
+                     size_t errbuf_sz);
+
+/*
  * Compute Base64(HMAC-SHA256(key=secret, msg=timestamp + "\n" + secret)).
  * Empty timestamp/secret, NULL arguments or too small an output buffer return
  * MTRTOOL_ERR_INVALID_ARG. Output is NUL-terminated.

@@ -1,12 +1,16 @@
 #include "util.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <langinfo.h>
+#include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <wchar.h>
 
 #include "common.h"
@@ -237,4 +241,230 @@ int util_locale_ensure_utf8(void) {
     };
     return util_locale_ensure_utf8_candidates(
         k_candidates, sizeof(k_candidates) / sizeof(k_candidates[0]));
+}
+
+/* ---------------- wall-clock / local-date helpers ---------------- */
+
+int util_test_now_env(int64_t *out) {
+    const char *v = getenv("MTRTOOL_TEST_NOW_EPOCH");
+    if (!v || v[0] == '\0') return 0;
+    errno = 0;
+    char *end = NULL;
+    long long parsed = strtoll(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || parsed < 0) return 0;
+    if (out) *out = (int64_t)parsed;
+    return 1;
+}
+
+int64_t util_now_epoch(void) {
+    int64_t injected = 0;
+    if (util_test_now_env(&injected)) return injected;
+    time_t t = time(NULL);
+    return (int64_t)t;
+}
+
+void util_format_local_date(int64_t epoch, char out[9]) {
+    if (!out) return;
+    out[0] = '\0';
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (!localtime_r(&t, &tmv)) return;
+    if (tmv.tm_year < 0 || tmv.tm_year > 9999 - 1900) {
+        snprintf(out, 9, "00000000");
+        return;
+    }
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "%04d%02d%02d", tmv.tm_year + 1900,
+             tmv.tm_mon + 1, tmv.tm_mday);
+    memcpy(out, tmp, 9);
+}
+
+void util_format_local_datetime(int64_t epoch, char *out, size_t outsz) {
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (!localtime_r(&t, &tmv)) return;
+    snprintf(out, outsz, "%04d-%02d-%02d %02d:%02d:%02d",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour,
+             tmv.tm_min, tmv.tm_sec);
+}
+
+void util_format_local_iso8601(int64_t epoch, char *out, size_t outsz) {
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (!localtime_r(&t, &tmv)) return;
+    long off = tmv.tm_gmtoff;
+    char sign = off < 0 ? '-' : '+';
+    long aoff = off < 0 ? -off : off;
+    long oh = aoff / 3600;
+    long om = (aoff % 3600) / 60;
+    snprintf(out, outsz, "%04d-%02d-%02dT%02d:%02d:%02d%c%02ld:%02ld",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour,
+             tmv.tm_min, tmv.tm_sec, sign, oh, om);
+}
+
+int util_local_hms(int64_t epoch, int *hour, int *minute, int *second) {
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (!localtime_r(&t, &tmv)) return -1;
+    if (hour) *hour = tmv.tm_hour;
+    if (minute) *minute = tmv.tm_min;
+    if (second) *second = tmv.tm_sec;
+    return 0;
+}
+
+int64_t util_days_from_civil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+void util_civil_from_days(int64_t z, int *y, int *m, int *d) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = (unsigned)(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t yy = (int64_t)yoe + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned dd = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned mm = mp < 10 ? mp + 3 : mp - 9;
+    if (y) *y = (int)(yy + (mm <= 2));
+    if (m) *m = (int)mm;
+    if (d) *d = (int)dd;
+}
+
+static int parse_date8(const char *s, int *y, int *m, int *d) {
+    if (!s || strlen(s) != 8) return -1;
+    for (int i = 0; i < 8; i++) {
+        if (!isdigit((unsigned char)s[i])) return -1;
+    }
+    int yy = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 +
+             (s[3] - '0');
+    int mm = (s[4] - '0') * 10 + (s[5] - '0');
+    int dd = (s[6] - '0') * 10 + (s[7] - '0');
+    if (yy < 1970 || yy > 9999 || mm < 1 || mm > 12 || dd < 1 || dd > 31) {
+        return -1;
+    }
+    /* Round-trip through the civil algorithm to reject impossible dates. */
+    int64_t days = util_days_from_civil(yy, (unsigned)mm, (unsigned)dd);
+    int ry = 0, rm = 0, rd = 0;
+    util_civil_from_days(days, &ry, &rm, &rd);
+    if (ry != yy || rm != mm || rd != dd) return -1;
+    if (y) *y = yy;
+    if (m) *m = mm;
+    if (d) *d = dd;
+    return 0;
+}
+
+int util_date_valid(const char *date8) {
+    return parse_date8(date8, NULL, NULL, NULL) == 0;
+}
+
+int util_date_add_days(const char *date8, int delta_days, char out[9]) {
+    int y = 0, m = 0, d = 0;
+    if (parse_date8(date8, &y, &m, &d) != 0) return -1;
+    int64_t days = util_days_from_civil(y, (unsigned)m, (unsigned)d);
+    days += (int64_t)delta_days;
+    int ry = 0, rm = 0, rd = 0;
+    util_civil_from_days(days, &ry, &rm, &rd);
+    if (ry < 1970 || ry > 9999) return -1;
+    if (out) {
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "%04d%02d%02d", ry, rm, rd);
+        memcpy(out, tmp, 9);
+    }
+    return 0;
+}
+
+int util_date_diff_days(const char *later8, const char *earlier8) {
+    int ly = 0, lm = 0, ld = 0, ey = 0, em = 0, ed = 0;
+    if (parse_date8(later8, &ly, &lm, &ld) != 0) return INT_MIN;
+    if (parse_date8(earlier8, &ey, &em, &ed) != 0) return INT_MIN;
+    int64_t ldays = util_days_from_civil(ly, (unsigned)lm, (unsigned)ld);
+    int64_t edays = util_days_from_civil(ey, (unsigned)em, (unsigned)ed);
+    int64_t diff = ldays - edays;
+    if (diff > INT_MAX) return INT_MAX;
+    if (diff < INT_MIN + 1) return INT_MIN + 1;
+    return (int)diff;
+}
+
+int64_t util_epoch_from_local(int y, int m, int d, int hh, int mm, int ss) {
+    if (y < 1970 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 ||
+        hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+        return -1;
+    }
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = y - 1900;
+    tmv.tm_mon = m - 1;
+    tmv.tm_mday = d;
+    tmv.tm_hour = hh;
+    tmv.tm_min = mm;
+    tmv.tm_sec = ss;
+    tmv.tm_isdst = -1;
+    time_t t = mktime(&tmv);
+    if (t == (time_t)-1) return -1;
+    /* Reject times that mktime normalized (e.g. Feb 30 -> Mar 2). */
+    if (tmv.tm_year != y - 1900 || tmv.tm_mon != m - 1 ||
+        tmv.tm_mday != d || tmv.tm_hour != hh || tmv.tm_min != mm ||
+        tmv.tm_sec != ss) {
+        return -1;
+    }
+    return (int64_t)t;
+}
+
+static int parse_fixed_digits(const char *p, int count, int *out) {
+    int value = 0;
+    for (int i = 0; i < count; i++) {
+        if (!isdigit((unsigned char)p[i])) return -1;
+        value = value * 10 + (p[i] - '0');
+    }
+    *out = value;
+    return 0;
+}
+
+int util_parse_epoch_or_iso(const char *s, int64_t *out_epoch) {
+    if (!s || s[0] == '\0' || !out_epoch) return -1;
+    int all_digits = 1;
+    for (const char *p = s; *p; p++) {
+        if (!isdigit((unsigned char)*p)) {
+            all_digits = 0;
+            break;
+        }
+    }
+    if (all_digits) {
+        errno = 0;
+        char *end = NULL;
+        unsigned long long v = strtoull(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0' || v > (unsigned long long)INT64_MAX) {
+            return -1;
+        }
+        *out_epoch = (int64_t)v;
+        return 0;
+    }
+    if (strlen(s) != 19) return -1;
+    if (s[4] != '-' || s[7] != '-' ||
+        (s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':') {
+        return -1;
+    }
+    int y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
+    if (parse_fixed_digits(s, 4, &y) != 0 ||
+        parse_fixed_digits(s + 5, 2, &mo) != 0 ||
+        parse_fixed_digits(s + 8, 2, &d) != 0 ||
+        parse_fixed_digits(s + 11, 2, &hh) != 0 ||
+        parse_fixed_digits(s + 14, 2, &mi) != 0 ||
+        parse_fixed_digits(s + 17, 2, &ss) != 0) {
+        return -1;
+    }
+    int64_t epoch = util_epoch_from_local(y, mo, d, hh, mi, ss);
+    if (epoch < 0) return -1;
+    *out_epoch = epoch;
+    return 0;
 }

@@ -75,6 +75,7 @@ typedef struct {
 
 typedef struct {
     char display[128];
+    char path[256]; /* relative cgroup path, e.g. "system.slice/x.service" */
     int seen;
     unsigned long long seen_gen;
     int has_identity;
@@ -2076,6 +2077,18 @@ static int service_index_find(const collectors_ctx_t *ctx, uint64_t h) {
     return -1;
 }
 
+int collectors_ctx_service_path(const collectors_ctx_t *ctx, uint64_t path_hash,
+                                char *out, size_t outsz) {
+    if (!ctx || !out || outsz == 0) return -1;
+    out[0] = '\0';
+    int slot = service_index_find(ctx, path_hash);
+    if (slot < 0 || (size_t)slot >= ctx->service_count) return -1;
+    const service_state_t *ss = &ctx->services[slot];
+    if (!ss->has_identity || ss->path[0] == '\0') return -1;
+    copy_str(out, outsz, ss->path);
+    return 0;
+}
+
 static int service_identity_equal(const metrics_service_t *a,
                                    const metrics_service_t *b) {
     return a->path_hash == b->path_hash && a->dev == b->dev && a->ino == b->ino;
@@ -2153,7 +2166,8 @@ static void service_topk_offer(collectors_ctx_t *ctx, int mode_idx,
  * child dirfd.
  */
 static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
-                            uint64_t base_hash, double now) {
+                            uint64_t base_hash, const char *parent_path,
+                            double now) {
     if (depth > COLLECTORS_MAX_CGROUP_DEPTH) {
         close(parent_dirfd);
         return;
@@ -2181,6 +2195,24 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
         uint64_t h = base_hash;
         if (depth > 0) h = fnv_byte(h, (unsigned char)'/');
         h = fnv_str(h, ent->d_name);
+        char child_path[256];
+        size_t cpo = 0;
+        if (depth > 0 && parent_path[0] != '\0') {
+            size_t plen = strlen(parent_path);
+            if (plen > sizeof(child_path) - 2) {
+                plen = sizeof(child_path) - 2;
+            }
+            memcpy(child_path, parent_path, plen);
+            cpo = plen;
+            child_path[cpo++] = '/';
+        }
+        size_t nlen = strlen(ent->d_name);
+        if (nlen > sizeof(child_path) - 1 - cpo) {
+            nlen = sizeof(child_path) - 1 - cpo;
+        }
+        memcpy(child_path + cpo, ent->d_name, nlen);
+        cpo += nlen;
+        child_path[cpo] = '\0';
 
         char display[128];
         if (classify_service(ent->d_name, display, sizeof(display))) {
@@ -2217,6 +2249,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                         }
                     }
                     copy_str(ss->display, sizeof(ss->display), display);
+                    copy_str(ss->path, sizeof(ss->path), child_path);
                     ss->seen = 1;
                     ss->seen_gen = ctx->service_generation;
 
@@ -2273,7 +2306,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                 }
             }
         }
-        scan_cgroup_dir(ctx, cfd, depth + 1, h, now);
+        scan_cgroup_dir(ctx, cfd, depth + 1, h, child_path, now);
     }
     closedir(dir);
 }
@@ -2310,7 +2343,7 @@ static void sample_services(collectors_ctx_t *ctx, double now,
     int root_fd = open(ctx->paths.cgroup_root,
                        O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root_fd >= 0) {
-        scan_cgroup_dir(ctx, root_fd, 0, FNV_OFFSET_BASIS, now);
+        scan_cgroup_dir(ctx, root_fd, 0, FNV_OFFSET_BASIS, "", now);
     }
     /* Prune disappeared cgroups and return their state slots to a free list
      * so baseline lookup/allocation stays O(1) amortized. */

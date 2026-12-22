@@ -110,6 +110,15 @@ int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
  */
 double collectors_ctx_next_due(const collectors_ctx_t *ctx);
 
+/*
+ * Look up the cgroup v2 relative path (e.g. "system.slice/x.service") for a
+ * service path_hash observed by ctx. Returns 0 and writes a NUL-terminated
+ * path on success, -1 when unknown. Used by the v0.4a daemon to populate
+ * meta/services.tsv.
+ */
+int collectors_ctx_service_path(const collectors_ctx_t *ctx, uint64_t path_hash,
+                                char *out, size_t outsz);
+
 /* Current CLOCK_MONOTONIC time in seconds. */
 double collectors_monotonic_now(void);
 

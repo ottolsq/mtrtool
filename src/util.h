@@ -2,6 +2,7 @@
 #define MTRTOOL_UTIL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,6 +49,56 @@ int util_locale_is_utf8(void);
 int util_locale_ensure_utf8(void);
 int util_locale_ensure_utf8_candidates(const char *const *candidates,
                                        size_t count);
+
+/* ---------------- wall-clock / local-date helpers (v0.4a) ---------------- */
+
+/*
+ * Test-only wall-clock injection: when MTRTOOL_TEST_NOW_EPOCH is set to a
+ * non-negative integer epoch, util_test_now_env() returns 1 and writes it to
+ * *out. Never set this variable in production; documented in README.
+ */
+int util_test_now_env(int64_t *out);
+
+/* Current wall-clock epoch seconds (injected value when test env is set). */
+int64_t util_now_epoch(void);
+
+/* Local date as "YYYYMMDD" (9 bytes incl. NUL) for the epoch. */
+void util_format_local_date(int64_t epoch, char out[9]);
+
+/* Local "YYYY-MM-DD HH:MM:SS" and ISO-8601 with numeric UTC offset. */
+void util_format_local_datetime(int64_t epoch, char *out, size_t outsz);
+void util_format_local_iso8601(int64_t epoch, char *out, size_t outsz);
+
+/* Local hour/minute/second for the epoch. Returns 0 on success. */
+int util_local_hms(int64_t epoch, int *hour, int *minute, int *second);
+
+/* Validate a "YYYYMMDD" local date (9 chars, valid calendar date). */
+int util_date_valid(const char *date8);
+
+/* Civil-date helpers (days since 1970-01-01, timezone-free). */
+int64_t util_days_from_civil(int y, unsigned m, unsigned d);
+void util_civil_from_days(int64_t z, int *y, int *m, int *d);
+
+/* Add delta days to "YYYYMMDD"; returns 0 on success, -1 on invalid input. */
+int util_date_add_days(const char *date8, int delta_days, char out[9]);
+
+/*
+ * Whole-day difference later - earlier between two "YYYYMMDD" local dates.
+ * Returns 0 when equal; negative when later is before earlier (INT_MIN on
+ * invalid input).
+ */
+int util_date_diff_days(const char *later8, const char *earlier8);
+
+/*
+ * Parse an integer epoch (non-negative decimal) or a local
+ * "YYYY-MM-DD HH:MM:SS" / "YYYY-MM-DDTHH:MM:SS" timestamp. Returns 0 and sets
+ * *out_epoch on success, -1 on invalid input.
+ */
+int util_parse_epoch_or_iso(const char *s, int64_t *out_epoch);
+
+/* Convert a local civil time to epoch seconds via mktime(); returns -1 on
+ * invalid fields. */
+int64_t util_epoch_from_local(int y, int m, int d, int hh, int mm, int ss);
 
 #ifdef __cplusplus
 }

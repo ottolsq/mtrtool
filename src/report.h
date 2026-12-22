@@ -1,0 +1,133 @@
+#ifndef MTRTOOL_REPORT_H
+#define MTRTOOL_REPORT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "common.h"
+#include "config.h"
+#include "i18n.h"
+#include "storage.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * mtrtool v0.4a daily health report (last 24 h) generation, archiving,
+ * sending, persistence and retry scheduling.
+ *
+ * Architecture reference: docs/architecture-v0.4.md section 5.
+ * The same report_generate() function is used by the daemon's daily report
+ * and by `mtrtool report`. The report window is [now - window_seconds, now]
+ * inclusive; when the earliest host record in that window is more than two
+ * raw intervals after the requested start, the report uses the actual range
+ * and notes that less than the full window is covered.
+ */
+
+#define REPORT_RETRY_MAX_ATTEMPTS 3
+#define REPORT_RETRY_INTERVAL_SECONDS 300
+#define REPORT_DEFAULT_WINDOW_SECONDS 86400
+
+typedef struct {
+    int has_data;
+    int data_less_than_window;
+    int64_t requested_start;
+    int64_t window_start; /* effective display start */
+    int64_t window_end;
+    int64_t first_epoch;
+    int64_t last_epoch;
+    size_t host_records;
+    size_t expected_records;
+    size_t alert_triggered;
+    size_t alert_escalated;
+    size_t alert_recovered;
+    size_t alert_send_failed;
+    size_t sampling_gaps;
+    size_t report_sent;
+    size_t report_failed;
+    size_t mount_count;
+    size_t service_count;
+    double avg_cpu_pct;
+    double peak_cpu_pct;
+    double avg_mem_used_mb;
+    double peak_mem_used_mb;
+    double avg_mem_util_pct;
+    double peak_mem_util_pct;
+} report_meta_t;
+
+/*
+ * Build the localized plain-text report for [now_epoch - window_seconds,
+ * now_epoch]. Always allocates *out_text (caller frees) even when storage has
+ * no data (meta->has_data == 0 and sections show "--"/no data). Returns
+ * MTRTOOL_OK, or a negative status on OOM / storage I/O error.
+ */
+int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
+                    int64_t window_seconds, char **out_text,
+                    report_meta_t *meta);
+
+/* Localized HH:MM helpers for [report] daily_time. */
+void report_daily_time_hm(const config_t *cfg, int *hour, int *minute);
+
+/*
+ * Decide whether the daemon should attempt the daily report at now_epoch.
+ * Returns 1 when due (fills today_date "YYYY-MM-DD"; *out_is_retry = 1 for a
+ * pending retry of today's failed report, 0 for the first attempt/catch-up)
+ * and 0 otherwise.
+ *
+ * Rules:
+ *  - same local date is sent at most once (state->last_report_date);
+ *  - first due check is local time >= daily_time, so a daemon started after
+ *    daily_time catches up once when today's report has not been handled;
+ *  - failures retry up to max_attempts total, at least retry_interval_seconds
+ *    after the previous attempt (state persists pending date, count, epoch).
+ */
+int report_should_attempt(const storage_state_t *state, int64_t now_epoch,
+                          int daily_hour, int daily_min,
+                          int retry_interval_seconds, int max_attempts,
+                          char today_date[16], int *out_is_retry);
+
+typedef struct {
+    int attempted;
+    int sent;
+    int no_data;
+    int archived;
+    int64_t now_epoch;
+    int64_t window_start;
+    int64_t window_end;
+    char today_date[16];
+    char archive_path[STORAGE_PATH_MAX];
+    char error[CONFIG_STR_MAX];
+    report_meta_t meta;
+} report_attempt_result_t;
+
+/*
+ * Generate + (when data exists) archive + send + persist state + write
+ * report_sent/report_failed/report_skipped events for one attempt at
+ * now_epoch. manual != 0 is used by `mtrtool report --send` (send regardless
+ * of daily_time); scheduled daemon calls pass manual = 0.
+ *
+ * Archive path: reports/report-YYYYMMDD-HHMM.txt (local date/time of
+ * now_epoch), written and fsynced before sending. On success state gets
+ * last_report_date = today and pending/fail state is cleared; on failure the
+ * pending date/count/last attempt epoch are persisted for the retry scheduler.
+ * Returns STORAGE_OK when the attempt completed (inspect res->sent/no_data),
+ * or a negative status on invalid arguments / storage directory failure.
+ */
+int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
+                   storage_state_t *state, int manual,
+                   report_attempt_result_t *res);
+
+/*
+ * `mtrtool report [--send]` CLI implementation. Without send: generate and
+ * print to stdout only (no archive/state/events). With send: archive, send
+ * via Feishu, update state and events. Prints localized diagnostics and
+ * returns process exit code 0 (success) or 1 (error/no data).
+ */
+int report_cli_run(const config_t *cfg, int send);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MTRTOOL_REPORT_H */
