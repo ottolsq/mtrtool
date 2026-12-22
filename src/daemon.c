@@ -128,13 +128,13 @@ static void stderr_fmt(i18n_lang_t lang, const char *key, ...) {
 
 /* ---------------- event / throttle helpers ---------------- */
 
-static void daemon_event(const config_t *cfg, i18n_lang_t lang, int64_t ts,
-                         const char *type, const char *level,
-                         const char *message_key,
-                         const storage_event_extra_t *extra) {
-    if (!cfg->storage_enabled) return;
-    (void)storage_event_append(cfg->storage_dir, ts, type, level,
-                               i18n_get_for(lang, message_key), extra);
+static int daemon_event(const config_t *cfg, i18n_lang_t lang, int64_t ts,
+                        const char *type, const char *level,
+                        const char *message_key,
+                        const storage_event_extra_t *extra) {
+    if (!cfg->storage_enabled) return STORAGE_OK;
+    return storage_event_append(cfg->storage_dir, ts, type, level,
+                                i18n_get_for(lang, message_key), extra);
 }
 
 typedef struct {
@@ -1103,8 +1103,14 @@ int daemon_run(const config_t *cfg) {
     throttle_t throttle;
     memset(&throttle, 0, sizeof(throttle));
     if (storage_enabled) {
-        daemon_event(cfg, lang, start_wall, "daemon_start", "info",
-                     "event.daemon_start", NULL);
+        int evrc = daemon_event(cfg, lang, start_wall, "daemon_start", "info",
+                                "event.daemon_start", NULL);
+        if (evrc != STORAGE_OK) {
+            stderr_fmt(lang, "daemon.err.event", storage_strerror(evrc));
+            collectors_ctx_destroy(ctx);
+            storage_lock_release(&lock);
+            return MTRTOOL_ERR_IO;
+        }
         daemon_run_cleanup(cfg, lang, start_wall, mono_start, &throttle);
     }
     const char *storage_desc =

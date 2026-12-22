@@ -286,6 +286,8 @@ static const i18n_entry_t k_entries[] = {
      "mtrtool daemon: cannot acquire the single-instance lock: %s\n"},
     {"daemon.err.init", "mtrtool daemon: 初始化失败：%s\n",
      "mtrtool daemon: initialization failed: %s\n"},
+    {"daemon.err.event", "mtrtool daemon: 无法写入启动事件日志：%s\n",
+     "mtrtool daemon: cannot write startup event log: %s\n"},
     {"daemon.warn.webhook_missing",
      "mtrtool daemon: 警告：告警已启用但未配置飞书 webhook；告警将记录为发送失败。\n",
      "mtrtool daemon: warning: alerts are enabled but no Feishu webhook is configured; alerts will be recorded as send failures.\n"},

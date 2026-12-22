@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "i18n.h"
@@ -1030,6 +1032,58 @@ static int export_service(csv_ctx_t *csv, const char *storage_dir,
     return rc;
 }
 
+/* Test-only synchronization point after export holds+validates the output
+ * parent dirfd and before creating/committing temp files. */
+static void export_parent_test_barrier(void) {
+    const char *dir = getenv("MTRTOOL_TEST_EXPORT_PARENT_BARRIER");
+    if (!dir || dir[0] == '\0') return;
+    char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
+    int rn = snprintf(ready, sizeof(ready), "%s/ready", dir);
+    int gn = snprintf(go, sizeof(go), "%s/go", dir);
+    if (rn <= 0 || (size_t)rn >= sizeof(ready) || gn <= 0 ||
+        (size_t)gn >= sizeof(go)) {
+        return;
+    }
+    int fd = open(ready, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 1000; i++) {
+        if (access(go, F_OK) == 0) break;
+        usleep(10000);
+    }
+}
+
+/* Split an output file path into parent directory and final basename. */
+static int split_out_path(const char *out_path, char *parent, size_t psz,
+                          char *base, size_t bsz) {
+    if (!out_path || out_path[0] == '\0' || !parent || !base || psz == 0 ||
+        bsz == 0) {
+        return -1;
+    }
+    char buf[STORAGE_PATH_MAX];
+    size_t len = strlen(out_path);
+    if (len == 0 || len >= sizeof(buf)) return -1;
+    memcpy(buf, out_path, len + 1);
+    while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
+    char *slash = strrchr(buf, '/');
+    const char *bn;
+    if (!slash) {
+        snprintf(parent, psz, ".");
+        bn = buf;
+    } else if (slash == buf) {
+        snprintf(parent, psz, "/");
+        bn = slash + 1;
+    } else {
+        *slash = '\0';
+        if (snprintf(parent, psz, "%s", buf) >= (int)psz) return -1;
+        bn = slash + 1;
+    }
+    if (bn[0] == '\0' || strcmp(bn, ".") == 0 || strcmp(bn, "..") == 0) {
+        return -1;
+    }
+    if (snprintf(base, bsz, "%s", bn) >= (int)bsz) return -1;
+    return 0;
+}
+
 int history_export_run(const config_t *cfg, int64_t start, int64_t end,
                        const char *type, const char *name,
                        const char *out_path, size_t *out_rows,
@@ -1074,32 +1128,85 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
         name[0] == '\0') {
         return -2;
     }
-    if (export_out_aliases_storage(cfg->storage_dir, out_path)) {
-        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
+    char parent_raw[STORAGE_PATH_MAX], out_base[NAME_MAX + 1];
+    if (split_out_path(out_path, parent_raw, sizeof(parent_raw), out_base,
+                       sizeof(out_base)) != 0) {
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
+                        strerror(EINVAL));
         return -1;
     }
-    /* Write to a same-directory temporary file and atomically rename on
-       success so a read/write failure never truncates an existing output. */
-    char tmpl[STORAGE_PATH_MAX + 32];
-    int tn = snprintf(tmpl, sizeof(tmpl), "%s.tmp.XXXXXX", out_path);
-    if (tn < 0 || (size_t)tn >= sizeof(tmpl)) {
+    /* Hold the actual output parent directory dirfd from before alias
+       checking through temp creation/commit/cleanup: replacing the parent
+       path afterwards cannot redirect temp/rename into storage. */
+    int pfd = open(parent_raw, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pfd < 0) {
+        int saved = errno;
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
+                        strerror(saved));
+        return -1;
+    }
+    char parent_real[PATH_MAX];
+    char fdl[64];
+    snprintf(fdl, sizeof(fdl), "/proc/self/fd/%d", pfd);
+    if (realpath(fdl, parent_real) == NULL) {
+        int saved = errno;
+        close(pfd);
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
+                        strerror(saved));
+        return -1;
+    }
+    char actual_path[PATH_MAX];
+    int apn;
+    if (strcmp(parent_real, "/") == 0) {
+        apn = snprintf(actual_path, sizeof(actual_path), "/%s", out_base);
+    } else {
+        apn = snprintf(actual_path, sizeof(actual_path), "%s/%s", parent_real,
+                       out_base);
+    }
+    if (apn <= 0 || (size_t)apn >= sizeof(actual_path)) {
+        close(pfd);
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
                         strerror(ENAMETOOLONG));
         return -1;
     }
-    int tfd = mkstemp(tmpl);
-    if (tfd < 0) {
-        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
-                        strerror(errno));
+    if (export_out_aliases_storage(cfg->storage_dir, actual_path)) {
+        close(pfd);
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
         return -1;
     }
-    /* Keep the temporary/output file private (0600): never widen permissions
-       or bypass umask when committing the result. */
+    export_parent_test_barrier();
+    /* Create the temporary file relative to the held parent dirfd with
+       O_EXCL|O_NOFOLLOW; keep it private (0600) and commit with renameat. */
+    static unsigned long export_seq = 0;
+    char tmpname[128];
+    int tfd = -1;
+    for (int attempt = 0; attempt < 128; attempt++) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int tn = snprintf(tmpname, sizeof(tmpname),
+                          ".mtrtool_export_%ld_%lu_%ld_%d.tmp",
+                          (long)getpid(), ++export_seq, (long)ts.tv_nsec,
+                          attempt);
+        if (tn < 0 || (size_t)tn >= sizeof(tmpname)) break;
+        tfd = openat(pfd, tmpname,
+                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                     0600);
+        if (tfd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (tfd < 0) {
+        int saved = errno;
+        close(pfd);
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
+                        strerror(saved));
+        return -1;
+    }
     FILE *fp = fdopen(tfd, "wb");
     if (!fp) {
         int saved = errno;
         close(tfd);
-        unlink(tmpl);
+        (void)unlinkat(pfd, tmpname, 0);
+        close(pfd);
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
                         strerror(saved));
         return -1;
@@ -1138,18 +1245,19 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
     }
     if (rc == 0 && csv.rows == 0) {
         /* No data must not create or touch the destination file. */
-        unlink(tmpl);
+        (void)unlinkat(pfd, tmpname, 0);
         rc = HISTORY_EXPORT_NO_DATA;
     } else if (rc == 0) {
-        if (rename(tmpl, out_path) != 0) {
+        if (renameat(pfd, tmpname, pfd, out_base) != 0) {
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                             strerror(errno));
             rc = -1;
         }
     }
     if (rc != 0 && rc != HISTORY_EXPORT_NO_DATA) {
-        unlink(tmpl);
+        (void)unlinkat(pfd, tmpname, 0);
     }
+    close(pfd);
     if (rc == -2 && errbuf && errbuf_sz > 0) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.read",
                         "invalid arguments");

@@ -350,20 +350,28 @@ static int path_join(char *out, size_t outsz, const char *dir,
 static int open_storage_root_dir(const char *storage_dir);
 static int open_storage_subdir_at(int rootfd, const char *sub);
 
-/* Protected storage-root identities: after a lock is acquired for a path,
- * every reopen must resolve (without following any symlink component) to the
- * same root dev/ino. An ancestor directory replaced by a different tree is
- * rejected instead of silently redirecting appends/cleanup to another tree. */
-#define STORAGE_PROTECTED_ROOTS 32
-typedef struct {
-    int used;
+/* Active storage-root handles bound to lock lifetime. Unlike a bounded cache,
+ * active roots are never evicted: while a lock is held, every storage
+ * operation validates the path component walk and root dev/ino against this
+ * entry and uses the pinned validated root dirfd (or a validated per-process
+ * fd when inherited into a fork child). */
+typedef struct storage_active_root {
+    struct storage_active_root *next;
     char path[STORAGE_PATH_MAX];
     dev_t dev;
     ino_t ino;
-    unsigned long seq;
-} protected_root_t;
-static protected_root_t g_protected_roots[STORAGE_PROTECTED_ROOTS];
-static unsigned long g_protected_seq;
+    int rootfd;
+    pid_t owner_pid;
+    int refs;
+} storage_active_root_t;
+static storage_active_root_t *g_active_roots;
+
+static storage_active_root_t *storage_active_find(const char *abs_path) {
+    for (storage_active_root_t *e = g_active_roots; e; e = e->next) {
+        if (strcmp(e->path, abs_path) == 0) return e;
+    }
+    return NULL;
+}
 
 /* Normalize an absolute or relative directory path into absolute canonical
  * form without resolving symlinks, rejecting "." and ".." components (never
@@ -491,67 +499,106 @@ static int open_storage_root_dir(const char *storage_dir) {
         errno = EINVAL;
         return -1;
     }
-    int fd = open_validated_dir_abs(abs_path, 0, 0, NULL, 0);
-    if (fd < 0) return fd;
+    storage_active_root_t *active = storage_active_find(abs_path);
+    int curfd = open_validated_dir_abs(abs_path, 0, 0, NULL, 0);
+    if (curfd < 0) return curfd;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        close(fd);
+    if (fstat(curfd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        close(curfd);
         errno = ENOTDIR;
         return -1;
     }
-    for (size_t i = 0; i < STORAGE_PROTECTED_ROOTS; i++) {
-        if (!g_protected_roots[i].used) continue;
-        if (strcmp(g_protected_roots[i].path, abs_path) != 0) continue;
-        if (g_protected_roots[i].dev != st.st_dev ||
-            g_protected_roots[i].ino != st.st_ino) {
-            close(fd);
+    if (active) {
+        if (active->dev != st.st_dev || active->ino != st.st_ino) {
+            close(curfd);
             errno = ESTALE;
             return -1;
         }
-        break;
+        if (active->owner_pid == getpid() && active->rootfd >= 0) {
+            int dupfd = dup(active->rootfd);
+            close(curfd);
+            if (dupfd < 0) return -1;
+            return dupfd;
+        }
+        /* Fork child inherited only a stale/closed fd number: use the newly
+           validated fd for the same root identity. */
+        return curfd;
     }
-    return fd;
+    return curfd;
 }
 
-static void storage_protect_root(const char *storage_dir, int rootfd) {
+/* Register/refcount a validated root after a lock file was acquired.
+ * Consumes *rootfd_ptr (sets it to -1) on success. norm_out receives the
+ * normalized root path used to release the binding. */
+static int storage_register_active_root(const char *storage_dir,
+                                        int *rootfd_ptr,
+                                        char *norm_out,
+                                        size_t norm_sz) {
     char abs_path[STORAGE_PATH_MAX];
     if (storage_norm_path(storage_dir, abs_path, sizeof(abs_path)) != 0) {
-        return;
+        return -1;
     }
     struct stat st;
-    if (fstat(rootfd, &st) != 0) return;
-    size_t slot = STORAGE_PROTECTED_ROOTS;
-    for (size_t i = 0; i < STORAGE_PROTECTED_ROOTS; i++) {
-        if (g_protected_roots[i].used &&
-            strcmp(g_protected_roots[i].path, abs_path) == 0) {
-            slot = i;
-            break;
+    if (fstat(*rootfd_ptr, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    storage_active_root_t *e = storage_active_find(abs_path);
+    if (!e) {
+        e = calloc(1, sizeof(*e));
+        if (!e) return -1;
+        snprintf(e->path, sizeof(e->path), "%s", abs_path);
+        e->dev = st.st_dev;
+        e->ino = st.st_ino;
+        e->rootfd = *rootfd_ptr;
+        e->owner_pid = getpid();
+        e->refs = 1;
+        e->next = g_active_roots;
+        g_active_roots = e;
+        *rootfd_ptr = -1;
+    } else {
+        if (e->dev != st.st_dev || e->ino != st.st_ino) {
+            errno = ESTALE;
+            return -1;
         }
-    }
-    if (slot == STORAGE_PROTECTED_ROOTS) {
-        for (size_t i = 0; i < STORAGE_PROTECTED_ROOTS; i++) {
-            if (!g_protected_roots[i].used) {
-                slot = i;
-                break;
-            }
+        if (e->owner_pid != getpid()) {
+            /* Child copy: old fd number belongs to parent/closed; adopt the
+               freshly validated fd for this process. */
+            e->rootfd = *rootfd_ptr;
+            e->owner_pid = getpid();
+            *rootfd_ptr = -1;
+        } else {
+            close(*rootfd_ptr);
+            *rootfd_ptr = -1;
         }
+        e->refs++;
     }
-    if (slot == STORAGE_PROTECTED_ROOTS) {
-        size_t oldest = 0;
-        for (size_t i = 1; i < STORAGE_PROTECTED_ROOTS; i++) {
-            if (g_protected_roots[i].seq <
-                g_protected_roots[oldest].seq) {
-                oldest = i;
-            }
-        }
-        slot = oldest;
+    if (norm_out && norm_sz > 0) {
+        snprintf(norm_out, norm_sz, "%s", abs_path);
     }
-    g_protected_roots[slot].used = 1;
-    snprintf(g_protected_roots[slot].path,
-             sizeof(g_protected_roots[slot].path), "%s", abs_path);
-    g_protected_roots[slot].dev = st.st_dev;
-    g_protected_roots[slot].ino = st.st_ino;
-    g_protected_roots[slot].seq = ++g_protected_seq;
+    return 0;
+}
+
+static void storage_release_active_root(const char *norm_path) {
+    if (!norm_path || norm_path[0] == '\0') return;
+    storage_active_root_t *prev = NULL;
+    storage_active_root_t *e = g_active_roots;
+    while (e) {
+        if (strcmp(e->path, norm_path) == 0) break;
+        prev = e;
+        e = e->next;
+    }
+    if (!e) return;
+    if (e->refs > 1) {
+        e->refs--;
+        return;
+    }
+    if (prev) {
+        prev->next = e->next;
+    } else {
+        g_active_roots = e->next;
+    }
+    if (e->owner_pid == getpid() && e->rootfd >= 0) {
+        close(e->rootfd);
+    }
+    free(e);
 }
 
 /* Public validated-root opener for modules (report archives/receipts) that
@@ -581,14 +628,7 @@ int storage_ensure_dirs(const char *storage_dir, char *errbuf,
         }
         return STORAGE_ERR_INVALID;
     }
-    int protected = 0;
-    for (size_t pi = 0; pi < STORAGE_PROTECTED_ROOTS; pi++) {
-        if (g_protected_roots[pi].used &&
-            strcmp(g_protected_roots[pi].path, abs_path) == 0) {
-            protected = 1;
-            break;
-        }
-    }
+    int protected = storage_active_find(abs_path) != NULL;
     int rootfd;
     if (protected) {
         /* Never create directories in a path that now resolves to a
@@ -1814,6 +1854,70 @@ static void copy_field(char *dst, size_t dstsz, const char *src) {
     dst[n] = '\0';
 }
 
+typedef struct {
+    char (*keys)[STORAGE_HASH_HEX_SIZE];
+    unsigned char *used;
+    size_t cap;
+    size_t count;
+} cleanup_hash_set_t;
+
+static void cleanup_set_free(cleanup_hash_set_t *set) {
+    free(set->keys);
+    free(set->used);
+    memset(set, 0, sizeof(*set));
+}
+
+static int cleanup_set_grow(cleanup_hash_set_t *set, size_t ncap) {
+    char (*nk)[STORAGE_HASH_HEX_SIZE] = calloc(ncap, sizeof(*nk));
+    unsigned char *nu = calloc(ncap, 1);
+    if (!nk || !nu) {
+        free(nk);
+        free(nu);
+        return -1;
+    }
+    for (size_t i = 0; i < set->cap; i++) {
+        if (!set->used[i]) continue;
+        size_t slot = storage_hash_fnv1a64(set->keys[i]) & (ncap - 1);
+        while (nu[slot]) slot = (slot + 1) & (ncap - 1);
+        memcpy(nk[slot], set->keys[i], STORAGE_HASH_HEX_SIZE);
+        nu[slot] = 1;
+    }
+    free(set->keys);
+    free(set->used);
+    set->keys = nk;
+    set->used = nu;
+    set->cap = ncap;
+    return 0;
+}
+
+static int cleanup_set_contains(const cleanup_hash_set_t *set,
+                                const char *hash) {
+    if (set->cap == 0) return 0;
+    size_t slot = storage_hash_fnv1a64(hash) & (set->cap - 1);
+    while (set->used[slot]) {
+        if (strcmp(set->keys[slot], hash) == 0) return 1;
+        slot = (slot + 1) & (set->cap - 1);
+    }
+    return 0;
+}
+
+static int cleanup_set_add(cleanup_hash_set_t *set, const char *hash) {
+    if (set->cap == 0) {
+        if (cleanup_set_grow(set, 64) != 0) return -1;
+    } else if ((set->count + 1) * 10 >= set->cap * 7) {
+        if (cleanup_set_grow(set, set->cap * 2) != 0) return -1;
+    }
+    size_t slot = storage_hash_fnv1a64(hash) & (set->cap - 1);
+    while (set->used[slot]) {
+        if (strcmp(set->keys[slot], hash) == 0) return 0;
+        slot = (slot + 1) & (set->cap - 1);
+    }
+    memcpy(set->keys[slot], hash, STORAGE_HASH_HEX_SIZE);
+    set->used[slot] = 1;
+    set->count++;
+    return 0;
+}
+
 static int parse_mount_row(const tsv_fields_t *f, storage_mount_meta_t *m) {
     if (f->count < 5) return -1;
     char hash[STORAGE_HASH_HEX_SIZE];
@@ -1830,15 +1934,29 @@ static int parse_mount_row(const tsv_fields_t *f, storage_mount_meta_t *m) {
     return 0;
 }
 
-static int parse_service_row(const tsv_fields_t *f, storage_service_meta_t *s) {
-    if (f->count < 3) return -1;
+/* Parse one services.tsv line directly without materializing a row array. */
+static int parse_service_line(const char *line, storage_service_meta_t *s) {
+    if (!line || !s) return -1;
+    const char *tab1 = strchr(line, '\t');
+    if (!tab1) return -1;
+    const char *tab2 = strchr(tab1 + 1, '\t');
+    if (!tab2) return -1;
+    size_t hlen = (size_t)(tab1 - line);
+    if (hlen == 0 || hlen >= STORAGE_HASH_HEX_SIZE) return -1;
+    char raw[STORAGE_HASH_HEX_SIZE];
+    memcpy(raw, line, hlen);
+    raw[hlen] = '\0';
     char hash[STORAGE_HASH_HEX_SIZE];
-    if (normalize_hash_hex(f->cols[0], hash) != 0) return -1;
+    if (normalize_hash_hex(raw, hash) != 0) return -1;
+    const char *p2 = tab1 + 1;
+    size_t p2len = (size_t)(tab2 - p2);
+    const char *p3 = tab2 + 1;
+    const char *tab3 = strchr(p3, '\t');
+    size_t p3len = tab3 ? (size_t)(tab3 - p3) : strlen(p3);
     memset(s, 0, sizeof(*s));
     copy_field(s->hash, sizeof(s->hash), hash);
-    tsv_unescape_into(f->cols[1], strlen(f->cols[1]), s->path,
-                      sizeof(s->path));
-    tsv_unescape_into(f->cols[2], strlen(f->cols[2]), s->name, sizeof(s->name));
+    tsv_unescape_into(p2, p2len, s->path, sizeof(s->path));
+    tsv_unescape_into(p3, p3len, s->name, sizeof(s->name));
     return 0;
 }
 
@@ -1857,29 +1975,6 @@ static int rewrite_mounts_file_at(int dirfd, const char *name,
         tsv_escape_into(&b, entries[i].device);
         dbuf_putc(&b, '\t');
         tsv_escape_into(&b, entries[i].fstype);
-        dbuf_putc(&b, '\n');
-    }
-    int rc = STORAGE_OK;
-    if (b.oom) {
-        rc = STORAGE_ERR_NOMEM;
-    } else {
-        rc = write_atomic_text_at(dirfd, name, b.buf ? b.buf : "", b.len);
-    }
-    dbuf_free(&b);
-    return rc;
-}
-
-static int rewrite_services_file_at(int dirfd, const char *name,
-                                    const storage_service_meta_t *entries,
-                                    size_t count) {
-    dbuf_t b;
-    dbuf_init(&b);
-    for (size_t i = 0; i < count; i++) {
-        tsv_escape_into(&b, entries[i].hash);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].path);
-        dbuf_putc(&b, '\t');
-        tsv_escape_into(&b, entries[i].name);
         dbuf_putc(&b, '\n');
     }
     int rc = STORAGE_OK;
@@ -1966,101 +2061,270 @@ int storage_meta_upsert_mounts(const char *storage_dir,
     return rc;
 }
 
+typedef struct {
+    char hash[STORAGE_HASH_HEX_SIZE];
+    size_t item_idx;
+    size_t order;
+    int emitted;
+    int used;
+} svc_upsert_slot_t;
+
+typedef struct {
+    svc_upsert_slot_t *slots;
+    size_t cap;
+    size_t count;
+    size_t *order;
+    size_t order_count;
+} svc_upsert_map_t;
+
+static void normalize_service_item(const storage_service_meta_t *in,
+                                   storage_service_meta_t *out) {
+    memset(out, 0, sizeof(*out));
+    for (int k = 0; k < 16; k++) {
+        out->hash[k] = (char)tolower((unsigned char)in->hash[k]);
+    }
+    out->hash[16] = '\0';
+    copy_field(out->path, sizeof(out->path), in->path);
+    copy_field(out->name, sizeof(out->name), in->name);
+}
+
+static svc_upsert_slot_t *svc_upsert_find(svc_upsert_map_t *map,
+                                          const char *norm_hash) {
+    size_t slot = storage_hash_fnv1a64(norm_hash) & (map->cap - 1);
+    for (;;) {
+        svc_upsert_slot_t *e = &map->slots[slot];
+        if (!e->used) return NULL;
+        if (strcmp(e->hash, norm_hash) == 0) return e;
+        slot = (slot + 1) & (map->cap - 1);
+    }
+}
+
+static int svc_upsert_build_map(svc_upsert_map_t *map,
+                                const storage_service_meta_t *items,
+                                size_t count) {
+    size_t cap = 16;
+    while (cap < (count + 1) * 2) cap *= 2;
+    map->slots = calloc(cap, sizeof(*map->slots));
+    map->order = calloc(count ? count : 1, sizeof(*map->order));
+    if (!map->slots || !map->order) {
+        free(map->slots);
+        free(map->order);
+        memset(map, 0, sizeof(*map));
+        return -1;
+    }
+    map->cap = cap;
+    for (size_t i = 0; i < count; i++) {
+        char norm[STORAGE_HASH_HEX_SIZE];
+        if (!storage_is_hash_hex(items[i].hash)) {
+            free(map->slots);
+            free(map->order);
+            memset(map, 0, sizeof(*map));
+            return STORAGE_ERR_INVALID;
+        }
+        for (int k = 0; k < 16; k++) {
+            norm[k] = (char)tolower((unsigned char)items[i].hash[k]);
+        }
+        norm[16] = '\0';
+        size_t slot = storage_hash_fnv1a64(norm) & (cap - 1);
+        for (;;) {
+            svc_upsert_slot_t *e = &map->slots[slot];
+            if (!e->used) {
+                e->used = 1;
+                memcpy(e->hash, norm, STORAGE_HASH_HEX_SIZE);
+                e->item_idx = i;
+                e->order = map->order_count;
+                e->emitted = 0;
+                map->order[map->order_count++] = slot;
+                map->count++;
+                break;
+            }
+            if (strcmp(e->hash, norm) == 0) {
+                e->item_idx = i;
+                break;
+            }
+            slot = (slot + 1) & (cap - 1);
+        }
+    }
+    return STORAGE_OK;
+}
+
+static void svc_upsert_free_map(svc_upsert_map_t *map) {
+    free(map->slots);
+    free(map->order);
+    memset(map, 0, sizeof(*map));
+}
+
+static int write_service_line_fd(int fd, const storage_service_meta_t *s) {
+    dbuf_t line;
+    dbuf_init(&line);
+    tsv_escape_into(&line, s->hash);
+    dbuf_putc(&line, '\t');
+    tsv_escape_into(&line, s->path);
+    dbuf_putc(&line, '\t');
+    tsv_escape_into(&line, s->name);
+    dbuf_putc(&line, '\n');
+    int rc = STORAGE_OK;
+    if (line.oom) {
+        rc = STORAGE_ERR_NOMEM;
+    } else if (write_all_fd(fd, (const uint8_t *)line.buf, line.len) != 0) {
+        rc = STORAGE_ERR_IO;
+    }
+    dbuf_free(&line);
+    return rc;
+}
+
+/* Stream services.tsv in two passes (scan for change, then rewrite through an
+ * atomic temp file) using a hash index for input items and one parsed row at
+ * a time; never materializes a 4 KiB path struct per retained row. */
 int storage_meta_upsert_services(const char *storage_dir,
                                  const storage_service_meta_t *items,
                                  size_t count) {
     if (!storage_dir || (count > 0 && !items)) return STORAGE_ERR_INVALID;
     int meta_fd = open_subdir_checked(storage_dir, "meta", 1);
     if (meta_fd < 0) return STORAGE_ERR_IO;
-    tsv_fields_t *rows = NULL;
-    size_t row_count = 0;
-    int rc = load_tsv_at(meta_fd, "services.tsv", &rows, &row_count);
+    svc_upsert_map_t map;
+    memset(&map, 0, sizeof(map));
+    int rc = svc_upsert_build_map(&map, items, count);
     if (rc != STORAGE_OK) {
         close(meta_fd);
         return rc;
     }
-    storage_service_meta_t *entries = malloc((row_count + count + 1) *
-                                             sizeof(storage_service_meta_t));
-    if (!entries) {
-        free_tsv_rows(rows, row_count);
-        close(meta_fd);
-        return STORAGE_ERR_NOMEM;
-    }
-    size_t tcap = 16;
-    while (tcap < (row_count + count + 2) * 2) tcap *= 2;
-    int *table = malloc(tcap * sizeof(int));
-    if (!table) {
-        free(entries);
-        free_tsv_rows(rows, row_count);
-        close(meta_fd);
-        return STORAGE_ERR_NOMEM;
-    }
-    for (size_t i = 0; i < tcap; i++) table[i] = -1;
-    size_t n = 0;
-    for (size_t i = 0; i < row_count; i++) {
-        storage_service_meta_t s;
-        if (parse_service_row(&rows[i], &s) != 0) continue;
-        size_t slot = storage_hash_fnv1a64(s.hash) & (tcap - 1);
-        int found = -1;
-        for (;;) {
-            if (table[slot] < 0) break;
-            if (strcmp(entries[table[slot]].hash, s.hash) == 0) {
-                found = table[slot];
-                break;
-            }
-            slot = (slot + 1) & (tcap - 1);
-        }
-        if (found >= 0) {
-            entries[found] = s;
-        } else {
-            size_t idx = n++;
-            entries[idx] = s;
-            slot = storage_hash_fnv1a64(s.hash) & (tcap - 1);
-            while (table[slot] >= 0) slot = (slot + 1) & (tcap - 1);
-            table[slot] = (int)idx;
-        }
-    }
-    free_tsv_rows(rows, row_count);
+    /* Pass 1: determine whether any input row is new or changed. */
     int changed = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (!storage_is_hash_hex(items[i].hash)) {
-            rc = STORAGE_ERR_INVALID;
-            break;
+    int fd = open_regular_at(meta_fd, "services.tsv", O_RDONLY);
+    if (fd < 0 && errno != ENOENT) {
+        svc_upsert_free_map(&map);
+        close(meta_fd);
+        return STORAGE_ERR_IO;
+    }
+    if (fd >= 0) {
+        FILE *fp = fdopen(fd, "rb");
+        if (!fp) {
+            close(fd);
+            svc_upsert_free_map(&map);
+            close(meta_fd);
+            return STORAGE_ERR_IO;
         }
-        storage_service_meta_t normalized = items[i];
-        for (int k = 0; k < 16; k++) {
-            normalized.hash[k] =
-                (char)tolower((unsigned char)normalized.hash[k]);
-        }
-        normalized.hash[16] = '\0';
-        size_t slot = storage_hash_fnv1a64(normalized.hash) & (tcap - 1);
-        int found = -1;
-        for (;;) {
-            if (table[slot] < 0) break;
-            if (strcmp(entries[table[slot]].hash, normalized.hash) == 0) {
-                found = table[slot];
-                break;
+        char *line = NULL;
+        size_t cap = 0;
+        ssize_t nread;
+        while ((nread = getline(&line, &cap, fp)) != -1) {
+            while (nread > 0 &&
+                   (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
+                line[--nread] = '\0';
             }
-            slot = (slot + 1) & (tcap - 1);
-        }
-        if (found >= 0) {
-            if (memcmp(&entries[found], &normalized, sizeof(normalized)) != 0) {
-                entries[found] = normalized;
+            if (nread == 0) continue;
+            storage_service_meta_t s;
+            if (parse_service_line(line, &s) != 0) continue;
+            svc_upsert_slot_t *e = svc_upsert_find(&map, s.hash);
+            if (!e) continue;
+            storage_service_meta_t inorm;
+            normalize_service_item(&items[e->item_idx], &inorm);
+            if (strcmp(inorm.hash, s.hash) != 0 ||
+                strcmp(inorm.path, s.path) != 0 ||
+                strcmp(inorm.name, s.name) != 0) {
                 changed = 1;
             }
+            e->emitted = 1;
+        }
+        free(line);
+        if (ferror(fp)) {
+            fclose(fp);
+            svc_upsert_free_map(&map);
+            close(meta_fd);
+            return STORAGE_ERR_IO;
+        }
+        fclose(fp);
+    }
+    for (size_t i = 0; i < map.order_count; i++) {
+        svc_upsert_slot_t *e = &map.slots[map.order[i]];
+        if (!e->emitted) changed = 1;
+        e->emitted = 0;
+    }
+    if (!changed) {
+        svc_upsert_free_map(&map);
+        close(meta_fd);
+        return STORAGE_OK;
+    }
+    /* Pass 2: stream unique existing rows (updated in place if provided),
+       then append unseen input items in first-occurrence order. */
+    char tmp[256];
+    int tfd = atomic_temp_create_at(meta_fd, "services.tsv", tmp);
+    if (tfd < 0) {
+        svc_upsert_free_map(&map);
+        close(meta_fd);
+        return STORAGE_ERR_IO;
+    }
+    cleanup_hash_set_t seen;
+    memset(&seen, 0, sizeof(seen));
+    rc = STORAGE_OK;
+    fd = open_regular_at(meta_fd, "services.tsv", O_RDONLY);
+    if (fd < 0 && errno != ENOENT) {
+        rc = STORAGE_ERR_IO;
+    } else if (fd >= 0) {
+        FILE *fp = fdopen(fd, "rb");
+        if (!fp) {
+            close(fd);
+            rc = STORAGE_ERR_IO;
         } else {
-            size_t idx = n++;
-            entries[idx] = normalized;
-            while (table[slot] >= 0) slot = (slot + 1) & (tcap - 1);
-            table[slot] = (int)idx;
-            changed = 1;
+            char *line = NULL;
+            size_t cap = 0;
+            ssize_t nread;
+            while (rc == STORAGE_OK &&
+                   (nread = getline(&line, &cap, fp)) != -1) {
+                while (nread > 0 &&
+                       (line[nread - 1] == '\n' ||
+                        line[nread - 1] == '\r')) {
+                    line[--nread] = '\0';
+                }
+                if (nread == 0) continue;
+                storage_service_meta_t s;
+                if (parse_service_line(line, &s) != 0) continue;
+                svc_upsert_slot_t *e = svc_upsert_find(&map, s.hash);
+                if (e) {
+                    if (e->emitted) continue;
+                    storage_service_meta_t inorm;
+                    normalize_service_item(&items[e->item_idx], &inorm);
+                    rc = write_service_line_fd(tfd, &inorm);
+                    e->emitted = 1;
+                } else {
+                    if (cleanup_set_contains(&seen, s.hash)) continue;
+                    if (cleanup_set_add(&seen, s.hash) != 0) {
+                        rc = STORAGE_ERR_NOMEM;
+                        break;
+                    }
+                    rc = write_service_line_fd(tfd, &s);
+                }
+            }
+            free(line);
+            if (rc == STORAGE_OK && ferror(fp)) rc = STORAGE_ERR_IO;
+            fclose(fp);
         }
     }
-    if (rc == STORAGE_OK && changed) {
-        rc = rewrite_services_file_at(meta_fd, "services.tsv", entries, n);
+    for (size_t i = 0; rc == STORAGE_OK && i < map.order_count; i++) {
+        svc_upsert_slot_t *e = &map.slots[map.order[i]];
+        if (e->emitted) continue;
+        storage_service_meta_t inorm;
+        normalize_service_item(&items[e->item_idx], &inorm);
+        rc = write_service_line_fd(tfd, &inorm);
     }
-    free(table);
-    free(entries);
+    cleanup_set_free(&seen);
+    if (rc == STORAGE_OK && fsync(tfd) != 0) rc = STORAGE_ERR_IO;
+    if (close(tfd) != 0 && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
+    if (rc == STORAGE_OK &&
+        renameat(meta_fd, tmp, meta_fd, "services.tsv") != 0) {
+        rc = STORAGE_ERR_IO;
+    }
+    if (rc != STORAGE_OK) {
+        (void)unlinkat(meta_fd, tmp, 0);
+    } else {
+        int frc = fsync(meta_fd);
+        int saved = errno;
+        if (frc != 0 && saved != EINVAL && saved != EROFS && saved != EBADF) {
+            rc = STORAGE_ERR_IO;
+        }
+    }
+    svc_upsert_free_map(&map);
     close(meta_fd);
     return rc;
 }
@@ -2098,22 +2362,45 @@ int storage_meta_lookup_service(const char *storage_dir, const char *hash,
     if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
     int meta_fd = open_subdir_checked(storage_dir, "meta", 0);
     if (meta_fd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
-    tsv_fields_t *rows = NULL;
-    size_t row_count = 0;
-    int rc = load_tsv_at(meta_fd, "services.tsv", &rows, &row_count);
+    int fd = open_regular_at(meta_fd, "services.tsv", O_RDONLY);
+    int saved = errno;
     close(meta_fd);
-    if (rc != STORAGE_OK) return rc;
+    if (fd < 0) return saved == ENOENT ? 0 : STORAGE_ERR_IO;
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nread;
     int found = 0;
-    for (size_t i = 0; i < row_count; i++) {
+    while ((nread = getline(&line, &cap, fp)) != -1) {
+        while (nread > 0 &&
+               (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
+            line[--nread] = '\0';
+        }
+        if (nread == 0) continue;
+        const char *tab1 = strchr(line, '\t');
+        if (!tab1) continue;
+        size_t hlen = (size_t)(tab1 - line);
+        if (hlen == 0 || hlen >= STORAGE_HASH_HEX_SIZE) continue;
+        char raw[STORAGE_HASH_HEX_SIZE];
+        memcpy(raw, line, hlen);
+        raw[hlen] = '\0';
+        char hnorm[STORAGE_HASH_HEX_SIZE];
+        if (normalize_hash_hex(raw, hnorm) != 0) continue;
+        if (strcmp(hnorm, norm) != 0) continue;
         storage_service_meta_t s;
-        if (parse_service_row(&rows[i], &s) != 0) continue;
-        if (strcmp(s.hash, norm) == 0) {
+        if (parse_service_line(line, &s) == 0) {
             if (out) *out = s;
             found = 1;
             break;
         }
     }
-    free_tsv_rows(rows, row_count);
+    free(line);
+    if (ferror(fp) && !found) found = STORAGE_ERR_IO;
+    fclose(fp);
     return found;
 }
 
@@ -2489,6 +2776,7 @@ void storage_lock_init(storage_lock_t *lock) {
     if (!lock) return;
     lock->fd = -1;
     lock->path[0] = '\0';
+    lock->root_path[0] = '\0';
 }
 
 static int lock_acquire_named(const char *storage_dir, const char *filename,
@@ -2509,7 +2797,6 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
         rootfd = open_storage_root_dir(storage_dir);
     }
     if (rootfd < 0) return STORAGE_ERR_IO;
-    storage_protect_root(storage_dir, rootfd);
     int fd = openat(rootfd, filename,
                     O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
                     0600);
@@ -2522,13 +2809,14 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
         }
         rootfd = open_storage_root_dir(storage_dir);
         if (rootfd < 0) return STORAGE_ERR_IO;
-        storage_protect_root(storage_dir, rootfd);
         fd = openat(rootfd, filename,
                     O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
                     0600);
     }
-    close(rootfd);
-    if (fd < 0) return STORAGE_ERR_IO;
+    if (fd < 0) {
+        close(rootfd);
+        return STORAGE_ERR_IO;
+    }
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
@@ -2540,6 +2828,7 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
         if (saved == EWOULDBLOCK || saved == EAGAIN) {
             if (wait_ms == 0) {
                 close(fd);
+                close(rootfd);
                 return STORAGE_ERR_LOCKED;
             }
             struct timespec now;
@@ -2548,6 +2837,7 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
                               (now.tv_nsec - start.tv_nsec) / 1000000L;
             if (wait_ms > 0 && elapsed_ms >= wait_ms) {
                 close(fd);
+                close(rootfd);
                 return STORAGE_ERR_LOCKED;
             }
             struct timespec pause = {0, 20 * 1000 * 1000};
@@ -2555,6 +2845,7 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
             continue;
         }
         close(fd);
+        close(rootfd);
         return STORAGE_ERR_IO;
     }
     /* Validate the opened entry (not a symlink, regular file, no hidden
@@ -2562,6 +2853,7 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
     struct stat lst;
     if (fstat(fd, &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_nlink != 1) {
         close(fd);
+        close(rootfd);
         return STORAGE_ERR_IO;
     }
     if (ftruncate(fd, 0) == 0) {
@@ -2569,8 +2861,17 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
         int n = snprintf(pidbuf, sizeof(pidbuf), "%ld\n", (long)getpid());
         if (n > 0) (void)!write(fd, pidbuf, (size_t)n);
     }
+    char root_path[STORAGE_PATH_MAX];
+    root_path[0] = '\0';
+    if (storage_register_active_root(storage_dir, &rootfd, root_path,
+                                      sizeof(root_path)) != 0) {
+        if (rootfd >= 0) close(rootfd);
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
     lock->fd = fd;
     copy_field(lock->path, sizeof(lock->path), path);
+    copy_field(lock->root_path, sizeof(lock->root_path), root_path);
     return STORAGE_OK;
 }
 
@@ -2589,7 +2890,11 @@ void storage_lock_release(storage_lock_t *lock) {
         close(lock->fd);
         lock->fd = -1;
     }
+    if (lock->root_path[0] != '\0') {
+        storage_release_active_root(lock->root_path);
+    }
     lock->path[0] = '\0';
+    lock->root_path[0] = '\0';
 }
 
 /* ---------------- retention cleanup ---------------- */
@@ -2773,70 +3078,6 @@ static int cleanup_dir_by_type(int dirfd, int kind, const char *today,
         errno = saved;
         return -1;
     }
-    return 0;
-}
-
-typedef struct {
-    char (*keys)[STORAGE_HASH_HEX_SIZE];
-    unsigned char *used;
-    size_t cap;
-    size_t count;
-} cleanup_hash_set_t;
-
-static void cleanup_set_free(cleanup_hash_set_t *set) {
-    free(set->keys);
-    free(set->used);
-    memset(set, 0, sizeof(*set));
-}
-
-static int cleanup_set_grow(cleanup_hash_set_t *set, size_t ncap) {
-    char (*nk)[STORAGE_HASH_HEX_SIZE] = calloc(ncap, sizeof(*nk));
-    unsigned char *nu = calloc(ncap, 1);
-    if (!nk || !nu) {
-        free(nk);
-        free(nu);
-        return -1;
-    }
-    for (size_t i = 0; i < set->cap; i++) {
-        if (!set->used[i]) continue;
-        size_t slot = storage_hash_fnv1a64(set->keys[i]) & (ncap - 1);
-        while (nu[slot]) slot = (slot + 1) & (ncap - 1);
-        memcpy(nk[slot], set->keys[i], STORAGE_HASH_HEX_SIZE);
-        nu[slot] = 1;
-    }
-    free(set->keys);
-    free(set->used);
-    set->keys = nk;
-    set->used = nu;
-    set->cap = ncap;
-    return 0;
-}
-
-static int cleanup_set_contains(const cleanup_hash_set_t *set,
-                                const char *hash) {
-    if (set->cap == 0) return 0;
-    size_t slot = storage_hash_fnv1a64(hash) & (set->cap - 1);
-    while (set->used[slot]) {
-        if (strcmp(set->keys[slot], hash) == 0) return 1;
-        slot = (slot + 1) & (set->cap - 1);
-    }
-    return 0;
-}
-
-static int cleanup_set_add(cleanup_hash_set_t *set, const char *hash) {
-    if (set->cap == 0) {
-        if (cleanup_set_grow(set, 64) != 0) return -1;
-    } else if ((set->count + 1) * 10 >= set->cap * 7) {
-        if (cleanup_set_grow(set, set->cap * 2) != 0) return -1;
-    }
-    size_t slot = storage_hash_fnv1a64(hash) & (set->cap - 1);
-    while (set->used[slot]) {
-        if (strcmp(set->keys[slot], hash) == 0) return 0;
-        slot = (slot + 1) & (set->cap - 1);
-    }
-    memcpy(set->keys[slot], hash, STORAGE_HASH_HEX_SIZE);
-    set->used[slot] = 1;
-    set->count++;
     return 0;
 }
 

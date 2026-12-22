@@ -23,7 +23,7 @@ TEST_BIN := build/test_unit
 all: mtrtool
 
 mtrtool: $(OBJS)
-	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS) -Wl,-s $(LDLIBS)
 
 build/obj/%.o: src/%.c | build/obj
 	$(CC) $(CFLAGS) -c $< -o $@

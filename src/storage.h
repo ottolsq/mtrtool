@@ -392,6 +392,7 @@ int storage_state_save(const char *storage_dir, const storage_state_t *st);
 typedef struct {
     int fd;
     char path[STORAGE_PATH_MAX];
+    char root_path[STORAGE_PATH_MAX]; /* normalized active-root key */
 } storage_lock_t;
 
 void storage_lock_init(storage_lock_t *lock);
