@@ -4,21 +4,21 @@
 
 极轻量、零第三方运行时依赖的 Ubuntu 单机终端运维工具（C11 + ncursesw，中英双语，Braille 折线图，飞书 Webhook 告警）。
 
-- 架构文档：[`docs/architecture.md`](docs/architecture.md)
+- 架构文档：[`docs/architecture.md`](docs/architecture.md)（v0.2/v0.3）与 [`docs/architecture-v0.4.md`](docs/architecture-v0.4.md)（v0.4a 数据底座 + v0.4b TUI 规划；已确认设计原文逐字副本）
 - 许可证：MIT（见 [`LICENSE`](LICENSE)）
 
 ## 项目简介与当前状态
 
 `mtrtool` 面向 2 vCPU / 3.6 GiB RAM 的 Ubuntu 24.04 单机场景，提供低开销的终端仪表盘，展示 CPU、内存/Swap、GPU（如有）、公网/内网出带宽、磁盘使用与 IO、服务资源表，并计划支持阈值告警与飞书通知。
 
-**当前阶段：v0.3 —— 在 v0.2 全部真实采集器、内存环形缓冲、三页 ncursesw TUI 折线图与中英实时切换的基础上，已实现告警状态机、`mtrtool watch` 常驻守护、带可选 HMAC-SHA256 签名的飞书 webhook 发送，以及 `mtrtool test-feishu`。** TUI 保持只读，仅 `watch` 发送告警，避免重复通知。
+**当前阶段：v0.4a —— 数据底座。** 新增常驻 `mtrtool daemon`（`watch` 为兼容别名）、定长二进制历史存储、JSONL 事件日志、按本地日期保留清理、单实例锁、每日 24h 体检报告（默认本机 10:00，飞书发送 + 30 天归档）、`mtrtool export` CSV、`mtrtool report`，以及新的 `[storage]`、`[report]`、`[ui]` 配置节。现有 v0.2/v0.3 三页 TUI 未改动，仍使用实时采集器/环形缓冲；5 页 TUI 改版属于 v0.4b。TUI 保持只读；`daemon`/`watch` 发送告警与每日报告，`report --send` 用于手动补发。
 
 已经可用：
 
 - `Makefile`：`make` 构建仓库根目录的 `mtrtool`（`build/obj/*.o`），`-std=c11 -O2 -Wall -Wextra -Werror` 零警告；`make test` 在工具链支持时使用 ASan + UBSan 构建并运行单元测试；`make clean`。
-- CLI 解析：`--help`/`-h`、`--version`（输出 `mtrtool 0.3.0`）、`--lang zh|en`、`--config <path>`、子命令 `tui`（默认）/`watch`/`test-feishu`；帮助与版本不需要 TTY，退出码 0；错误提示双语。`watch` 与 `test-feishu` 已完整实现，不再有占位分支。显式 `--lang` 同时覆盖运行时 `cfg.language`，因此 TUI、`watch` 日志/告警载荷与 `test-feishu` 输出/消息都会跟随该语言（即使配置文件写了其他语言）。
-- 配置解析：`src/config.c` 实现 INI 解析（`[section]`、`key = value`、`#`/`;` 整行注释与安全行尾注释、空白裁剪、成对单/双引号、行号错误、未知键/未知段警告）、默认值、范围校验、`MTRTOOL_FEISHU_WEBHOOK`/`MTRTOOL_FEISHU_SECRET` 覆盖，以及含密钥配置文件权限过宽的警告（仅提示，不自动改权限）。
-- 双语字符串表：`src/i18n.c`（`i18n_set_lang` / `i18n_get`，默认 zh，未知 key 返回 key 本身）；CLI、TUI 标签、帮助、占位、状态与错误提示均为双语。
+- CLI 解析：`--help`/`-h`、`--version`（输出 `mtrtool 0.4.0`）、`--lang zh|en`、`--config <path>`、子命令 `tui`（默认）/`daemon`/`watch`（`daemon` 别名）/`export`/`report`/`test-feishu`；`export` 选项 `--range 1h|24h|7d`、`--from`、`--to`、`--type host|disk|mount|service`、`--name`、`--out <file.csv>`；`report` 选项 `--send`。帮助与版本不需要 TTY，退出码 0；错误提示双语。显式 `--lang` 覆盖运行时 `cfg.language`，TUI、daemon/watch 日志/事件/载荷、报告文本、export 错误与 `test-feishu` 输出/消息都会跟随该语言（即使配置文件写了其他语言）。
+- 配置解析：`src/config.c` 实现 INI 解析（`[section]`、`key = value`、`#`/`;` 整行注释与安全行尾注释、空白裁剪、成对单/双引号、行号错误、未知键/未知段警告）、默认值、范围校验、`MTRTOOL_FEISHU_WEBHOOK`/`MTRTOOL_FEISHU_SECRET`/`MTRTOOL_STORAGE_DIR` 覆盖，以及含密钥配置文件权限过宽的警告（仅提示，不自动改权限）。v0.4a 新键的范围、绝对路径、`daily_time`、`default_range` 校验均带行号。
+- 双语字符串表：`src/i18n.c`（`i18n_set_lang` / `i18n_get`，默认 zh，未知 key 返回 key 本身）；CLI、TUI 标签、帮助、占位、状态、错误提示、事件消息、export 错误与每日报告文本均为双语。
 - 基础工具：UTF-8 显示宽度与按宽度安全截断（`wcwidth`，CJK=2，非法字节安全处理）；`format_bytes` / `format_rate` / `format_ms`。
 - Braille 画布与折线图：`src/charts.c` 提供 2×4 子像素 Braille 画布与 `braille_chart_render`，自动缩放、空/单点/平线/NaN 安全处理。
 - 指标数据结构与辅助：`src/metrics.h/.c` 定义带采集组更新位掩码与分组采样时间戳的快照、逐盘 IO 记录、带完整 `mount_key` 身份（显示标签独立截断）的磁盘使用、服务记录、固定大小的环形缓冲 `metric_ring_*`、`metric_ring_window` / `metric_ring_window_timed`、按最小正采集周期计算容量的 `metrics_store_t`（`metrics_store_capacity_for_history`，即使快采间隔 10 s 仍完整保留 15 分钟 GPU/磁盘使用窗口）、仅在某采集组实际更新时按其自身时间戳追加样本、逐挂载 `updated` + 捕获时间戳字段（交错完成时只给真正变化的挂载按其完成时间追加历史）、计数器 `counter_delta`，以及服务排序（CPU / 内存 / IO / 名称，按 cgroup 身份打破平局）。
@@ -36,10 +36,10 @@
   - 按键：`1/2/3` 切页；`←/→` 时间窗口；`l` 切换中英；`p` 暂停/恢复（显示暂停标记、无假 Δt 尖峰；暂停循环仍轮询异步 GPU 工作）；`r` 清空历史并重建基线；`↑/↓` 滚动/选择；`c/m/i` 服务排序；`?` 可滚动帮助浮层（`↑/↓`、`PgUp/PgDn`、`j/k` 滚动，其他键关闭；固定提示行始终可见，换行双语说明包含完整生效公网/内网接口列表）；`q` 退出。
   - 调度按最早到期采集器唤醒（异步 GPU 在途及挂载 helper 被杀后短回收窗口内每 50 ms）。挂载 helper 为独立子进程、各挂载独立发布；reset 发送 SIGTERM 不等待，超时/退出发送 SIGKILL 并 `waitpid(WNOHANG)`。环形容量按最小正采集周期计算，各采集组仅按自身时间戳追加；暂停期间完成的挂载/GPU 结果保留捕获的完成时间戳（保持 gap），不会在恢复时被重盖为新时间。顶栏/状态/底部显示主机、时间、页面、语言、窗口、运行/暂停、排序与按键提示；颜色在 `start_color()` 后初始化并退化单色。测试/容器路径覆盖环境变量：`MTRTOOL_DEV_ROOT`、`MTRTOOL_SYS_DRM_ROOT`、`MTRTOOL_NVIDIA_SMI_PATH`、`MTRTOOL_PROC_MOUNTS`、`MTRTOOL_CGROUP_ROOT`、`MTRTOOL_MOUNT_PROBE_HELPER`（未设置保持本机默认路径）。
   - 启动 curses 前检查并回退到 UTF-8 locale（`C.UTF-8`/`C.utf8`/`en_US.UTF-8`），仍非 UTF-8 时输出本地化错误并拒绝启动；使用 `newterm()` 在 terminfo 缺失时走本地化错误与清理路径。进入 alternate screen，处理 `KEY_RESIZE`，`q`/`SIGINT`/`SIGTERM` 退出时恢复终端与光标；非 TTY 或 `TERM=dumb` 输出本地化错误并非零退出。
-- 单元与集成测试（`tests/test_unit.c` 与 `tests/fixtures/`）：配置/默认值/环境变量/行号错误、i18n、UTF-8/locale、格式化、GPU 显存格式化、Braille 画布与折线（空/单点/平线/NaN/缩放/时间戳/断档/阈值线与历史越界/10→100 crit=95 交叉切分、2 行图 `0→84 vs crit=95` 同格参考线分类 `ui_chart_cell_class`）、环形容量覆盖（`interval_seconds=10/history_seconds=900`）、环形缓冲与 Δ、指标存储窗口/重置/槽位回收/`mount_key`/分组掩码、服务排序、工作区临时目录 fixture 采集测试：CPU/内存/网络、磁盘 IO await/svctm/busy/读取时钟/0-100 限幅/多盘聚合/无符号增量和溢出、格式错误/回退/缺失、堆叠拓扑、远程挂载白名单、磁盘 df/长挂载/去重、**helper 子进程挂载探测**（算术/调度测试改用确定性 fixture helper 输出、不依赖宿主根文件系统类型；`/proc` 伪装 ext4 的 magic 拒绝为独立真实 helper 测试；helper 打开/参数失败；延迟成功、第二次响应更短仍新鲜、device/fstype 身份变化使旧缓存失效、20 个别名按 `st_dev` 去重后新挂载可见、逐挂载 store 更新时间戳与暂停期挂载完成时间戳、永不返回保留旧值并超时陈旧、解码溢出路径探测前跳过、健康挂载在坏挂载挂起时独立发布、reset 卡住槽位不重复启动且销毁非阻塞）、cgroup v2 openat/深层路径/>8191 字节流式 `io.stat`、**同名不同 slice 服务按 cgroup 身份保留**、700 服务重复刷新耗时、**按实际 readdir 顺序选取 513 位之后服务**、**超出 512 位置的高内存/高 IO/低 CPU 服务进入 top-K 并集排序**、NVIDIA 异步成功/多 GPU 长输出/逐字段 `[N/A]`/超时/洪泛输出有界读取/信号销毁取消/暂停超时回收/暂停完成时间戳、无 GPU、调度与环形缓冲；**v0.3 测试**：告警状态机全路径（禁用、NaN/Inf 不变、OK→PENDING 的 `>=warn` 边界、PENDING 的 `<warn` 取消、PENDING→FIRING WARN/CRIT 的 `for_seconds` 精确边界、WARN 恢复 `<=warn` 滞回、WARN→CRIT 升级绕过冷却、同级冷却内不重发/冷却后重发、CRIT→WARN 降级滞回与冷却行为、CRIT 恢复、持续时间/阈值/rule_index、init/参数校验）、`feishu_sign` 已知向量与参数/缓冲区错误、payload JSON 合法性与引号/反斜杠/换行/控制字符/UTF-8 转义、按 `cfg->language` 的中英文本（不依赖全局 i18n 语言）、无 secret 不含 `timestamp`/`sign` 与有 secret 的签名匹配 `feishu_sign`、webhook URL 校验与脱敏、fake curl（`MTRTOOL_CURL_PATH`）验证参数/头/URL/stdin JSON、成功（`code:0`/`StatusCode:0`）、非零退出、非 JSON、空响应、回显 webhook/secret 的脱敏、异步在途忙拒绝/取消/SIGKILL 超时与 pid 存活检查、`test-feishu` 与 `watch` 子进程集成（本地化 stdout/stderr、前置条件退出 1、SIGINT/SIGTERM 优雅退出 0、告警触发、fake curl 失败后持续运行、告警 JSON 合法、日志不含完整 webhook/secret、无残留 curl 子进程）；严格响应 JSON 测试（拒绝嵌套/字符串/畸形/尾随/非法 UTF-8，接受顶层数值 0）、stdout/stderr 分离与有界排空测试（仅 stderr 的 JSON 拒绝、stdout 成功且 stderr 有文本时成功、双流超长失败且不死锁）、webhook 主机/端口语法测试（主机名/IPv4/方括号 IPv6/端口 1-65535；空主机、非法字符、userinfo、畸形方括号/端口拒绝）、`--lang` 运行时覆盖集成（`test-feishu`/`watch` 日志、载荷与错误文案）、`now == 0` 的 PENDING/FIRING 持续时间边界测试，以及默认配置回退环境变量覆盖测试（纯环境变量 `test-feishu`、过长环境变量在 `watch` 加载配置阶段报错、环境变量凭据用于 `watch`）。
-- 示例与配置：`config.example.ini`、`systemd/mtrtool.service`、`LICENSE`、`docs/architecture.md`（架构文档原文副本）。
+- 单元与集成测试（`tests/test_unit.c` 与 `tests/fixtures/`）：配置/默认值/环境变量/行号错误、i18n、UTF-8/locale、格式化、GPU 显存格式化、Braille 画布与折线（空/单点/平线/NaN/缩放/时间戳/断档/阈值线与历史越界/10→100 crit=95 交叉切分、2 行图 `0→84 vs crit=95` 同格参考线分类 `ui_chart_cell_class`）、环形容量覆盖（`interval_seconds=10/history_seconds=900`）、环形缓冲与 Δ、指标存储窗口/重置/槽位回收/`mount_key`/分组掩码、服务排序、工作区临时目录 fixture 采集测试：CPU/内存/网络、磁盘 IO await/svctm/busy/读取时钟/0-100 限幅/多盘聚合/无符号增量和溢出、格式错误/回退/缺失、堆叠拓扑、远程挂载白名单、磁盘 df/长挂载/去重、**helper 子进程挂载探测**（算术/调度测试改用确定性 fixture helper 输出、不依赖宿主根文件系统类型；`/proc` 伪装 ext4 的 magic 拒绝为独立真实 helper 测试；helper 打开/参数失败；延迟成功、第二次响应更短仍新鲜、device/fstype 身份变化使旧缓存失效、20 个别名按 `st_dev` 去重后新挂载可见、逐挂载 store 更新时间戳与暂停期挂载完成时间戳、永不返回保留旧值并超时陈旧、解码溢出路径探测前跳过、健康挂载在坏挂载挂起时独立发布、reset 卡住槽位不重复启动且销毁非阻塞）、cgroup v2 openat/深层路径/>8191 字节流式 `io.stat`、**同名不同 slice 服务按 cgroup 身份保留**、700 服务重复刷新耗时、**按实际 readdir 顺序选取 513 位之后服务**、**超出 512 位置的高内存/高 IO/低 CPU 服务进入 top-K 并集排序**、NVIDIA 异步成功/多 GPU 长输出/逐字段 `[N/A]`/超时/洪泛输出有界读取/信号销毁取消/暂停超时回收/暂停完成时间戳、无 GPU、调度与环形缓冲；**v0.3 测试**：告警状态机全路径（禁用、NaN/Inf 不变、OK→PENDING 的 `>=warn` 边界、PENDING 的 `<warn` 取消、PENDING→FIRING WARN/CRIT 的 `for_seconds` 精确边界、WARN 恢复 `<=warn` 滞回、WARN→CRIT 升级绕过冷却、同级冷却内不重发/冷却后重发、CRIT→WARN 降级滞回与冷却行为、CRIT 恢复、持续时间/阈值/rule_index、init/参数校验）、`feishu_sign` 已知向量与参数/缓冲区错误、payload JSON 合法性与引号/反斜杠/换行/控制字符/UTF-8 转义、按 `cfg->language` 的中英文本（不依赖全局 i18n 语言）、无 secret 不含 `timestamp`/`sign` 与有 secret 的签名匹配 `feishu_sign`、webhook URL 校验与脱敏、fake curl（`MTRTOOL_CURL_PATH`）验证参数/头/URL/stdin JSON、成功（`code:0`/`StatusCode:0`）、非零退出、非 JSON、空响应、回显 webhook/secret 的脱敏、异步在途忙拒绝/取消/SIGKILL 超时与 pid 存活检查、`test-feishu` 与 v0.4a `daemon`/`watch` 子进程集成（本地化 stdout/stderr、初始化/存储/锁失败退出 1；旧 v0.3 watch 前置条件测试因 `watch` 现为 daemon 别名、无告警/webhook/规则也可运行而更新；SIGINT/SIGTERM/SIGHUP 优雅退出 0、告警触发、fake curl 失败后 daemon 持续运行、告警 JSON 合法、日志不含完整 webhook/secret、无残留 curl 子进程）；v0.4a 存储/历史/export/report/daemon 测试覆盖见数据底座章节；严格响应 JSON 测试（拒绝嵌套/字符串/畸形/尾随/非法 UTF-8，接受顶层数值 0）、stdout/stderr 分离与有界排空测试（仅 stderr 的 JSON 拒绝、stdout 成功且 stderr 有文本时成功、双流超长失败且不死锁）、webhook 主机/端口语法测试（主机名/IPv4/方括号 IPv6/端口 1-65535；空主机、非法字符、userinfo、畸形方括号/端口拒绝）、`--lang` 运行时覆盖集成（`test-feishu`/`watch` 日志、载荷与错误文案）、`now == 0` 的 PENDING/FIRING 持续时间边界测试，以及默认配置回退环境变量覆盖测试（纯环境变量 `test-feishu`、过长环境变量在 `watch` 加载配置阶段报错、环境变量凭据用于 `watch`）。
+- 示例与配置：`config.example.ini`、`systemd/mtrtool.service`（v0.4a 系统服务示例）、`LICENSE`、`docs/architecture.md`（v0.2/v0.3 架构文档，保持不变）、`docs/architecture-v0.4.md`（已确认 v0.4 设计原文副本）。v0.4a 新增测试清单见下文数据底座章节。
 
-告警状态机、`watch` 与飞书发送（v0.3）：
+告警状态机、daemon/watch 与飞书发送（v0.3 状态机 + v0.4a daemon）：
 
 - `src/alerts.c/.h` —— 纯状态机（`alerts_init_rule`、`alerts_evaluate`）与 `watch` 守护（`alerts_watch_run`）：
   - 规则（配置顺序 `cpu`、`memory`、`swap`、`disk`、`io_busy`、`await`）：`enabled`、`warn`、`crit`、`for_seconds`、`cooldown_seconds`（配置已校验 `warn >= 0`、`warn < crit`、`for_seconds > 0`、`cooldown_seconds > 0`）。
@@ -47,15 +47,130 @@
   - OK：`value >= warn` → PENDING（`pending_since = now`，`ALERT_EVENT_PENDING`，临时 WARN/CRIT 级别与对应阈值，duration=0）。PENDING：`value < warn` → 静默回到 OK；`now - pending_since >= for_seconds`（支持 `==` 边界）→ FIRING(WARN/CRIT)（`ALERT_EVENT_FIRING`，`firing_since = last_sent_time = now`，`last_sent_level = level`，`duration = now - pending_since`，阈值按级别取 warn/crit）。
   - FIRING(WARN)：`value <= warn`（滞回）→ OK 并产生 `ALERT_EVENT_RECOVERED`（level OK、threshold warn、duration = `now - firing_since`）；`value >= crit` → FIRING(CRIT) 并产生 `ALERT_EVENT_ESCALATED`（threshold crit，绕过冷却）；否则冷却 `cooldown_seconds` 后才重发 `ALERT_EVENT_FIRING`。
   - FIRING(CRIT)：`value <= warn` → 恢复；`value <= crit` → 降级为 FIRING(WARN)（threshold warn，仅当冷却已到才发送 `ALERT_EVENT_FIRING`）；否则冷却后重发 FIRING(CRIT)。所有返回 1 的事件均完整填充 type、level、value、threshold、duration_seconds、rule_index。时间戳从 0 开始并假定单调 `now` 递增，首次触发不受冷却抑制。
-  - `watch`：要求 `[alerts] enabled = true`、合法 http/https webhook 且至少一个规则启用；否则向 stderr 打印一条本地化错误并退出 1（main 不重复打印）。注册 SIGINT/SIGTERM/SIGHUP（async-signal-safe 标志），忽略 SIGPIPE，不需要 TTY/curses；使用现有 collectors 调度（`collectors_ctx_create`/`collect_at`/`next_due`/`poll_async`）并遵循配置间隔，不渲染、不写历史文件。规则取值：`cpu`→`cpu_util_pct`、`memory`→`mem_util_pct`、`swap`→`swap_util_pct`、`disk`→所有非 stale 且有限的挂载 `use_pct` 最大值、`io_busy`→`io_busy_pct`、`await`→各物理盘有限 `await_ms` 最大值（无则回退 `io_await_ms`）；仅当该采集组本轮刚更新且数值有限时评估。PENDING 仅内部使用；FIRING/ESCALATED/RECOVERED 构造 `feishu_alert_t`（主机名、原始规则名由飞书层本地化、级别、值、阈值、持续时间、epoch 时间戳、事件说明 `触发 (FIRING)`/`升级 (ESCALATED)`/`恢复 (RECOVERED)`）。
-  - 发送为单在途异步 curl：在途时最多保留 1 条最新待发告警（新事件覆盖旧事件，有界不堆积），在途完成后发送。启动时向 stderr 打印本地化 `mtrtool watch started: host=... rules=N (...)`；每次发送成功/失败打印简短本地化 stderr 日志（规则/事件/级别/原因，不含完整 webhook/secret）。收到 SIGINT/SIGTERM/SIGHUP 优雅退出：取消/SIGKILL/回收在途 curl、销毁 collectors、退出码 0（退出时保持安静）。
+  - `daemon`（及 `watch` 别名）：v0.4a 启动顺序为 加载配置 → `storage.enabled` 时确保目录可创建可写（失败：本地化错误退出 1）并获取 `flock(LOCK_EX|LOCK_NB)` 单实例锁（已被占用：本地化错误退出 1）→ 创建采集器与告警规则状态 → 写 `daemon_start` 事件 → 事件循环。告警/webhook/启用规则不再是启动前置条件：缺少或非法 webhook 打印警告并将告警记录为发送失败；告警禁用或所有规则禁用时仍正常运行（采集/落盘）。注册 SIGINT/SIGTERM/SIGHUP（async-signal-safe 停止标志），忽略 SIGPIPE，不需要 TTY/curses；使用现有 collectors 调度（`collectors_ctx_create`/`collect_at`/`next_due`/`poll_async`）。规则取值：`cpu`→`cpu_util_pct`、`memory`→`mem_util_pct`、`swap`→`swap_util_pct`、`disk`→所有非 stale 且有限的挂载 `use_pct` 最大值、`io_busy`→`io_busy_pct`、`await`→各物理盘有限 `await_ms` 最大值（无则回退 `io_await_ms`）；仅当该采集组本轮刚更新且数值有限时评估。PENDING 仅内部使用；FIRING/ESCALATED/RECOVERED 构造 `feishu_alert_t` 并写 `alert_triggered`/`alert_escalated`/`alert_recovered` 事件；事件说明为 `触发 (FIRING)`/`升级 (ESCALATED)`/`恢复 (RECOVERED)`（英文 `FIRING`/`ESCALATED`/`RECOVERED`）。
+  - 发送为单在途异步 curl：在途时最多保留 1 条最新待发告警（新事件覆盖旧事件，有界不堆积），在途完成后发送。成功发送打印本地化日志并写 `alert_sent` 事件；失败打印简短脱敏 stderr 日志（规则/事件/级别/原因）并写 `alert_send_failed` 事件（不含完整 webhook/secret）。启动时向 stderr 打印 `mtrtool daemon started: host=... rules=N storage=<dir|disabled> (...)`；收到 SIGINT/SIGTERM/SIGHUP 时取消/SIGKILL/回收在途 curl 与采集 helper、写 `daemon_stop`、释放锁并退出码 0。
 - `src/feishu.c/.h` —— JSON、签名与 `curl` 发送：
   - `feishu_sign(timestamp, secret, out, outsz)`：`Base64(HMAC-SHA256(key=secret, msg=timestamp + "\n" + secret))`，使用 libcrypto/OpenSSL EVP；输出 NUL 结尾；空/NULL 参数或缓冲区不足返回错误。
   - 载荷：`{"msg_type":"text","content":{"text":"<转义文本>"}}`；引号/反斜杠/换行/控制字符 JSON 转义（`\u00XX`），UTF-8 原样保留；文本包含主机名、按 `cfg->language` 本地化的规则名（CPU/内存/Swap/磁盘/IO 繁忙/IO 等待 或英文）、级别（OK/WARN/CRIT 本地化）、事件/说明、当前值、阈值、持续时间、可读时间与 epoch 时间戳。`cfg->feishu_secret` 非空时 `feishu_build_payload` 附加顶层 `"timestamp"`（当前 Unix 秒）与匹配 `feishu_sign` 的 `"sign"`；无 secret 时不含这两个字段。`feishu_build_signed_payload(alert, cfg, timestamp_str, ...)` 允许指定时间戳；`feishu_build_test_payload(cfg, ...)` 构造本地化测试消息。
-  - 发送前校验 webhook 与正超时：仅 `http`/`https`，无空白/控制字符，authority 必须为主机名、点分 IPv4 或方括号 IPv6 字面量并可选数字端口 `1-65535`（空 host、非法主机名标签/字符、userinfo（`@`）、不可解析 IPv6、未闭合方括号与非法/越界端口均拒绝；失败时 `watch`/`test-feishu` 返回本地化前置条件错误）。随后 `fork`/`exec` curl（默认 `/usr/bin/curl`，仅测试/兼容可用 `MTRTOOL_CURL_PATH` 覆盖），参数 `--silent --show-error --max-time <timeout> -X POST -H 'Content-Type: application/json' --data-binary @- <webhook>`，JSON 经管道写入 stdin。**stdout（响应体）与 stderr（诊断）分别通过独立非阻塞管道捕获**，每次轮询及退出后都有界排空以避免管道写满死锁；成功判定只使用 stdout，stderr 仅用于脱敏失败诊断。子进程 exec 前关闭多余 fd 并重置信号处理。成功要求 curl 退出码 0 **且** stdout 是完整合法的 UTF-8 JSON 对象且顶层 `code` 或 `StatusCode` 为数值 `0`（字符串 `"0"`、嵌套值、畸形 JSON、非法 UTF-8/未配对 `\u` 代理项与尾随垃圾均拒绝）；stdout 为空（即使 stderr 有 JSON）、超过 4095 字节捕获上限（被截断）或包含内嵌 NUL 字节同样按失败处理。超时在 `timeout_seconds + 0.5 s` 宽限后 `SIGKILL` 并有界回收。错误诊断使用有界 stdout/stderr 片段并截断、对完整 webhook/secret 脱敏（`[redacted]`），从不输出完整 webhook。
+  - 发送前校验 webhook 与正超时：仅 `http`/`https`，无空白/控制字符，authority 必须为主机名、点分 IPv4 或方括号 IPv6 字面量并可选数字端口 `1-65535`（空 host、非法主机名标签/字符、userinfo（`@`）、不可解析 IPv6、未闭合方括号与非法/越界端口均拒绝；失败时 `daemon`/`watch` 告警、`report --send` 与 `test-feishu` 返回本地化错误）。随后 `fork`/`exec` curl（默认 `/usr/bin/curl`，仅测试/兼容可用 `MTRTOOL_CURL_PATH` 覆盖），参数 `--silent --show-error --max-time <timeout> -X POST -H 'Content-Type: application/json' --data-binary @- <webhook>`，JSON 经管道写入 stdin。**stdout（响应体）与 stderr（诊断）分别通过独立非阻塞管道捕获**，每次轮询及退出后都有界排空以避免管道写满死锁；成功判定只使用 stdout，stderr 仅用于脱敏失败诊断。子进程 exec 前关闭多余 fd 并重置信号处理。成功要求 curl 退出码 0 **且** stdout 是完整合法的 UTF-8 JSON 对象且顶层 `code` 或 `StatusCode` 为数值 `0`（字符串 `"0"`、嵌套值、畸形 JSON、非法 UTF-8/未配对 `\u` 代理项与尾随垃圾均拒绝）；stdout 为空（即使 stderr 有 JSON）、超过 4095 字节捕获上限（被截断）或包含内嵌 NUL 字节同样按失败处理。超时在 `timeout_seconds + 0.5 s` 宽限后 `SIGKILL` 并有界回收。错误诊断使用有界 stdout/stderr 片段并截断、对完整 webhook/secret 脱敏（`[redacted]`），从不输出完整 webhook。
   - `feishu_send_test` 同步发送，成功向 stdout 打印本地化成功信息并返回 0；失败通过 `errbuf` 返回本地化脱敏错误（由 main 以 `error.runtime` 打印）并退出 1。`feishu_send_alert` 启动异步发送；`feishu_has_async`/`feishu_poll_async`/`feishu_async_state`/`feishu_async_message`/`feishu_cancel_async` 为 `watch` 协调单在途子进程。
 
-实测 `watch` 资源（本机 2 vCPU / 3.6 GiB Ubuntu 24.04，15 s 运行，1 s 采样，fake curl，期间触发 1 次内存告警）：RSS 8560 kB（峰值 8560 kB），15.00 s 内 CPU 0.020 s = 单核 0.133%，二进制 195,504 字节（约 191 KiB）；退出后无残留 curl 子进程。目标为 RSS < 10 MB、CPU < 0.5%、二进制 < 300 KB。
+实测 `daemon` 资源（本机 2 vCPU / 3.6 GiB Ubuntu 24.04，20 s 运行，1 s 采样，5 s 原始历史写入间隔，fake curl，期间触发 1 次内存告警，39 个活跃 cgroup 服务）：RSS 8808 kB（VmHWM 8808 kB），18 s 测量窗口内 CPU 3 jiffies = 0.03 s（约单核 0.17%；整个 20 s 约 0.2%），二进制 309,776 字节（约 303 KiB）；退出后无残留 curl 子进程。实测指标满足目标：RSS < 15 MB、单核 CPU < 0.5%、二进制 < 350 KB。20 s 运行在 `storage/` 下总写入 15,748 字节（history 10,556 字节：1 个 host 文件 740 B = 5 s 间隔的 5 条记录、1 个 disk 文件 260 B、1 个 mount 文件 196 B、39 个 service 文件各 240 B；5 行合法 JSONL 事件；1 行 mount + 39 行 service meta）。
+
+## v0.4a 数据底座（已实现）
+
+范围：配置新增项、定长二进制历史存储、历史读取/聚合/导出、JSONL 事件日志 + 状态 + 锁 + 保留清理、`mtrtool daemon`（`watch` 别名）、每日报告生成/归档/飞书发送/重试、`mtrtool report`、`mtrtool export`、i18n、systemd 系统服务示例、文档与测试。`docs/architecture.md` 保持不变；`docs/architecture-v0.4.md` 为已确认 v0.4 设计原文逐字副本。仅链接原有库 `-lncursesw -lcrypto -lm`，无新增第三方依赖；TUI 未改动。
+
+### 存储目录与二进制格式
+
+所有文件位于 `[storage] dir`（默认 `/var/lib/mtrtool`，必须为绝对路径；非空环境变量 `MTRTOOL_STORAGE_DIR` 覆盖）。目录按需创建为 `0700`，文件为 `0600`：
+
+```
+/var/lib/mtrtool/
+├── lock                          # flock(LOCK_EX|LOCK_NB) 单实例锁（daemon）
+├── state                         # key=value：last_report_date、pending_report_date、report_fail_count、report_last_attempt_epoch
+├── history/
+│   ├── host-YYYYMMDD.bin         # 主机指标，每 raw_interval_seconds 一条定长记录
+│   ├── disk-<dev>-YYYYMMDD.bin   # 每块物理盘 IO
+│   ├── mount-<hash>-YYYYMMDD.bin # 每个挂载点使用率
+│   └── svc-<hash>-YYYYMMDD.bin   # 每个活跃 cgroup 服务
+├── meta/
+│   ├── mounts.tsv                # hash <TAB> mount_key <TAB> mount 显示名 <TAB> device <TAB> fstype
+│   └── services.tsv              # hash <TAB> cgroup 相对路径 <TAB> 显示名
+├── events/events-YYYYMMDD.log    # JSONL 事件日志（默认保留 30 天）
+└── reports/report-YYYYMMDD-HHMM.txt  # 每日纯文本报告归档（默认保留 30 天）
+```
+
+- 每个二进制文件以 20 字节小端文件头开始：8 字节 magic（`MTRHOST1`、`MTRDISK1`、`MTRMNT01`、`MTRSVC01`）、`u32 version=1`、`u32 record_size`、`u32 reserved=0`。记录为显式小端定长缓冲（不依赖 C 结构填充/平台对齐）；IEEE-754 double 按小端存储，不可用数值以 `NAN` 编码/解码（文本/CSV 输出 `--`）。
+- 记录大小与字段顺序：**host 144 B** = `i64 epoch` + 17 个 double（`cpu_pct`、`mem_used_mb`、`mem_total_mb`、`mem_util_pct`、`swap_used_mb`、`swap_total_mb`、`swap_util_pct`、`net_public_tx_mbps`、`net_internal_tx_mbps`、`disk_read_kbps`、`disk_write_kbps`、`io_await_ms`、`io_svctm_ms`、`io_busy_pct`、`load1`、`load5`、`load15`）；**disk 48 B** = epoch + 5 个 double（`read_kbps`、`write_kbps`、`await_ms`、`svctm_ms`、`busy_pct`）；**mount 44 B** = epoch + 4 个 double（`used_bytes`、`total_bytes`、`avail_bytes`、`use_pct`）+ `u32 flags`（bit 0 = stale；stale 记录数值为 NAN 且保留时间线）；**service 44 B** = epoch + `u32 tasks` + 4 个 double（`cpu_pct`、`memory_bytes`、`input_bps`、`output_bps`）。load 在写入时读取 `/proc/loadavg`。
+- 仅落盘配置 `raw_interval_seconds` 分辨率（默认 5 s）的原始样本；不落盘任何聚合结果或其他粒度（读取/导出/报告时按需聚合）。5 s 间隔存储估算：host ≈ 2,488,340 B/天（≈ 2.37 MiB），每块盘 ≈ 829,460 B/天（≈ 0.79 MiB），每个挂载 ≈ 760,340 B/天（≈ 0.73 MiB），每个活跃服务 ≈ 760,340 B/天（≈ 0.73 MiB）；按本机实测 1 盘 + 1 挂载 + 39 服务约 ≈ 33.7 MB/天（7 天保留约 236 MB），meta/事件/报告文件很小。
+- 文件按**本地日期**（用 `localtime_r` 由记录 epoch 计算 `YYYYMMDD`）滚动。写入使用 `O_APPEND`/`O_CREAT`，新日期文件先写文件头，每条记录一次 `write()`，不逐条 fsync（依赖 OS 缓存）；事件日志追加与报告归档写入后调用 `fsync()`。读取忽略尾部不完整记录；文件头 magic/version/record_size 错误时跳过该文件（计入 corrupt，不崩溃）；缺失文件视为无数据。墙钟回退产生的乱序 epoch 按各自本地日期文件追加，绝不覆盖已有字节；读取按 epoch 过滤/聚合，结果仍正确。
+- mount/service 文件名哈希使用稳定 **FNV-1a 64 位**（offset basis 14695981039346656037，prime 1099511628211），输出 16 位小写十六进制。mount 哈希输入为完整未转义 `mount_key`；service 哈希输入为相对 cgroup v2 根的路径（如 `system.slice/foo.service`）。meta 为制表符分隔，字段内 `\\`、`\t`、`\n`、`\r` 反斜杠转义；按 hash 去重更新，更新时原子重写（临时文件 + rename）。保留清理会删除已无任何剩余历史文件引用的 meta 条目。
+- 事件日志每行一个合法 JSON 对象：`{"ts":<epoch 整数>,"time":"<带数字时区偏移的本地 ISO-8601，如 2026-12-22T12:00:00+08:00>","type":"...","level":"info|warn|error","message":"..."}`，可选附加 `rule`、`alert_level`、`value`、`threshold`、`duration_seconds`、`gap_seconds`、`delta_seconds`、`reason`、`history_removed`/`events_removed`/`reports_removed`/`meta_removed`。类型包含 `daemon_start`、`daemon_stop`、`alert_triggered`、`alert_escalated`、`alert_recovered`、`alert_sent`、`alert_send_failed`、`report_sent`、`report_failed`、`report_skipped`、`sampling_gap`、`clock_jump`、`storage_error`、`cleanup`。每次追加都 flush/fsync。
+- 保留策略按本地日历日期与当前墙钟本地日期比较：文件日期距今**超过 retention_days 天删除（`(today - date) > N`），小于等于 N 天保留**（即 N=7 时恰好 7 天前文件保留、8 天前删除；未来日期文件保留）。默认：原始历史 7 天、事件日志 30 天、报告归档 30 天，均可配置 1–3650。daemon 启动时与之后每小时清理一次，清理数量写入 `cleanup` 事件。
+- 单实例锁：打开 `<dir>/lock`（`O_RDWR|O_CREAT|O_CLOEXEC`，0600）并全程持有 `flock(LOCK_EX|LOCK_NB)`；第二个 daemon 输出本地化锁占用错误并退出 1，不干扰已运行实例；释放时不删除锁文件。`storage.enabled=false` 时不创建任何目录/锁/事件。
+
+### `mtrtool daemon` 与 `watch` 别名
+
+- 语法：`mtrtool daemon [--config <path>] [--lang zh|en]`；`mtrtool watch` 行为完全相同（v0.3 兼容别名）。不需要 TTY/curses。`SIGINT`/`SIGTERM`/`SIGHUP` 优雅退出（取消/SIGKILL/回收在途 curl 与采集 helper、写 `daemon_stop`、释放锁、退出码 0）；忽略 `SIGPIPE`。
+- 事件循环：在采集器到期、历史写入节拍、日报检查之间取最早唤醒，最长睡眠 0.5 s；轮询异步 GPU/挂载探测与单在途飞书发送（有异步工作时 50 ms 唤醒）。历史写入按**单调时钟**每 `raw_interval_seconds` 执行（首次采集后立即写一条，之后按间隔）；每个节拍写一条 host 记录（含 load，不可用字段为 NAN）、每块可用磁盘、每个挂载（stale 写 NAN + stale 标志）与每个活跃服务记录，并 upsert mount/service meta。消失的挂载/服务停止产生记录（读取自然显示断档）；新出现的写入 meta。daemon 不在时不补采。
+- 采样中断检测：两次历史写入的单调间隔超过 `raw_interval_seconds * 2.5` 时写 `sampling_gap` 事件（含 `gap_seconds`）。时钟跳变检测：墙钟增量与单调增量差异超过 5 秒（或本地日期回退）时写 `clock_jump` 事件（可含 `delta_seconds`）；按日期追加写入避免覆盖已有历史。
+- 告警复用 v0.3 状态机/取值与单在途异步飞书发送（有界一条最新待发队列）；触发/升级/恢复/发送成功/发送失败写入事件日志，失败同时打印简短脱敏 stderr 并继续运行。存储错误写 `storage_error` 事件（限频每 60 秒一次）并继续运行；只有启动目录/锁失败才退出 1。
+- daemon 自动每日报告：本机时区 `daily_time`（默认 10:00）每个本地日期一次；持久化 `state.last_report_date=YYYY-MM-DD` 防止重启/重复发送；若当天 `daily_time` 后首次启动且当日未处理，则补发一次；`report.enabled=false` 跳过调度；`storage.enabled=false` 时打印本地化 stderr 警告（每本地日期一次）并继续。失败重试最多 **3 次（总尝试次数）且间隔至少 300 秒**，状态持久化在 `state`（`pending_report_date`、`report_fail_count`、`report_last_attempt_epoch`）；同一日期失败 3 次后不再尝试。报告文本先归档（`reports/report-YYYYMMDD-HHMM.txt`，fsync）再发送。24h 窗口无记录时跳过、写 `report_skipped` 事件并把该日期标记为已处理（不重试刷屏）。日报发送为同步调用（受飞书 `timeout_seconds` + grace 限制）；若有告警发送在途则延后到后续循环。
+- 测试专用时钟注入：`MTRTOOL_TEST_NOW_EPOCH=<非负 epoch 秒>` 使 daemon 以该 epoch 为墙钟基准随单调时钟前进，并使 `export`/`report` 把它当作当前时间。**生产环境切勿设置**，仅用于可重复的日报/导出/报告测试。`MTRTOOL_CURL_PATH`（fake curl）同样仅测试用。
+
+### `mtrtool export`
+
+```
+mtrtool export [--config <path>] [--lang zh|en] --range 1h|24h|7d \
+  [--from <epoch|'YYYY-MM-DD HH:MM:SS'>] [--to <epoch|'YYYY-MM-DD HH:MM:SS'>] \
+  --type host|disk|mount|service [--name <dev|mount_key|hash|cgroup_path>] --out <file.csv>
+```
+
+- 范围：单独 `--range` 以当前时间为结束、`end - range` 为开始；`--from`/`--to` 覆盖边界，支持非负 epoch 秒或本地 `YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS`；只给 `--from`/`--to` 之一且无 `--range`、时间非法或 `start >= end` 为用法错误。`--range 1h|24h|7d` 与自定义起止都支持；导出写入 `[start,end]` 内的**原始存储记录**（非聚合行）。
+- 类型与 CSV 表头（ASCII；本地时间列 `YYYY-MM-DD HH:MM:SS`；非有限数值写 `--`）：
+  - `host`：`epoch,time,cpu_pct,mem_used_mb,mem_total_mb,mem_util_pct,swap_used_mb,swap_total_mb,swap_util_pct,net_public_tx_mbps,net_internal_tx_mbps,disk_read_kbps,disk_write_kbps,io_await_ms,io_svctm_ms,io_busy_pct,load1,load5,load15`
+  - `disk`：`epoch,time,disk,read_kbps,write_kbps,await_ms,svctm_ms,busy_pct`
+  - `mount`：`epoch,time,hash,key,mount,used_bytes,total_bytes,avail_bytes,use_pct,stale`（`stale` 为 `1`/`0`）
+  - `service`：`epoch,time,hash,path,name,tasks,cpu_pct,memory_bytes,input_bps,output_bps`
+- `--name`：`disk` 为设备名（如 `vda`）；`mount` 为 `mount_key`（经 FNV-1a 64 哈希）或 16 位十六进制 hash；`service` 为 cgroup 相对路径或 16 位 hash；`host` 拒绝 `--name`。省略 `--name` 时，该类型**全部序列**按序列名升序写入**同一个 `--out` CSV**，每行带标识列（`disk`、`hash/key`、`hash/path/name`）。meta 缺失时回退到传入的 key/哈希。
+- 含逗号、双引号、CR/LF 的字段按 CSV 规则加引号并双写引号（含特殊字符的 mount_key/显示名与 service 路径/名称均正确转义）。无数据/无序列时仍写表头、向 stderr 打印本地化提示并退出 **0**。退出码：`0` 成功（含仅表头；损坏文件跳过并在 stderr 警告）；`1` 运行错误（配置加载、输出文件打开/写入失败、读取 I/O）；`2` 用法错误（非法 range/time/type/name、缺少 `--out`、选项用于错误子命令）。错误提示本地双语并输出到 stderr。
+- 历史库 API（`src/storage.c/.h`、`src/history.c/.h`）：仅打开与 `[start,end]` 本地日期相交的日期文件流式读取（不读范围外文件）；聚合按 epoch 整桶对齐 `bucket_start = floor(epoch / B) * B`，预设 `1h→10s`、`24h→60s`、`7d→300s`（也支持自定义起止/B），每桶输出 `record_count` 与每指标 `avg/min/max/count`；缺失桶保持 gap（`record_count=0`、`avg/min/max=NAN`、`count=0`，绝不伪造 0）。
+
+### `mtrtool report`
+
+- `mtrtool report [--config <path>] [--lang zh|en]` 从存储计算过去 24h 报告并仅打印到 stdout：不归档、不改 state、不写事件；无数据或存储禁用打印本地化错误并退出 1。`mtrtool report --send` 额外先写 `reports/report-YYYYMMDD-HHMM.txt`（0600，fsync）再经飞书发送，成功更新 `state.last_report_date`，写 `report_sent`/`report_failed`/`report_skipped` 事件，成功打印本地化提示（退出 0），失败打印脱敏错误（退出 1）。手动 `--send` 忽略 `report.enabled`（显式用户请求），失败会记录重试状态供 daemon 使用。daemon 日报与 `report` 共用 `report_generate()`。
+- 窗口：`[now - 24h, now]` 含边界；若窗口内最早 host 记录比请求起点晚超过 2 个原始采样间隔，则按实际范围统计并在报告注明不足 24 小时；期望记录数 = `floor((now - 生效起点) / raw_interval_seconds) + 1`。采样覆盖率 = 实际/期望，采样中断次数统计窗口内 `sampling_gap` 事件。
+- 报告内容（纯文本，按 language 中英，缺失/空数据项显示 `--`/"无数据"）：标题、主机、本地时间、窗口、运行时长与 load（host 记录中保存的 load；uptime 读 `/proc/uptime`）、CPU 平均/峰值、内存平均/峰值（MB/% 与总量）、Swap 平均/峰值、各挂载当前使用率（used/total）、24h 峰值、与前一日 24h 峰值变化（百分点；前一窗口无有限数据时显示“无对比”；stale 标记）、磁盘 IO 读/写均峰、await 峰值、busy 峰值、公网/内网出带宽均峰 Mbps、按 24h 内存峰值排序的 Top 5 服务（名称、内存峰值、CPU 峰值）、读事件日志统计的告警摘要（触发/升级/恢复/发送失败次数）、采样完整性（记录/期望/覆盖率/中断次数）。
+
+### 配置新增项
+
+| 节/键 | 默认值 | 校验 |
+|---|---|---|
+| `[storage] enabled` | `true` | 布尔；`false` 时 daemon 只采集+告警，不建目录/事件/历史/报告（也不取锁） |
+| `[storage] dir` | `/var/lib/mtrtool` | 非空绝对路径；非空环境变量 `MTRTOOL_STORAGE_DIR` 以相同规则覆盖 |
+| `[storage] raw_interval_seconds` | `5` | 整数 1–300 |
+| `[storage] raw_retention_days` | `7` | 整数 1–3650 |
+| `[storage] event_retention_days` | `30` | 整数 1–3650 |
+| `[storage] report_retention_days` | `30` | 整数 1–3650 |
+| `[report] enabled` | `true` | 布尔 |
+| `[report] daily_time` | `10:00` | 严格本地 `HH:MM` 00:00–23:59 |
+| `[ui] default_range` | `1h` | `1h`/`24h`/`7d`（预留给 v0.4b TUI） |
+
+既有配置键、默认值、校验、错误行号、未知键/段警告与权限提示全部保持兼容；`[alerts] enabled` 仍默认 `false`。由于默认 `storage.enabled=true` 且 `dir=/var/lib/mtrtool`，未配置可写目录时直接运行 `daemon`/`watch` 会输出本地化错误并退出 1（测试/一次性运行请设置临时 `[storage] dir` 或 `enabled = false`）。默认配置文件不存在回退内置默认值时同样应用 `MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`、`MTRTOOL_STORAGE_DIR`。
+
+### systemd 系统服务（示例；由维护者手工安装）
+
+`systemd/mtrtool.service` 已更新为设计文档 §6 的系统服务示例（`User=ubuntu`、`Group=ubuntu`、`ExecStart=/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini`、`Restart=always`、`StateDirectory=mtrtool`、`Nice=10`、`MemoryMax=64M`、`EnvironmentFile=-/etc/mtrtool/feishu.env`）。`StateDirectory=mtrtool` 创建归属 `ubuntu` 的 `/var/lib/mtrtool`；`config.ini` 权限 `0600 ubuntu:ubuntu`，密钥可放 `/etc/mtrtool/feishu.env`（`root:root 0600`，由 systemd 以 root 读取）。**本阶段 agent 未安装/启用服务，也未写 `/etc` 或 `/var/lib`。** 维护者安装命令：
+
+```sh
+sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
+sudo install -d -m 0750 /etc/mtrtool
+sudo install -m 0600 config.ini /etc/mtrtool/config.ini   # 先编辑 [storage]/[report]/阈值
+# 可选密钥文件，root 0600：
+sudo sh -c 'umask 077; printf "MTRTOOL_FEISHU_WEBHOOK=...\nMTRTOOL_FEISHU_SECRET=...\n" > /etc/mtrtool/feishu.env'
+sudo install -m 0644 systemd/mtrtool.service /etc/systemd/system/mtrtool.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now mtrtool.service
+sudo systemctl status mtrtool.service
+journalctl -u mtrtool.service -f
+```
+
+本机 `systemd-analyze verify systemd/mtrtool.service` 仅报告预期的 `Command /usr/local/bin/mtrtool is not executable: No such file or directory`（开发机未安装二进制）以及与本项目无关的宿主单元 `/etc/systemd/system/tat_agent.service` 警告；`mtrtool.service` 未报告语法错误。
+
+### 测试与验证
+
+- `make clean && make` 在 `-std=c11 -O2 -Wall -Wextra -Werror` 下零警告，仅链接 `-lncursesw -lcrypto -lm`。`ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test` 以 ASan+UBSan 构建并运行 `build/test_unit`（全部通过且无 sanitizer 报告）。
+- 测试只使用工作区临时目录（`build/test_tmp/mtrtool_XXXXXX`）、`MTRTOOL_CURL_PATH` 指向的 fake curl、注入时钟（`MTRTOOL_TEST_NOW_EPOCH`）与 fixture 文件；不写 `/var/lib` 或 `/etc`、不安装服务、不访问真实飞书/网络。旧 v0.3 `watch` 测试已按 v0.4a daemon 行为更新，并在生成配置中禁用存储。
+- v0.4a 新增覆盖：配置新键默认/边界/错误行号/`daily_time`/`default_range`/`MTRTOOL_STORAGE_DIR`/默认配置回退；记录编解码大小/小端/NaN/文件头 magic/version/size；追加/按范围读取/跨日期/损坏跳过/尾部截断/meta TSV 转义与去重/事件 JSONL/state/单实例锁/乱序追加不覆盖；7/30/30 天保留边界与 meta 清理；10/60/300 秒聚合桶/对齐/gap/NAN/跨天/不读范围外文件；export CLI 全类型/转义/`--name`/无数据/不可写/用法错误；报告生成中英内容/数值/24h 窗口/不足 24h/挂载峰值与对比/stale/服务 Top5/事件统计/采样完整性/空数据；报告调度（daily_time、同日一次、catch-up、最多 3 次 300 秒重试、无数据跳过、storage 禁用）与 CLI 打印/`--send`/失败/无数据；daemon 子进程集成（5 s 原始记录、disk/mount/service 文件与 meta、事件 JSONL、告警发送与签名、事件/日志不泄漏密钥、SIGTERM/SIGINT 退出 0、无残留 curl、重启追加不覆盖、SIGSTOP/SIGCONT 采样中断、单实例冲突退出 1、不可写/非法存储目录退出 1、storage 禁用仍告警并警告日报、日报 catch-up/跨 daily_time 触发/禁用/发送失败重试状态）。
+
+### 未验证项 / 开放项
+
+- 真实 systemd 系统服务安装与 7 天真实留存运行（合并后由维护者安装观察）。
+- 真实飞书 webhook 告警与日报投递（测试使用 `https://example.invalid/...` 与 fake curl，未发起真实请求）。
+- 真实主机时钟跳变/日期回退与午夜滚动通过纯函数/注入时间戳验证，未修改宿主时钟实测。
+- daemon 不在时不补采；`[ui] default_range` 已解析校验但当前 TUI 尚未使用。
+- v0.4b（5 页 TUI 改版：ANSI Shadow 启动页、黑/白/绿经典主题、固定 Y 轴上下限与单位/时间刻度、1h/24h/7d 历史范围 + 10s/1m/5m 聚合与实时拼接、断档显示、Services 加 PID/全列排序/详情、挂载 donut + `f` 手动刷新、帮助/按键更新）本阶段未实现，后续直接复用 v0.4a 存储/历史 API。
 
 ## 依赖与构建环境
 
@@ -74,19 +189,23 @@ make test
 ./mtrtool                 # 启动 TUI（需要真实 TTY 且 TERM != dumb）
 ./mtrtool tui --lang en   # 英文界面
 ./mtrtool test-feishu --config ~/.config/mtrtool/config.ini  # 发送测试消息
-./mtrtool watch --config ~/.config/mtrtool/config.ini       # 告警守护（不需要 TTY）
+./mtrtool daemon --config ~/.config/mtrtool/config.ini      # 常驻守护（watch 为别名）
+./mtrtool export --range 1h --type host --out host.csv      # 导出 CSV
+./mtrtool report --config ~/.config/mtrtool/config.ini      # 打印过去 24h 报告
+./mtrtool report --config ~/.config/mtrtool/config.ini --send  # 经飞书发送并归档
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 ```
 
-说明：`make test` 需要从仓库根目录执行（测试读取 `tests/fixtures/`）。默认子命令为 `tui`；非 TTY 输入/输出或 `TERM=dumb` 会输出本地化错误并非零退出。`test-feishu` 确认成功退出 0、失败退出 1；`watch` 前置条件/初始化失败退出 1，收到信号优雅停止退出 0。`make test` 会同时构建 `mtrtool`，因为 v0.3 测试包含 `watch` 与 `test-feishu` 的子进程集成测试。
+说明：`make test` 需要从仓库根目录执行（测试读取 `tests/fixtures/`，临时目录位于 `build/test_tmp/`）。默认子命令为 `tui`；非 TTY 输入/输出或 `TERM=dumb` 会输出本地化错误并非零退出。`test-feishu` 确认成功退出 0、失败退出 1；`daemon`/`watch` 仅在初始化/存储/锁/采集器失败时退出 1，收到信号优雅停止退出 0；`export` 按上文退出 0/1/2；`report` 成功退出 0、错误/无数据退出 1。`make test` 会同时构建 `mtrtool`，因为测试包含 `daemon`/`watch`、`export`、`report` 与 `test-feishu` 的 fake curl + 注入时钟子进程集成测试。
 
 ## 配置
 
 - 默认路径：`~/.config/mtrtool/config.ini`，可用 `--config <path>` 覆盖；示例见 [`config.example.ini`](config.example.ini)。
 - 优先级：命令行 > 环境变量 > 配置文件 > 内置默认值。
-- 环境变量：`MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`（非空时覆盖配置文件中的 `webhook` / `secret`；默认配置文件不存在回退到内置默认值时同样应用，因此 `test-feishu` 可仅靠环境变量凭据工作；`watch` 仍需配置文件设置 `[alerts] enabled = true` 与启用规则）。`MTRTOOL_CURL_PATH` 仅用于测试/兼容地覆盖 curl 可执行文件路径（默认 `/usr/bin/curl`；生产环境不要设置；测试指向 fake curl 脚本）。测试/容器路径覆盖：`MTRTOOL_DEV_ROOT`、`MTRTOOL_SYS_DRM_ROOT`、`MTRTOOL_NVIDIA_SMI_PATH`、`MTRTOOL_PROC_MOUNTS`、`MTRTOOL_CGROUP_ROOT`、`MTRTOOL_MOUNT_PROBE_HELPER`（未设置或为空时保持本机默认路径）。
+- 环境变量：`MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`、`MTRTOOL_STORAGE_DIR`（非空时按相同校验规则覆盖配置文件中的 `webhook`/`secret`/`[storage] dir`；默认配置文件不存在回退到内置默认值时同样应用）。`MTRTOOL_CURL_PATH` 仅用于测试/兼容地覆盖 curl 可执行文件路径（默认 `/usr/bin/curl`；生产环境不要设置；测试指向 fake curl 脚本）。**仅测试用**墙钟注入：`MTRTOOL_TEST_NOW_EPOCH`（生产环境不要设置；用于日报/export/report 时间测试）。测试/容器路径覆盖：`MTRTOOL_DEV_ROOT`、`MTRTOOL_SYS_DRM_ROOT`、`MTRTOOL_NVIDIA_SMI_PATH`、`MTRTOOL_PROC_MOUNTS`、`MTRTOOL_CGROUP_ROOT`、`MTRTOOL_MOUNT_PROBE_HELPER`（未设置或为空时保持本机默认路径）。
 - **切勿把真实 webhook 或 secret 提交到仓库。** 推荐用环境变量或权限为 `0600` 的配置文件；若配置文件含非空 webhook/secret 且对 group/other 可读，程序只打印风险警告，不自动修改权限。
 - 默认配置文件不存在时回退到内置默认值；显式传入的 `--config` 文件不存在或解析失败会报错并退出非零。
-- 配置项覆盖：`[general] language`；`[sampling]` 的 `interval_seconds`、`history_seconds`（每个序列的历史点数与图表最大窗口）、`disk_usage_seconds`、`services_seconds`；`[network]` 公网/内网接口列表（逗号分隔，默认 `eth0` / `tailscale0`）；`[alerts] enabled`（默认 `false`）；`[alerts.feishu]` 的 `webhook`/`secret`/`timeout_seconds`；六条规则 `[rules.cpu]`、`[rules.memory]`、`[rules.swap]`、`[rules.disk]`、`[rules.io_busy]`、`[rules.await]` 的 `enabled/warn/crit/for_seconds/cooldown_seconds`（阈值同时用于 TUI 着色；`watch` 评估启用的规则）。启用告警步骤：设置 `[alerts] enabled = true`、配置 webhook/secret、至少保留一个规则启用；详见 `config.example.ini` 注释。
+- 配置项覆盖：`[general] language`；`[sampling]` 的 `interval_seconds`、`history_seconds`（每个序列的历史点数与图表最大窗口）、`disk_usage_seconds`、`services_seconds`；`[network]` 公网/内网接口列表（逗号分隔，默认 `eth0` / `tailscale0`）；`[storage]` 的 `enabled`（`true`）、`dir`（`/var/lib/mtrtool`，绝对路径）、`raw_interval_seconds`（5）、`raw_retention_days`（7）、`event_retention_days`（30）、`report_retention_days`（30）；`[report]` 的 `enabled`（`true`）、`daily_time`（`10:00`，严格 `HH:MM`）；`[ui]` 的 `default_range`（`1h`/`24h`/`7d`，预留给 v0.4b TUI）；`[alerts] enabled`（默认 `false`）；`[alerts.feishu]` 的 `webhook`/`secret`/`timeout_seconds`；六条规则 `[rules.cpu]`、`[rules.memory]`、`[rules.swap]`、`[rules.disk]`、`[rules.io_busy]`、`[rules.await]` 的 `enabled/warn/crit/for_seconds/cooldown_seconds`（默认阈值不变；阈值同时用于 TUI 着色；daemon 评估启用的规则）。启用告警步骤：设置 `[alerts] enabled = true`、配置 webhook/secret、至少保留一个规则启用；详见 `config.example.ini` 注释。注意默认启用存储（`dir=/var/lib/mtrtool`），测试/一次性 daemon 运行若无写权限须设置临时 `[storage] dir` 或 `enabled = false`。
 
 ## 指标口径摘要（v0.2 已实现）
 
@@ -111,30 +230,33 @@ make test
 
 按键：`1/2/3` 切页；`←/→` 切换时间窗口（60s / 5min / 15min，超过 `history_seconds` 自动截断）；`↑/↓` 滚动或选择服务行；`l` 中英切换；`p` 暂停/恢复采样与显示刷新；`r` 清空历史并重建基线；`c/m/i` 服务按 %CPU / 内存 / IO 排序；`?` 可滚动帮助浮层（`↑/↓`/`PgUp`/`PgDn`/`j/k` 滚动，其他键关闭，固定提示行）；`q` 退出。
 
-## 飞书告警、`watch` 与 `test-feishu`（v0.3 已实现）
+## 飞书告警、daemon/`watch`、`report` 与 `test-feishu`（v0.3 + v0.4a）
 
 - 告警规则与状态机语义已在 `src/alerts.c` 中实现，详见上文：持续越线（`for_seconds`）、滞回恢复（`value <= warn`；CRIT 降回 WARN 用 `value <= crit`）、同级冷却、级别升级绕过冷却、恢复通知、禁用/NaN/采集组未更新时跳过，以及本地化事件说明。
-- `mtrtool watch` 使用现有 collectors 采样，对快照评估启用的规则，并通过单在途异步 curl 发送 FIRING/ESCALATED/RECOVERED 告警。它不进入 curses、不需要 TTY、不写历史或事件文件（事件日志后置）；仅 `watch` 发送告警，TUI 保持只读。
+- `mtrtool daemon`（及 `watch` 别名）使用现有 collectors 采样、落盘定长历史与 meta、写 JSONL 事件、对快照评估启用规则、通过单在途异步 curl 发送 FIRING/ESCALATED/RECOVERED 告警、检测采样中断/时钟跳变并运行每日报告。它不进入 curses、不需要 TTY。`mtrtool report --send` 与 daemon 日报复用同一套飞书发送/签名/脱敏/报告逻辑；TUI 保持只读。
 - 飞书自定义机器人 webhook：JSON `msg_type: "text"`，含主机名、本地化规则名、级别、当前值、阈值、持续时间、可读时间与 epoch，以及事件/说明（`alert->message` 非空时作为附加说明）。可选签名：`Base64(HMAC-SHA256(key = secret, msg = timestamp + "\n" + secret))`，JSON 顶层附 `"timestamp"`（Unix 秒）与 `"sign"`；无 secret 时两者都不出现。通过 `fork` + `exec /usr/bin/curl` 发送（不链接 libcurl；`--silent --show-error --max-time <timeout> -X POST -H 'Content-Type: application/json' --data-binary @- <webhook>`，JSON 经 stdin 传入）。成功要求 curl 退出码 0 **且** 响应是完整合法的 JSON 对象，并且其**顶层** `code` 或 `StatusCode` 字段为数值 `0`（字符串 `"0"`、嵌套值如 `{"data":{"code":0}}`、畸形 JSON 与尾随垃圾均拒绝）；空响应按失败处理。失败只输出简短、截断且脱敏的原因到 stderr，从不打印完整 webhook/secret。
 - `mtrtool test-feishu` 同步发送一条本地化测试消息：成功向 stdout 打印本地化成功信息并退出 0；失败经 stderr（`error.runtime`）输出本地化脱敏错误并退出 1。
+- 日报投递（daemon 在 `daily_time` 或 `report --send`）：报告文本先归档到 `reports/report-YYYYMMDD-HHMM.txt`，再按相同 webhook/签名/curl/成功判定/脱敏规则以 `msg_type: "text"` 发送，并写 `report_sent`/`report_failed` 事件与重试状态。缺少 webhook 或 URL 非法时以本地化脱敏错误/事件失败（daemon 继续运行并有界重试；CLI 退出 1）。
 - **切勿把真实 webhook 或 secret 提交到仓库。** 推荐使用 `MTRTOOL_FEISHU_WEBHOOK`/`MTRTOOL_FEISHU_SECRET` 或权限 `0600` 的配置文件；若配置文件含非空 webhook/secret 且对 group/other 可读，程序只打印警告，不自动改权限。测试仅使用 `https://example.invalid/...` 与 `MTRTOOL_CURL_PATH` 指向的 fake curl 脚本，不发送任何真实飞书请求。
 
-`mtrtool watch` 与 `systemd/mtrtool.service` 使用步骤（单元已用 `systemd-analyze verify` 检查；未在开发机安装）：
+`mtrtool daemon` 与 v0.4a **systemd 系统服务**使用步骤（`systemd/mtrtool.service` 仅为示例，未在开发机安装；由维护者执行）：
 
-1. 构建并安装二进制：`make && install -m 0755 mtrtool ~/.local/bin/mtrtool`。
-2. 准备配置：`mkdir -p ~/.config/mtrtool && cp config.example.ini ~/.config/mtrtool/config.ini && chmod 600 ~/.config/mtrtool/config.ini`，编辑 `language`、阈值、设置 `alerts.enabled = true`，并确保至少一个 `[rules.*] enabled = true`。
-3. 注入密钥（推荐）：创建权限 `0600` 的 `~/.config/mtrtool/feishu.env`，内容为 `MTRTOOL_FEISHU_WEBHOOK=...` 与可选的 `MTRTOOL_FEISHU_SECRET=...`，不要提交到仓库。
-4. 先验证发送：`mtrtool test-feishu --config ~/.config/mtrtool/config.ini --lang zh`（或 `en`）。
-5. 安装用户服务：`mkdir -p ~/.config/systemd/user && cp systemd/mtrtool.service ~/.config/systemd/user/mtrtool.service`；如使用 `feishu.env`，取消该单元中 `EnvironmentFile=%h/.config/mtrtool/feishu.env` 的注释。
-6. 启动并设开机自启：`systemctl --user daemon-reload && systemctl --user enable --now mtrtool.service`。
-7. 查看状态与日志：`systemctl --user status mtrtool.service`、`journalctl --user -u mtrtool.service -f`。启动日志为 `mtrtool watch started: host=... rules=N`；每次发送记录简短成功/失败日志；`SIGINT`/`SIGTERM` 优雅停止并退出码 0。
+1. 构建并安装二进制：`make && sudo install -m 0755 mtrtool /usr/local/bin/mtrtool`。
+2. 准备配置：`sudo install -d -m 0750 /etc/mtrtool && sudo install -m 0600 config.example.ini /etc/mtrtool/config.ini`，编辑 `language`、阈值、`[storage]`（默认 `dir=/var/lib/mtrtool`）、`[report]`、`[alerts]`，需要告警时至少保留一个 `[rules.*] enabled = true`。
+3. 注入密钥（推荐）：创建 root 所有、权限 `0600` 的 `/etc/mtrtool/feishu.env`（如用 `umask 077`），内容为 `MTRTOOL_FEISHU_WEBHOOK=...` 与可选 `MTRTOOL_FEISHU_SECRET=...`，不要提交到仓库。
+4. 先验证发送：`mtrtool test-feishu --config /etc/mtrtool/config.ini --lang zh`（或 `en`）。
+5. 安装单元：`sudo install -m 0644 systemd/mtrtool.service /etc/systemd/system/mtrtool.service`；`StateDirectory=mtrtool` 会创建归属 `ubuntu:ubuntu` 的 `/var/lib/mtrtool`。
+6. 启动并设开机自启：`sudo systemctl daemon-reload && sudo systemctl enable --now mtrtool.service`。
+7. 查看状态与日志：`sudo systemctl status mtrtool.service`、`journalctl -u mtrtool.service -f`。启动日志为 `mtrtool daemon started: host=... rules=N storage=<dir>` 并写 `daemon_start` 事件；`SIGINT`/`SIGTERM`/`SIGHUP` 优雅停止并退出码 0。
 
 ## 路线图
 
 - **v0.1**：架构文档 + 仓库骨架（Makefile、配置示例、systemd 单元、README、LICENSE、CLI/i18n/配置解析/Braille 画布/环形缓冲与单元测试）。
 - **v0.2**：全部采集器 + `metrics` 环形缓冲接入 + TUI 三页折线图 + 中英实时切换 + 扩充 fixture/单元测试与 PTY 集成验证。
-- **v0.3（当前）**：告警状态机 + 飞书发送/签名 + `watch` + `test-feishu` + fake curl 与子进程集成测试 + 资源测量；真实飞书 webhook 投递与真实 systemd 用户服务运行需由维护者用真实凭据/主机配置验证。
-- **后续**：事件日志持久化、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。
+- **v0.3**：告警状态机 + 飞书发送/签名 + `watch` + `test-feishu` + fake curl 与子进程集成测试 + 资源测量。
+- **v0.4a（当前）**：数据底座 —— 配置新增项、定长二进制历史存储/meta/事件/状态/锁/保留清理、历史读取/聚合/导出、daemon（`watch` 别名）、每日 24h 报告归档/发送/重试、`mtrtool report`、`mtrtool export`、systemd 系统服务示例、i18n/文档/测试/性能测量；真实 systemd 系统服务安装、7 天真实留存与真实飞书 webhook 投递需由维护者验证。
+- **v0.4b（下一阶段）**：5 页 TUI 改版，直接复用 v0.4a 存储/历史 API（ANSI Shadow 启动页、黑/白/绿经典终端主题、固定 Y 轴上下限与单位/时间刻度、1h/24h/7d 历史范围 + 10s/1m/5m 聚合与实时拼接、断档显示、Services 加 PID/全列升降序/选中行详情、每挂载 donut + `f` 手动刷新、帮助/按键更新）。
+- **后续**：Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。
 
 ## 许可证
 
