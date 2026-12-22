@@ -719,32 +719,71 @@ static int path_same_or_under(const char *path, const char *dir) {
     return path[dlen] == '\0' || path[dlen] == '/';
 }
 
-/*
- * Return 1 when out_path aliases a history storage file (relative paths,
- * symlinks and realpath resolution, plus existing hard links), 0 otherwise.
- * Both the directory entry (resolved parent + original basename, including a
- * symlink entry itself) and the dereferenced target are compared against the
- * history directory, and every history entry's resolved target/inode is
- * checked so a history file that is itself a symlink to an external binary is
- * protected too.
- */
-static int export_out_aliases_history(const char *storage_dir,
-                                      const char *out_path) {
-    char hraw[STORAGE_PATH_MAX];
-    if (snprintf(hraw, sizeof(hraw), "%s/history", storage_dir) >=
-        (int)sizeof(hraw)) {
-        return 0;
-    }
-    char hres[PATH_MAX];
-    if (realpath(hraw, hres) == NULL) {
-        char rootres[PATH_MAX];
-        if (realpath(storage_dir, rootres) != NULL) {
-            if (snprintf(hres, sizeof(hres), "%s/history", rootres) >=
-                (int)sizeof(hres)) {
-                return 0;
+/* Recursively compare an existing output path/target/inode with every entry
+ * under the storage root (covers hard-link aliases and storage symlink
+ * entries pointing at an external output target). */
+static int export_out_matches_storage_tree(const char *root,
+                                           const char *ores, int have_target,
+                                           const char *oentry,
+                                           int have_entry,
+                                           const struct stat *ost,
+                                           int depth) {
+    if (depth > 6) return 0;
+    DIR *dir = opendir(root);
+    if (!dir) return 0;
+    int found = 0;
+    struct dirent *ent;
+    while (!found && (ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 ||
+            strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        char p[STORAGE_PATH_MAX];
+        int pn = snprintf(p, sizeof(p), "%s/%s", root, ent->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
+        struct stat st;
+        if (lstat(p, &st) != 0) continue;
+        if (have_target || have_entry) {
+            char eres[PATH_MAX];
+            if (realpath(p, eres) != NULL) {
+                if ((have_target && strcmp(eres, ores) == 0) ||
+                    (have_entry && strcmp(eres, oentry) == 0)) {
+                    found = 1;
+                    break;
+                }
             }
-        } else {
-            snprintf(hres, sizeof(hres), "%s", hraw);
+        }
+        if (ost && S_ISREG(st.st_mode) && st.st_dev == ost->st_dev &&
+            st.st_ino == ost->st_ino) {
+            found = 1;
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (export_out_matches_storage_tree(p, ores, have_target, oentry,
+                                                have_entry, ost, depth + 1)) {
+                found = 1;
+            }
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+/*
+ * Return 1 when out_path aliases any storage-internal file/directory (lock,
+ * report.lock, state, report.receipt, history/, events/, meta/, reports/,
+ * etc.) directly, via relative/lexical paths, directory-entry symlinks, or
+ * dereferenced targets, or via an existing hard link. Both the resolved
+ * target and parent+basename entry are compared, and existing hard links are
+ * matched against every regular file under the storage root.
+ */
+static int export_out_aliases_storage(const char *storage_dir,
+                                      const char *out_path) {
+    char rooted[PATH_MAX];
+    if (realpath(storage_dir, rooted) == NULL) {
+        if (snprintf(rooted, sizeof(rooted), "%s", storage_dir) >=
+            (int)sizeof(rooted)) {
+            return 0;
         }
     }
     char ores[PATH_MAX];
@@ -753,47 +792,16 @@ static int export_out_aliases_history(const char *storage_dir,
     char oentry[PATH_MAX];
     int have_entry = resolve_entry_for_compare(out_path, oentry,
                                                sizeof(oentry)) == 0;
-    if ((have_target && path_same_or_under(ores, hres)) ||
-        (have_entry && path_same_or_under(oentry, hres))) {
+    if ((have_target && path_same_or_under(ores, rooted)) ||
+        (have_entry && path_same_or_under(oentry, rooted))) {
         return 1;
     }
-    /* Existing hard link or symlink target matching any history entry. */
     struct stat ost;
-    int have_out_stat = stat(out_path, &ost) == 0;
-    DIR *dir = opendir(hraw);
-    if (dir) {
-        struct dirent *ent;
-        while ((ent = readdir(dir)) != NULL) {
-            if (strcmp(ent->d_name, ".") == 0 ||
-                strcmp(ent->d_name, "..") == 0) {
-                continue;
-            }
-            char p[STORAGE_PATH_MAX];
-            int pn = snprintf(p, sizeof(p), "%s/%s", hraw, ent->d_name);
-            if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
-            char eres[PATH_MAX];
-            if (realpath(p, eres) != NULL) {
-                if ((have_target && strcmp(eres, ores) == 0) ||
-                    (have_entry && strcmp(eres, oentry) == 0)) {
-                    closedir(dir);
-                    return 1;
-                }
-                if (have_entry && path_same_or_under(oentry, eres) &&
-                    strcmp(oentry, eres) == 0) {
-                    closedir(dir);
-                    return 1;
-                }
-            }
-            if (have_out_stat) {
-                struct stat est;
-                if (stat(p, &est) == 0 &&
-                    est.st_dev == ost.st_dev && est.st_ino == ost.st_ino) {
-                    closedir(dir);
-                    return 1;
-                }
-            }
-        }
-        closedir(dir);
+    int have_ost = (stat(out_path, &ost) == 0 && S_ISREG(ost.st_mode));
+    if (export_out_matches_storage_tree(rooted, ores, have_target, oentry,
+                                        have_entry,
+                                        have_ost ? &ost : NULL, 0)) {
+        return 1;
     }
     return 0;
 }
@@ -1066,7 +1074,7 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
         name[0] == '\0') {
         return -2;
     }
-    if (export_out_aliases_history(cfg->storage_dir, out_path)) {
+    if (export_out_aliases_storage(cfg->storage_dir, out_path)) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
         return -1;
     }

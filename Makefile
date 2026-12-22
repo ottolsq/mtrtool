@@ -1,5 +1,6 @@
 CC ?= gcc
-CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc
+CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc -ffunction-sections -fdata-sections
+LDFLAGS = -Wl,--gc-sections
 LDLIBS = -lncursesw -lcrypto -lm
 
 # Use AddressSanitizer + UndefinedBehaviorSanitizer for unit tests when the
@@ -22,7 +23,7 @@ TEST_BIN := build/test_unit
 all: mtrtool
 
 mtrtool: $(OBJS)
-	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDLIBS)
+	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS) $(LDLIBS)
 
 build/obj/%.o: src/%.c | build/obj
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -31,7 +32,7 @@ build/obj:
 	mkdir -p $@
 
 $(TEST_BIN): $(TEST_OBJS)
-	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) $(TEST_OBJS) -o $@ $(LDLIBS)
+	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) $(TEST_OBJS) -o $@ $(LDFLAGS) $(LDLIBS)
 
 build/test_obj/%.o: src/%.c | build/test_obj
 	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) -c $< -o $@

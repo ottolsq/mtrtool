@@ -209,6 +209,11 @@ int storage_is_hash_hex(const char *s);
 int storage_ensure_dirs(const char *storage_dir, char *errbuf,
                         size_t errbuf_sz);
 
+/* Open the storage root after validating every path component (no symlink
+ * components) and checking the protected root dev/ino identity established
+ * when the daemon/report lock was acquired. Returns -1 with errno on error. */
+int storage_open_root(const char *storage_dir);
+
 /*
  * Append one record to the local-date history file selected by rec->epoch.
  * Device names must be non-empty and contain only [A-Za-z0-9._-] (max 63
@@ -239,6 +244,7 @@ int storage_validate_file(const char *path, const char *expected_magic,
 typedef struct {
     size_t files_opened;
     size_t files_missing;
+    size_t files_unreadable;
     size_t files_corrupt;
     size_t records_read;
     size_t records_in_range;

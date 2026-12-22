@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -477,6 +479,16 @@ static double *svc_ts_slot(daemon_svc_ts_map_t *m, const char *hash,
     return &m->slots[slot].last_ts;
 }
 
+static int svc_ts_contains(const daemon_svc_ts_map_t *m, const char *hash) {
+    if (m->cap == 0) return 0;
+    size_t slot = storage_hash_fnv1a64(hash) & (m->cap - 1);
+    while (m->slots[slot].used) {
+        if (strcmp(m->slots[slot].hash, hash) == 0) return 1;
+        slot = (slot + 1) & (m->cap - 1);
+    }
+    return 0;
+}
+
 static void svc_ts_map_free(daemon_svc_ts_map_t *m);
 
 static void svc_ts_prune(daemon_svc_ts_map_t *m, uint64_t tick) {
@@ -733,6 +745,25 @@ static int persist_disk_cb(const collectors_disk_sample_t *sample,
     return 0;
 }
 
+static void daemon_test_dump_cache(history_state_t *hist) {
+    const char *path = getenv("MTRTOOL_TEST_DAEMON_CACHE_STATS");
+    if (!path || path[0] == '\0') return;
+    const char *lookup = getenv("MTRTOOL_TEST_DAEMON_CACHE_LOOKUP");
+    int mfound = 0, tfound = 0;
+    if (lookup && lookup[0] != '\0') {
+        mfound = svc_meta_find(&hist->meta_cache, lookup) ? 1 : 0;
+        tfound = svc_ts_contains(&hist->svc_ts, lookup);
+    }
+    FILE *fp = fopen(path, "a");
+    if (!fp) return;
+    fprintf(fp,
+            "meta_count=%zu meta_cap=%zu ts_count=%zu ts_cap=%zu "
+            "lookup_meta=%d lookup_ts=%d\n",
+            hist->meta_cache.count, hist->meta_cache.cap,
+            hist->svc_ts.count, hist->svc_ts.cap, mfound, tfound);
+    fclose(fp);
+}
+
 static history_write_result_t daemon_write_history(
     const config_t *cfg, collectors_ctx_t *ctx,
     const metrics_snapshot_t *snap, int64_t wall_now, double mono_now,
@@ -896,8 +927,53 @@ static history_write_result_t daemon_write_history(
         if (pc.svc_failures == 0 && meta_ok) {
             hist->last_services_sample_mono = snap->services_timestamp;
         }
+        daemon_test_dump_cache(hist);
     }
     return result;
+}
+
+/* Write a shutdown event without letting an occupied/slow event log block
+ * SIGTERM exit: run the append in a short-lived child and wait boundedly. */
+static void daemon_event_on_stop(const config_t *cfg, i18n_lang_t lang,
+                                 int64_t ts, const char *type,
+                                 const char *level,
+                                 const char *message_key,
+                                 const storage_event_extra_t *extra) {
+    if (!cfg || !cfg->storage_enabled) return;
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+#ifdef PR_SET_PDEATHSIG
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+#endif
+        if (getppid() != parent_pid) _exit(1);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        close(0);
+        close(1);
+        close(2);
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+        daemon_event(cfg, lang, ts, type, level, message_key, extra);
+        _exit(0);
+    }
+    int st = 0;
+    for (int i = 0; i < 20; i++) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return;
+        if (r < 0 && errno == ECHILD) return;
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    for (int i = 0; i < 20; i++) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) break;
+        usleep(1000);
+    }
 }
 
 static void daemon_run_cleanup(const config_t *cfg, i18n_lang_t lang,
@@ -1098,12 +1174,14 @@ int daemon_run(const config_t *cfg) {
             if (report_async_poll(cfg, lang, wall, &report_ctx, &rres)) {
                 if (rres.already_sent) {
                     /* delivery proof reconciled; no log/send */
-                } else if (rres.state_save_failed) {
-                    stderr_fmt(lang, "daemon.report.state_failed",
-                               rres.error);
                 } else if (rres.sent) {
-                    stderr_fmt(lang, "daemon.report.sent",
-                               rres.archive_path);
+                    if (rres.state_save_failed) {
+                        stderr_fmt(lang, "daemon.report.state_failed",
+                                   rres.error);
+                    } else {
+                        stderr_fmt(lang, "daemon.report.sent",
+                                   rres.archive_path);
+                    }
                 } else if (rres.no_data) {
                     stderr_fmt(lang, "daemon.report.skipped");
                     copy_str_n(report_no_data_date,
@@ -1111,6 +1189,9 @@ int daemon_run(const config_t *cfg) {
                                rres.today_date);
                     report_no_data_until_wall =
                         wall + REPORT_RETRY_INTERVAL_SECONDS;
+                } else if (rres.state_save_failed) {
+                    stderr_fmt(lang, "daemon.report.failed_state",
+                               rres.error, rres.state_error);
                 } else {
                     stderr_fmt(lang, "daemon.report.failed", rres.error);
                 }
@@ -1335,18 +1416,20 @@ int daemon_run(const config_t *cfg) {
         nanosleep(&ts, NULL);
     }
 
-    /* Graceful shutdown: cancel/reap children, write daemon_stop, release. */
-    report_async_cancel(cfg, lang, &report_ctx);
-    feishu_cancel_async();
-    collectors_ctx_destroy(ctx);
+    /* Graceful shutdown: cancel/reap children, write daemon_stop, release.
+       Pass the current wall time so a completed-but-unpolled delivery is
+       finalized under the actual completion date (even across midnight). */
     int64_t stop_wall = injected_clock
                             ? injected_base +
                                   (int64_t)(collectors_monotonic_now() -
                                             mono_start)
                             : (int64_t)time(NULL);
+    report_async_cancel_at(cfg, lang, stop_wall, &report_ctx);
+    feishu_cancel_async();
+    collectors_ctx_destroy(ctx);
     if (storage_enabled) {
-        daemon_event(cfg, lang, stop_wall, "daemon_stop", "info",
-                     "event.daemon_stop", NULL);
+        daemon_event_on_stop(cfg, lang, stop_wall, "daemon_stop", "info",
+                             "event.daemon_stop", NULL);
     }
     stderr_fmt(lang, "daemon.stopped");
     svc_ts_map_free(&hist.svc_ts);

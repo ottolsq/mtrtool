@@ -101,6 +101,7 @@ typedef struct {
     char today_date[16];
     char archive_path[STORAGE_PATH_MAX];
     char error[CONFIG_STR_MAX];
+    char state_error[CONFIG_STR_MAX];
     report_meta_t meta;
 } report_attempt_result_t;
 
@@ -125,13 +126,15 @@ typedef struct {
     int reconcile_done;
     int reconcile_pid;
     int64_t next_reconcile_epoch;
+    int64_t scan_incomplete_until;
     void *bg_reconcile;   /* internal background reconciliation child */
     int64_t now_epoch;
     char today_date[16];
     char archive_path[STORAGE_PATH_MAX];
     int64_t last_state_error_epoch;
-    int phase;            /* internal async preparation/send phase */
+    int phase;            /* internal async preparation/send/finalize phase */
     void *prep;           /* internal report preparation child state */
+    void *finalize;       /* internal async finalize-persistence child */
 } report_async_t;
 
 void report_async_init(report_async_t *ctx);
@@ -170,6 +173,12 @@ int report_async_retry_state(const config_t *cfg, i18n_lang_t lang,
  * lock; best-effort state update/retry on shutdown. */
 void report_async_cancel(const config_t *cfg, i18n_lang_t lang,
                          report_async_t *ctx);
+
+/* Like report_async_cancel(), but uses now_epoch as the current wall time for
+ * any delivery/failure timestamp persisted during shutdown finalization
+ * (daemon passes its current injected/real wall clock). */
+void report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
+                            int64_t now_epoch, report_async_t *ctx);
 
 /*
  * Daemon loop maintenance (non-blocking, bounded per call): advances the
