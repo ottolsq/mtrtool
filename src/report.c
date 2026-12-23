@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "report.h"
 
 #include <ctype.h>
@@ -9,10 +10,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1157,6 +1160,9 @@ typedef struct {
     int status;
     int proof_ready;
     report_finalize_msg_t proof_msg;
+    int persist_failed;
+    int persist_reported;
+    char persist_detail[CONFIG_STR_MAX];
     int launch_pending;
     int32_t outcome;
     int64_t now_epoch;
@@ -2254,10 +2260,92 @@ static void report_release_lock(report_async_t *ctx) {
             ctx->lock_holder_pid = 0;
         }
     }
+    if (ctx->lock_sock >= 0) {
+        close(ctx->lock_sock);
+        ctx->lock_sock = -1;
+    }
+    if (ctx->lock_fd >= 0) {
+        close(ctx->lock_fd);
+        ctx->lock_fd = -1;
+    }
     if (ctx->lock_held) {
         ctx->lock_held = 0;
     }
     if (ctx->lock.fd >= 0) storage_lock_release(&ctx->lock);
+}
+
+/* Transfer a locked report.lock fd to the daemon main process so child death
+ * (including SIGTERM from a control-group stop) cannot drop the lock while
+ * delivery proof/failure state is still being persisted. */
+static int report_send_lock_fd(int sock, int fd) {
+    char byte = 'L';
+    struct iovec iov;
+    iov.iov_base = &byte;
+    iov.iov_len = 1;
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct msghdr mh;
+    memset(&mh, 0, sizeof(mh));
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf;
+    mh.msg_controllen = sizeof(cbuf);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    ssize_t r;
+    do {
+        r = sendmsg(sock, &mh, MSG_NOSIGNAL);
+    } while (r < 0 && errno == EINTR);
+    return r == 1 ? 0 : -1;
+}
+
+static void report_try_recv_lock_fd(report_async_t *ctx) {
+    if (!ctx || ctx->lock_sock < 0 || ctx->lock_fd >= 0) return;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        char byte = 0;
+        struct iovec iov;
+        iov.iov_base = &byte;
+        iov.iov_len = 1;
+        char cbuf[CMSG_SPACE(sizeof(int))];
+        memset(cbuf, 0, sizeof(cbuf));
+        struct msghdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof(cbuf);
+        ssize_t r = recvmsg(ctx->lock_sock, &mh,
+                            MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) {
+            close(ctx->lock_sock);
+            ctx->lock_sock = -1;
+            break;
+        }
+        struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+        if (c && c->cmsg_level == SOL_SOCKET &&
+            c->cmsg_type == SCM_RIGHTS &&
+            c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            int fd = -1;
+            memcpy(&fd, CMSG_DATA(c), sizeof(int));
+            if (fd >= 0) {
+                if (ctx->lock_fd < 0) {
+                    ctx->lock_fd = fd;
+                    ctx->lock_held = 1;
+                    close(ctx->lock_sock);
+                    ctx->lock_sock = -1;
+                    break;
+                }
+                close(fd);
+            }
+        }
+    }
 }
 
 static void report_prep_free(report_prep_t *pr) {
@@ -2391,9 +2479,12 @@ static int report_child_sanitize_fds(int keep_fd, pid_t parent_pid) {
     (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
 #endif
     if (getppid() != parent_pid) _exit(1);
-    signal(SIGINT, SIG_DFL);
-    signal(SIGTERM, SIG_DFL);
-    signal(SIGHUP, SIG_DFL);
+    /* Report workers are parent-controlled: ignore terminal signals so a
+       systemd control-group stop (or process-group SIGTERM) cannot kill a
+       finalizer/lock worker before delivery proof/state is persisted. */
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_DFL);
     int out_fd = -1;
     if (keep_fd >= 0) {
@@ -2426,9 +2517,9 @@ static int report_child_sanitize_fds2(int keep1, int keep2, pid_t parent_pid) {
     (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
 #endif
     if (getppid() != parent_pid) _exit(1);
-    signal(SIGINT, SIG_DFL);
-    signal(SIGTERM, SIG_DFL);
-    signal(SIGHUP, SIG_DFL);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_DFL);
     int f1 = fcntl(keep1, F_DUPFD_CLOEXEC, 7);
     int f2 = fcntl(keep2, F_DUPFD_CLOEXEC, 8);
@@ -2449,6 +2540,43 @@ static int report_child_sanitize_fds2(int keep1, int keep2, pid_t parent_pid) {
     long maxfd = sysconf(_SC_OPEN_MAX);
     if (maxfd < 0 || maxfd > 65536) maxfd = 65536;
     for (int fd = 5; fd < (int)maxfd; fd++) close(fd);
+    return 0;
+}
+
+/* Sanitize a child keeping three fds: result write -> 3, control read -> 4,
+ * lock-fd transfer socket -> 5. */
+static int report_child_sanitize_fds3(int keep1, int keep2, int keep3,
+                                      pid_t parent_pid) {
+#ifdef PR_SET_PDEATHSIG
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+#endif
+    if (getppid() != parent_pid) _exit(1);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGPIPE, SIG_DFL);
+    int f1 = fcntl(keep1, F_DUPFD_CLOEXEC, 8);
+    int f2 = fcntl(keep2, F_DUPFD_CLOEXEC, 9);
+    int f3 = fcntl(keep3, F_DUPFD_CLOEXEC, 10);
+    if (f1 < 0 || f2 < 0 || f3 < 0) {
+        if (f1 >= 0) close(f1);
+        if (f2 >= 0) close(f2);
+        if (f3 >= 0) close(f3);
+        _exit(1);
+    }
+    close(0);
+    close(1);
+    close(2);
+    if (dup2(f1, 3) < 0 || dup2(f2, 4) < 0 || dup2(f3, 5) < 0) _exit(1);
+    close(f1);
+    close(f2);
+    close(f3);
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 6u, ~0u, 0u) == 0) return 0;
+#endif
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 0 || maxfd > 65536) maxfd = 65536;
+    for (int fd = 6; fd < (int)maxfd; fd++) close(fd);
     return 0;
 }
 
@@ -2527,7 +2655,7 @@ static void report_prep_child_exit_msg(int out_fd, int ctl_fd,
 
 static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
                                   int64_t now_epoch, int fd, int control_fd,
-                                  pid_t parent_pid, int mode,
+                                  int lock_sock_fd, pid_t parent_pid, int mode,
                                   const storage_state_t *seed_state,
                                   int seed_dirty, int seed_load_failed,
                                   int daily_hour, int daily_min,
@@ -2536,7 +2664,16 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
     (void)seed_load_failed;
     int out_fd = -1;
     int ctl_fd = -1;
-    if (control_fd >= 0) {
+    int lock_sock_out = -1;
+    if (control_fd >= 0 && lock_sock_fd >= 0) {
+        if (report_child_sanitize_fds3(fd, control_fd, lock_sock_fd,
+                                       parent_pid) != 0) {
+            _exit(1);
+        }
+        out_fd = 3;
+        ctl_fd = 4;
+        lock_sock_out = 5;
+    } else if (control_fd >= 0) {
         if (report_child_sanitize_fds2(fd, control_fd, parent_pid) != 0) {
             _exit(1);
         }
@@ -2591,8 +2728,23 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         msg.lock_failed = 1;
         msg.lock_held = 0;
         msg.rc = lrc;
+        if (lock_sock_out >= 0) close(lock_sock_out);
         report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
     }
+    /* Hand the locked fd (same open file description) to the daemon main
+       process; then drop this child's copy so only the parent controls the
+       lock lifetime. */
+    if (lock_sock_out < 0 ||
+        report_send_lock_fd(lock_sock_out, lock.fd) != 0) {
+        if (lock_sock_out >= 0) close(lock_sock_out);
+        storage_lock_release(&lock);
+        msg.lock_failed = 1;
+        msg.lock_held = 0;
+        msg.rc = STORAGE_ERR_IO;
+        report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
+    }
+    close(lock_sock_out);
+    storage_lock_release(&lock);
     storage_state_t disk;
     storage_state_init(&disk);
     int load_failed = 0;
@@ -2640,7 +2792,7 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         msg.already_sent = 1;
         msg.rc = STORAGE_OK;
         msg.lock_held = 0;
-        report_prep_child_exit_msg(out_fd, ctl_fd, &lock, &msg, 1);
+        report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
     }
     if (!manual) {
         char tbuf[16];
@@ -2651,7 +2803,7 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
             msg.not_due = 1;
             msg.rc = STORAGE_OK;
             msg.lock_held = 0;
-            report_prep_child_exit_msg(out_fd, ctl_fd, &lock, &msg, 1);
+            report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
         }
     }
     if (incomplete) {
@@ -2660,7 +2812,7 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
            and let the daemon continue sampling. */
         msg.rc = STORAGE_OK;
         msg.lock_held = 0;
-        report_prep_child_exit_msg(out_fd, ctl_fd, &lock, &msg, 1);
+        report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
     }
     char *text = NULL;
     report_meta_t meta;
@@ -2716,7 +2868,6 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         rr = read(ctl_fd, &c, 1);
     } while (rr < 0 && errno == EINTR);
     close(ctl_fd);
-    storage_lock_release(&lock);
     _exit(0);
 }
 
@@ -2753,28 +2904,68 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
     if (outcome == REPORT_FINALIZE_SENT) {
         int rec_rc = STORAGE_OK, sav_rc = STORAGE_OK;
         char rec_err[CONFIG_STR_MAX], state_err[64];
-        rec_err[0] = '\0';
-        state_err[0] = '\0';
-        report_persist_delivery_proof_raw(cfg, now_epoch, today_date,
-                                          archive_path, &st, &rec_rc, rec_err,
-                                          sizeof(rec_err), &sav_rc, state_err,
-                                          sizeof(state_err));
+        char persist_fail_detail[CONFIG_STR_MAX];
+        int persist_reported = 0;
+        int had_retry = 0;
+        persist_fail_detail[0] = '\0';
+        for (;;) {
+            rec_err[0] = '\0';
+            state_err[0] = '\0';
+            report_persist_delivery_proof_raw(
+                cfg, now_epoch, today_date, archive_path, &st, &rec_rc,
+                rec_err, sizeof(rec_err), &sav_rc, state_err,
+                sizeof(state_err));
+            if (rec_rc == STORAGE_OK || sav_rc == STORAGE_OK) break;
+            had_retry = 1;
+            char tmpdetail[CONFIG_STR_MAX];
+            report_finalize_detail(rec_rc, rec_err, sav_rc, state_err,
+                                   STORAGE_OK, NULL, tmpdetail,
+                                   sizeof(tmpdetail));
+            if (tmpdetail[0] == '\0') {
+                snprintf(tmpdetail, sizeof(tmpdetail), "%s",
+                         storage_strerror(rec_rc));
+            }
+            snprintf(persist_fail_detail, sizeof(persist_fail_detail), "%s",
+                     tmpdetail);
+            if (!persist_reported) {
+                report_finalize_msg_t pmsg;
+                memset(&pmsg, 0, sizeof(pmsg));
+                pmsg.magic = REPORT_FINALIZE_MAGIC;
+                pmsg.stage = 3;
+                pmsg.outcome = outcome;
+                pmsg.success_sent = 1;
+                pmsg.has_state = 1;
+                pmsg.state = st;
+                pmsg.state_save_failed = (sav_rc != STORAGE_OK) ? 1 : 0;
+                pmsg.state_dirty = 1;
+                pmsg.proof_failed = 1;
+                snprintf(pmsg.detail, sizeof(pmsg.detail), "%s",
+                         tmpdetail);
+                snprintf(pmsg.error, sizeof(pmsg.error),
+                         "delivery proof not persisted: %.200s", tmpdetail);
+                report_finalize_send_msg(out_fd, &pmsg);
+                persist_reported = 1;
+            }
+            usleep(50000);
+        }
+        memset(&msg, 0, sizeof(msg));
+        msg.magic = REPORT_FINALIZE_MAGIC;
         msg.stage = 1;
+        msg.outcome = outcome;
         msg.success_sent = 1;
         msg.has_state = 1;
         msg.state = st;
         msg.state_save_failed = (sav_rc != STORAGE_OK) ? 1 : 0;
         msg.state_dirty = (sav_rc != STORAGE_OK) ? 1 : 0;
-        msg.proof_failed =
-            (rec_rc != STORAGE_OK && sav_rc != STORAGE_OK) ? 1 : 0;
+        msg.proof_failed = 0;
         if (sav_rc != STORAGE_OK) {
             snprintf(msg.detail, sizeof(msg.detail), "%s", state_err);
         } else if (rec_rc != STORAGE_OK) {
             snprintf(msg.detail, sizeof(msg.detail), "receipt: %.200s",
                      rec_err[0] ? rec_err : storage_strerror(rec_rc));
         }
-        /* Durable stage: receipt + state watermark are already on disk before
-           any potentially blocking event-log append can run. */
+        /* Durable stage: at least receipt or state watermark is on disk
+           before any potentially blocking event-log append can run. */
         report_finalize_send_msg(out_fd, &msg);
         report_finalize_test_barrier();
         char ev_detail[CONFIG_STR_MAX];
@@ -2787,27 +2978,39 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
         report_finalize_detail(rec_rc, rec_err, sav_rc, state_err, ev_rc,
                                ev_detail, final_detail, sizeof(final_detail));
         if (rec_rc != STORAGE_OK || ev_rc != STORAGE_OK ||
-            sav_rc != STORAGE_OK) {
+            sav_rc != STORAGE_OK || had_retry) {
             char errtmp[CONFIG_STR_MAX];
             snprintf(errtmp, sizeof(errtmp), "%s",
-                     final_detail[0] ? final_detail
-                                     : "delivery proof event write failed");
+                     final_detail[0]
+                         ? final_detail
+                         : (persist_fail_detail[0]
+                                ? persist_fail_detail
+                                : "delivery proof event write failed"));
             report_state_save_error_event(cfg, lang, now_epoch, errtmp);
         }
+        memset(&msg, 0, sizeof(msg));
+        msg.magic = REPORT_FINALIZE_MAGIC;
         msg.stage = 2;
+        msg.outcome = outcome;
         msg.success_sent = 1;
         msg.has_state = 1;
         msg.state = st;
         msg.state_save_failed = ssf;
         msg.state_dirty = ssf;
-        msg.proof_failed = proof_ok ? 0 : 1;
+        msg.proof_failed = (rec_rc != STORAGE_OK && sav_rc != STORAGE_OK)
+                               ? 1
+                               : 0;
         snprintf(msg.detail, sizeof(msg.detail), "%s", final_detail);
         if (ssf) {
-            snprintf(msg.error, sizeof(msg.error), "%s", final_detail);
+            snprintf(msg.error, sizeof(msg.error), "%s",
+                     final_detail[0] ? final_detail : persist_fail_detail);
         }
         report_finalize_send_msg(out_fd, &msg);
     } else if (outcome == REPORT_FINALIZE_SKIPPED) {
+        memset(&msg, 0, sizeof(msg));
+        msg.magic = REPORT_FINALIZE_MAGIC;
         msg.stage = 1;
+        msg.outcome = outcome;
         msg.skipped = 1;
         msg.success_sent = 0;
         msg.has_state = 1;
@@ -2830,33 +3033,62 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
                             ? "report preparation failed"
                             : "report send failed"));
         /* Persist failure/backoff state BEFORE any diagnostic event append so
-           SIGTERM while the event lock is held cannot lose retry accounting. */
+           SIGTERM while the event lock is held cannot lose retry accounting;
+           only announce durable stage after state actually persists. */
         report_state_mark_failed(&st, today_date, now_epoch);
-        int sav_rc = storage_state_save(cfg->storage_dir, &st);
+        int sav_rc = STORAGE_ERR_IO;
         char sd[64];
+        char last_fail[CONFIG_STR_MAX];
+        int persist_reported = 0;
+        int had_retry = 0;
         sd[0] = '\0';
-        if (sav_rc != STORAGE_OK) {
-            snprintf(sd, sizeof(sd), "%s", storage_strerror(sav_rc));
+        last_fail[0] = '\0';
+        for (;;) {
+            sav_rc = storage_state_save(cfg->storage_dir, &st);
+            sd[0] = '\0';
+            if (sav_rc != STORAGE_OK) {
+                snprintf(sd, sizeof(sd), "%s", storage_strerror(sav_rc));
+            }
+            if (sav_rc == STORAGE_OK) break;
+            had_retry = 1;
+            snprintf(last_fail, sizeof(last_fail), "%s", sd);
+            if (!persist_reported) {
+                report_finalize_msg_t pmsg;
+                memset(&pmsg, 0, sizeof(pmsg));
+                pmsg.magic = REPORT_FINALIZE_MAGIC;
+                pmsg.stage = 3;
+                pmsg.outcome = outcome;
+                pmsg.has_state = 1;
+                pmsg.state = st;
+                pmsg.state_save_failed = 1;
+                pmsg.state_dirty = 1;
+                pmsg.proof_failed = 0;
+                snprintf(pmsg.error, sizeof(pmsg.error), "%s", msg.error);
+                snprintf(pmsg.detail, sizeof(pmsg.detail), "%s", sd);
+                report_finalize_send_msg(out_fd, &pmsg);
+                persist_reported = 1;
+            }
+            usleep(50000);
         }
         msg.stage = 1;
         msg.has_state = 1;
         msg.state = st;
-        msg.state_save_failed = (sav_rc != STORAGE_OK) ? 1 : 0;
-        msg.state_dirty = (sav_rc != STORAGE_OK) ? 1 : 0;
-        snprintf(msg.detail, sizeof(msg.detail), "%s", sd);
+        msg.state_save_failed = 0;
+        msg.state_dirty = 0;
+        msg.detail[0] = '\0';
         report_finalize_send_msg(out_fd, &msg);
         report_finalize_test_barrier();
         report_event(cfg, lang, now_epoch, "report_failed", "error",
                      "event.report_failed", msg.error);
-        if (sav_rc != STORAGE_OK) {
-            report_state_save_error_event(cfg, lang, now_epoch, sd);
+        if (had_retry) {
+            report_state_save_error_event(cfg, lang, now_epoch, last_fail);
         }
         msg.stage = 2;
         msg.has_state = 1;
         msg.state = st;
-        msg.state_save_failed = (sav_rc != STORAGE_OK) ? 1 : 0;
-        msg.state_dirty = (sav_rc != STORAGE_OK) ? 1 : 0;
-        snprintf(msg.detail, sizeof(msg.detail), "%s", sd);
+        msg.state_save_failed = 0;
+        msg.state_dirty = 0;
+        msg.detail[0] = '\0';
         report_finalize_send_msg(out_fd, &msg);
     }
     close(out_fd);
@@ -2875,13 +3107,24 @@ static void report_finalize_read(report_finalize_t *fz) {
             budget -= (size_t)r;
             if (fz->got == sizeof(fz->msg)) {
                 if (fz->msg.magic != REPORT_FINALIZE_MAGIC ||
-                    (fz->msg.stage != 1 && fz->msg.stage != 2)) {
+                    (fz->msg.stage != 1 && fz->msg.stage != 2 &&
+                     fz->msg.stage != 3)) {
                     fz->failed = 1;
                     break;
                 }
                 if (fz->msg.stage == 1) {
                     fz->proof_msg = fz->msg;
                     fz->proof_ready = 1;
+                    memset(&fz->msg, 0, sizeof(fz->msg));
+                    fz->got = 0;
+                    continue;
+                }
+                if (fz->msg.stage == 3) {
+                    fz->persist_failed = 1;
+                    snprintf(fz->persist_detail,
+                             sizeof(fz->persist_detail), "%s",
+                             fz->msg.detail[0] ? fz->msg.detail
+                                               : fz->msg.error);
                     memset(&fz->msg, 0, sizeof(fz->msg));
                     fz->got = 0;
                     continue;
@@ -2903,6 +3146,18 @@ static void report_finalize_read(report_finalize_t *fz) {
         close(fz->fd);
         fz->fd = -1;
     }
+}
+
+static void report_finalize_note_persist_failure(report_finalize_t *fz,
+                                                i18n_lang_t lang) {
+    if (!fz || !fz->persist_failed || fz->persist_reported) return;
+    fz->persist_reported = 1;
+    char msg[1024];
+    i18n_format_for(lang, msg, sizeof(msg), "report.err.persist_retry",
+                    fz->persist_detail[0] ? fz->persist_detail
+                                          : "storage unavailable");
+    fputs(msg, stderr);
+    fflush(stderr);
 }
 
 static int report_finalize_step(report_finalize_t *fz) {
@@ -3043,6 +3298,8 @@ void report_async_init(report_async_t *ctx) {
     ctx->finalize = NULL;
     ctx->bg_reconcile = NULL;
     ctx->lock_holder_fd = -1;
+    ctx->lock_fd = -1;
+    ctx->lock_sock = -1;
 }
 
 int report_async_begin(const config_t *cfg, i18n_lang_t lang,
@@ -3079,19 +3336,30 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
     }
     char today[16];
     format_today_date(now_epoch, today);
-    int pfd[2], cpipe[2];
+    int pfd[2], cpipe[2], lsock[2];
     if (pipe(pfd) != 0) return STORAGE_ERR_IO;
     if (pipe(cpipe) != 0) {
         close(pfd[0]);
         close(pfd[1]);
         return STORAGE_ERR_IO;
     }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, lsock) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        close(cpipe[0]);
+        close(cpipe[1]);
+        return STORAGE_ERR_IO;
+    }
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+    int sfl = fcntl(lsock[0], F_GETFL, 0);
+    if (sfl >= 0) (void)fcntl(lsock[0], F_SETFL, sfl | O_NONBLOCK);
     (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
     (void)fcntl(cpipe[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(cpipe[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(lsock[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(lsock[1], F_SETFD, FD_CLOEXEC);
     pid_t parent_pid = getpid();
     int seed_dirty = ctx->state_dirty ? 1 : 0;
     pid_t pid = fork();
@@ -3100,19 +3368,24 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
         close(pfd[1]);
         close(cpipe[0]);
         close(cpipe[1]);
+        close(lsock[0]);
+        close(lsock[1]);
         return STORAGE_ERR_IO;
     }
     if (pid == 0) {
         close(pfd[0]);
         close(cpipe[1]);
+        close(lsock[0]);
         report_prep_child_run(cfg, lang, now_epoch, pfd[1], cpipe[0],
-                              parent_pid, REPORT_MODE_REPORT, &ctx->state,
-                              seed_dirty, 0, daily_hour, daily_min,
-                              retry_interval_seconds, max_attempts, manual);
+                              lsock[1], parent_pid, REPORT_MODE_REPORT,
+                              &ctx->state, seed_dirty, 0, daily_hour,
+                              daily_min, retry_interval_seconds, max_attempts,
+                              manual);
         _exit(1);
     }
     close(pfd[1]);
     close(cpipe[0]);
+    close(lsock[1]);
     report_prep_t *pr = calloc(1, sizeof(*pr));
     if (!pr) {
         kill(pid, SIGKILL);
@@ -3121,8 +3394,10 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
         }
         close(pfd[0]);
         close(cpipe[1]);
+        close(lsock[0]);
         return STORAGE_ERR_NOMEM;
     }
+    ctx->lock_sock = lsock[0];
     pr->pid = pid;
     pr->fd = pfd[0];
     pr->control_fd = cpipe[1];
@@ -3173,6 +3448,7 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                       int64_t now_epoch, report_async_t *ctx,
                       report_attempt_result_t *res) {
     if (!cfg || !ctx || !res || !ctx->in_flight) return 0;
+    report_try_recv_lock_fd(ctx);
     if (ctx->phase == REPORT_PHASE_PREP) {
         report_prep_t *pr = (report_prep_t *)ctx->prep;
         if (!pr) {
@@ -3347,7 +3623,25 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                 return 0;
             }
         }
-        if (!report_finalize_step(fz)) return 0;
+        if (!report_finalize_step(fz)) {
+            report_finalize_note_persist_failure(fz, lang);
+            return 0;
+        }
+        report_finalize_note_persist_failure(fz, lang);
+        if (fz->failed && !fz->done && !fz->proof_ready) {
+            /* Finalizer died before a durable stage: relaunch it rather than
+               releasing report.lock without proof/retry state. */
+            fz->failed = 0;
+            fz->exited = 0;
+            fz->got = 0;
+            fz->fd = -1;
+            fz->pid = 0;
+            fz->launch_pending = 1;
+            if (report_finalize_launch(cfg, lang, fz) != 0) {
+                fz->launch_pending = 1;
+            }
+            return 0;
+        }
         report_fill_result_common(res, now_epoch);
         const report_finalize_msg_t *rm = NULL;
         if (fz->done) {
@@ -3514,20 +3808,22 @@ static int report_finalize_apply_cancel_ctx(report_async_t *ctx,
                                            const report_finalize_msg_t *msg) {
     if (!ctx || !msg) return STORAGE_ERR_IO;
     int outcome = msg->outcome;
+    int rc = STORAGE_OK;
+    if (outcome == REPORT_FINALIZE_SENT && msg->proof_failed) {
+        rc = STORAGE_ERR_IO;
+    }
+    if ((outcome == REPORT_FINALIZE_SEND_FAILED ||
+         outcome == REPORT_FINALIZE_PREP_FAILED) &&
+        msg->state_save_failed) {
+        rc = STORAGE_ERR_IO;
+    }
+    if (rc != STORAGE_OK) return rc;
     if (outcome == REPORT_FINALIZE_SENT ||
         outcome == REPORT_FINALIZE_SEND_FAILED ||
         outcome == REPORT_FINALIZE_PREP_FAILED) {
         if (msg->has_state) report_async_apply_finalize_state(ctx, msg);
     } else if (outcome == REPORT_FINALIZE_SKIPPED && msg->has_state) {
         ctx->state = msg->state;
-    }
-    if (outcome == REPORT_FINALIZE_SENT && msg->proof_failed) {
-        return STORAGE_ERR_IO;
-    }
-    if ((outcome == REPORT_FINALIZE_SEND_FAILED ||
-         outcome == REPORT_FINALIZE_PREP_FAILED) &&
-        msg->state_save_failed) {
-        return STORAGE_ERR_IO;
     }
     return STORAGE_OK;
 }
@@ -3537,7 +3833,7 @@ static int report_finalize_apply_cancel_ctx(report_async_t *ctx,
  * failure/backoff state) without blocking on any diagnostic event append. */
 static int report_cancel_sync_finalize(const config_t *cfg, int64_t now_epoch,
                                        report_async_t *ctx,
-                                       const report_finalize_t *fz) {
+                                       report_finalize_t *fz) {
     report_finalize_msg_t msg;
     memset(&msg, 0, sizeof(msg));
     msg.magic = REPORT_FINALIZE_MAGIC;
@@ -3581,8 +3877,18 @@ static int report_cancel_sync_finalize(const config_t *cfg, int64_t now_epoch,
         }
     }
     (void)now_epoch;
-    return report_finalize_apply_cancel_ctx(ctx, &msg);
+    int rc = report_finalize_apply_cancel_ctx(ctx, &msg);
+    if (rc != STORAGE_OK) {
+        fz->persist_failed = 1;
+        snprintf(fz->persist_detail, sizeof(fz->persist_detail), "%s",
+                 msg.detail[0] ? msg.detail
+                               : (msg.error[0] ? msg.error
+                                               : "storage unavailable"));
+    }
+    return rc;
 }
+
+#define REPORT_FINALIZE_PERSIST_WAIT_MS 3000
 
 static int report_cancel_finish_finalize(const config_t *cfg,
                                          i18n_lang_t lang, int64_t now_epoch,
@@ -3597,23 +3903,44 @@ static int report_cancel_finish_finalize(const config_t *cfg,
             fz->launch_pending = 1;
         }
     }
-    if (fz->launch_pending) {
-        int rc = report_cancel_sync_finalize(cfg, now_epoch, ctx, fz);
-        fz->launch_pending = 0;
-        return rc;
-    }
     int waited_ms = 0;
-    while (!fz->proof_ready && !fz->done && !fz->failed &&
-           waited_ms < 10000) {
-        (void)report_finalize_step(fz);
-        if (fz->proof_ready || fz->done || fz->failed) break;
-        usleep(5000);
-        waited_ms += 5;
+    if (!fz->launch_pending) {
+        while (!fz->proof_ready && !fz->done && !fz->failed &&
+               waited_ms < REPORT_FINALIZE_PERSIST_WAIT_MS) {
+            report_try_recv_lock_fd(ctx);
+            (void)report_finalize_step(fz);
+            report_finalize_note_persist_failure(fz, lang);
+            if (fz->proof_ready || fz->done || fz->failed) break;
+            usleep(5000);
+            waited_ms += 5;
+        }
+    }
+    /* Only a stage that confirmed required persistence (or a completed
+       skipped/durable result) may be used to abandon the event append and
+       release report.lock. Otherwise retry required persistence in the
+       parent until the bounded deadline. */
+    for (;;) {
+        if (fz->proof_ready || fz->done) break;
+        int s_rc = report_cancel_sync_finalize(cfg, now_epoch, ctx, fz);
+        report_finalize_note_persist_failure(fz, lang);
+        if (s_rc == STORAGE_OK) {
+            report_finalize_reap_kill(fz);
+            return STORAGE_OK;
+        }
+        if (waited_ms >= REPORT_FINALIZE_PERSIST_WAIT_MS) {
+            return s_rc; /* keep finalizer/lock state for explicit failure */
+        }
+        if (!fz->launch_pending && !fz->failed) {
+            report_try_recv_lock_fd(ctx);
+            (void)report_finalize_step(fz);
+            report_finalize_note_persist_failure(fz, lang);
+            if (fz->proof_ready || fz->done) break;
+        }
+        usleep(50000);
+        waited_ms += 50;
     }
     int rc = STORAGE_OK;
     if (fz->proof_ready) {
-        /* Durable proof/state is on disk; give the diagnostic event append a
-           bounded chance to finish, then safely abandon only that append. */
         if (!fz->done && !fz->failed && event_budget_ms > 0) {
             (void)report_finalize_poll_budget(fz, event_budget_ms);
         }
@@ -3625,8 +3952,14 @@ static int report_cancel_finish_finalize(const config_t *cfg,
         rc = report_finalize_apply_cancel_ctx(ctx, &fz->msg);
         if (fz->pid > 0) report_finalize_reap_kill(fz);
     } else {
-        rc = report_cancel_sync_finalize(cfg, now_epoch, ctx, fz);
-        report_finalize_reap_kill(fz);
+        int s_rc = report_cancel_sync_finalize(cfg, now_epoch, ctx, fz);
+        if (s_rc == STORAGE_OK) {
+            report_finalize_reap_kill(fz);
+            rc = STORAGE_OK;
+        } else {
+            report_finalize_note_persist_failure(fz, lang);
+            rc = s_rc; /* keep finalizer/lock state */
+        }
     }
     return rc;
 }
@@ -3635,6 +3968,8 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
                            int64_t now_epoch, report_async_t *ctx) {
     if (!ctx) return STORAGE_OK;
     int cancel_rc = STORAGE_OK;
+    int retain_finalize = 0;
+    report_try_recv_lock_fd(ctx);
     if (ctx->phase == REPORT_PHASE_PREP) {
         report_prep_t *pr = (report_prep_t *)ctx->prep;
         if (pr) {
@@ -3701,27 +4036,39 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
             report_finalize_t *fz = (report_finalize_t *)ctx->finalize;
             int frc = report_cancel_finish_finalize(cfg, lang, now_epoch, ctx,
                                                     fz, 300);
-            if (frc != STORAGE_OK) cancel_rc = frc;
-            report_finalize_free(fz);
-            ctx->finalize = NULL;
+            if (frc != STORAGE_OK) {
+                cancel_rc = frc;
+                retain_finalize = 1;
+            } else {
+                report_finalize_free(fz);
+                ctx->finalize = NULL;
+            }
         } else if (cfg) {
             cancel_rc = STORAGE_ERR_IO;
         }
-        ctx->in_flight = 0;
-        ctx->phase = REPORT_PHASE_NONE;
-        report_release_lock(ctx);
+        if (!retain_finalize) {
+            ctx->in_flight = 0;
+            ctx->phase = REPORT_PHASE_NONE;
+            report_release_lock(ctx);
+        }
     } else if (ctx->phase == REPORT_PHASE_FINALIZE) {
         report_finalize_t *fz = (report_finalize_t *)ctx->finalize;
         if (fz) {
             int frc = report_cancel_finish_finalize(cfg, lang, now_epoch, ctx,
                                                     fz, 250);
-            if (frc != STORAGE_OK) cancel_rc = frc;
-            report_finalize_free(fz);
-            ctx->finalize = NULL;
+            if (frc != STORAGE_OK) {
+                cancel_rc = frc;
+                retain_finalize = 1;
+            } else {
+                report_finalize_free(fz);
+                ctx->finalize = NULL;
+            }
         }
-        ctx->in_flight = 0;
-        ctx->phase = REPORT_PHASE_NONE;
-        report_release_lock(ctx);
+        if (!retain_finalize) {
+            ctx->in_flight = 0;
+            ctx->phase = REPORT_PHASE_NONE;
+            report_release_lock(ctx);
+        }
     }
     report_bg_reap_kill(&ctx->reconcile_pid);
     if (ctx->bg_reconcile) {
@@ -3733,7 +4080,7 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
     }
     report_bg_reap_kill(&ctx->save_pid);
     ctx->state_retry = ctx->state_dirty ? 1 : 0;
-    report_release_lock(ctx);
+    if (!retain_finalize) report_release_lock(ctx);
     if (cancel_rc != STORAGE_OK) {
         char emsg[512];
         i18n_format_for(lang, emsg, sizeof(emsg), "report.err.cancel_state",
@@ -3766,9 +4113,9 @@ static int report_bg_start_reconcile(const config_t *cfg, i18n_lang_t lang,
     }
     if (pid == 0) {
         close(pfd[0]);
-        report_prep_child_run(cfg, lang, now_epoch, pfd[1], -1, parent_pid,
-                              REPORT_MODE_RECONCILE, NULL, 0, 0, 0, 0, 0, 1,
-                              0);
+        report_prep_child_run(cfg, lang, now_epoch, pfd[1], -1, -1,
+                              parent_pid, REPORT_MODE_RECONCILE, NULL, 0, 0,
+                              0, 0, 0, 1, 0);
         _exit(1);
     }
     close(pfd[1]);

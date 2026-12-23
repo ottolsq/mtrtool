@@ -115,8 +115,10 @@ typedef struct {
 typedef struct {
     int in_flight;
     int state_retry;
-    int lock_held;       /* report.lock is held by the async preparation child */
-    int lock_holder_pid; /* child holding report.lock until explicitly released */
+    int lock_held;       /* report.lock is held (main-held fd or legacy holder) */
+    int lock_fd;         /* main process-owned report.lock fd (SCM_RIGHTS) */
+    int lock_sock;       /* parent end of prep-worker lock-fd transfer socket */
+    int lock_holder_pid; /* prep child kept alive until parent releases lock */
     int lock_holder_fd;  /* control pipe write end: close to release holder */
     int64_t next_begin_epoch; /* cheap backoff after lock busy/error */
     storage_lock_t lock;

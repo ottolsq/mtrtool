@@ -28,6 +28,10 @@ Group=ubuntu
 ExecStart=/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini
 Restart=always
 RestartSec=5
+# systemctl stop must signal only the main daemon: the daemon supervises its
+# short-lived report/curl/probe children so report.lock and delivery-proof/
+# failure-state persistence stay controllable until shutdown releases them.
+KillMode=process
 StateDirectory=mtrtool
 Nice=10
 MemoryMax=64M

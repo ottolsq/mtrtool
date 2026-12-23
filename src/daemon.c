@@ -1670,9 +1670,10 @@ int daemon_run(const config_t *cfg) {
                                   (int64_t)(collectors_monotonic_now() -
                                             mono_start)
                             : (int64_t)time(NULL);
-    if (report_async_cancel_at(cfg, lang, stop_wall, &report_ctx) !=
-        STORAGE_OK) {
-        /* report_async_cancel_at already printed the localized reason */
+    int cancel_rc = report_async_cancel_at(cfg, lang, stop_wall, &report_ctx);
+    if (cancel_rc != STORAGE_OK) {
+        /* report_async_cancel_at printed the localized persistence-failure
+           reason; exit 1 instead of silently losing proof/retry state. */
     }
     feishu_cancel_async();
     collectors_ctx_destroy(ctx);
@@ -1690,5 +1691,5 @@ int daemon_run(const config_t *cfg) {
     if (have_term) sigaction(SIGTERM, &old_term, NULL);
     if (have_hup) sigaction(SIGHUP, &old_hup, NULL);
     if (have_pipe) sigaction(SIGPIPE, &old_pipe, NULL);
-    return MTRTOOL_OK;
+    return cancel_rc == STORAGE_OK ? MTRTOOL_OK : MTRTOOL_ERR_IO;
 }

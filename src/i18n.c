@@ -469,7 +469,10 @@ static const i18n_entry_t k_entries[] = {
      "mtrtool daemon: warning: dropped %lu queued runtime event(s)\n"},
     {"report.err.cancel_state",
      "mtrtool report: 关闭时未能持久化报告发送/重试状态：%s\n",
-     "mtrtool report: failed to persist report delivery/retry state during shutdown: %s\n"}
+     "mtrtool report: failed to persist report delivery/retry state during shutdown: %s\n"},
+    {"report.err.persist_retry",
+     "mtrtool report: 送达/重试状态尚未持久化，正持有 report.lock 重试：%s\n",
+     "mtrtool report: delivery/retry state not yet persisted; holding report.lock and retrying: %s\n"}
 };
 
 static i18n_lang_t g_lang = I18N_LANG_ZH;
