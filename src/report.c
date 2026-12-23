@@ -1108,6 +1108,10 @@ typedef struct {
     int32_t lock_failed;
     int32_t lock_held;
     int32_t state_save_failed;
+    int32_t pending_unconfirmed;
+    int32_t attempt_num;
+    int64_t attempt_ts;
+    char pending_date[16];
     int32_t has_state;
     report_meta_t meta;
     storage_state_t state;
@@ -1163,6 +1167,8 @@ typedef struct {
     int persist_failed;
     int persist_reported;
     char persist_detail[CONFIG_STR_MAX];
+    int attempt_num;
+    int64_t attempt_ts;
     int launch_pending;
     int32_t outcome;
     int64_t now_epoch;
@@ -1855,6 +1861,131 @@ static int report_receipt_write(const config_t *cfg, const char *today_date,
                                    NULL, 0, errbuf, errbuf_sz);
 }
 
+#define REPORT_PENDING_NAME "report.pending"
+
+typedef struct {
+    char date[16];
+    int attempt;
+    int64_t attempt_ts;
+    char status[16]; /* attempt | failed | delivered */
+} report_pending_t;
+
+/* Return 1 valid pending record, 0 absent, -1 unreadable/malformed (callers
+ * treat errors conservatively as an unconfirmed attempt). */
+static int report_pending_read(const config_t *cfg, report_pending_t *out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!cfg || !cfg->storage_enabled) return 0;
+    char buf[STORAGE_PATH_MAX + 256];
+    int r = storage_read_file_in(cfg->storage_dir, NULL, REPORT_PENDING_NAME,
+                                 buf, sizeof(buf));
+    if (r == 0) return 0;
+    if (r < 0) return -1;
+    char date[16] = "", status[16] = "";
+    int attempt = 0;
+    int64_t ats = -1;
+    char *line = buf;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        size_t ll = strlen(line);
+        while (ll > 0 && line[ll - 1] == '\r') line[--ll] = '\0';
+        char *eq = strchr(line, '=');
+        if (eq) {
+            *eq = '\0';
+            const char *key = line;
+            const char *val = eq + 1;
+            if (strcmp(key, "date") == 0) {
+                snprintf(date, sizeof(date), "%s", val);
+            } else if (strcmp(key, "status") == 0) {
+                snprintf(status, sizeof(status), "%s", val);
+            } else if (strcmp(key, "attempt") == 0) {
+                char *end = NULL;
+                errno = 0;
+                long v = strtol(val, &end, 10);
+                if (errno == 0 && end != val && *end == '\0' && v >= 1 &&
+                    v <= 1000000) {
+                    attempt = (int)v;
+                }
+            } else if (strcmp(key, "attempt_ts") == 0) {
+                char *end = NULL;
+                errno = 0;
+                long long v = strtoll(val, &end, 10);
+                if (errno == 0 && end != val && *end == '\0' && v >= 0) {
+                    ats = (int64_t)v;
+                }
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    if (!report_valid_dash_date(date) || attempt < 1 || ats < 0 ||
+        (strcmp(status, "attempt") != 0 &&
+         strcmp(status, "failed") != 0 &&
+         strcmp(status, "delivered") != 0)) {
+        return -1;
+    }
+    snprintf(out->date, sizeof(out->date), "%s", date);
+    out->attempt = attempt;
+    out->attempt_ts = ats;
+    snprintf(out->status, sizeof(out->status), "%s", status);
+    return 1;
+}
+
+static int report_pending_write_raw(const config_t *cfg, const char *date,
+                                    int64_t attempt_ts, int attempt,
+                                    const char *status, char *errbuf,
+                                    size_t errbuf_sz) {
+    if (!cfg || !date || !status) return STORAGE_ERR_INVALID;
+    char content[256];
+    int n = snprintf(content, sizeof(content),
+                     "date=%s\nattempt_ts=%lld\nattempt=%d\nstatus=%s\n",
+                     date, (long long)attempt_ts, attempt, status);
+    if (n < 0 || (size_t)n >= sizeof(content)) {
+        if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "pending too long");
+        return STORAGE_ERR_INVALID;
+    }
+    return storage_write_atomic_in(cfg->storage_dir, NULL, REPORT_PENDING_NAME,
+                                   content, (size_t)n, NULL, 0, errbuf,
+                                   errbuf_sz);
+}
+
+static int report_pending_update_status(const config_t *cfg,
+                                        const char *fallback_date,
+                                        int64_t fallback_ts,
+                                        int fallback_attempt,
+                                        const char *status, char *errbuf,
+                                        size_t errbuf_sz) {
+    report_pending_t p;
+    int r = report_pending_read(cfg, &p);
+    if (r == 1) {
+        return report_pending_write_raw(cfg, p.date, p.attempt_ts, p.attempt,
+                                        status, errbuf, errbuf_sz);
+    }
+    if (fallback_date && report_valid_dash_date(fallback_date) &&
+        fallback_attempt >= 1 && fallback_ts >= 0) {
+        return report_pending_write_raw(cfg, fallback_date, fallback_ts,
+                                        fallback_attempt, status, errbuf,
+                                        errbuf_sz);
+    }
+    if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "pending invalid");
+    return STORAGE_ERR_INVALID;
+}
+
+static int report_pending_clear(const config_t *cfg) {
+    if (!cfg || !cfg->storage_enabled) return STORAGE_OK;
+    int rootfd = storage_open_root(cfg->storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int rc = STORAGE_OK;
+    if (unlinkat(rootfd, REPORT_PENDING_NAME, 0) != 0 && errno != ENOENT) {
+        rc = STORAGE_ERR_IO;
+    } else {
+        (void)fsync(rootfd);
+    }
+    close(rootfd);
+    return rc;
+}
+
 typedef struct {
     char best[16];
 } report_sent_scan_t;
@@ -2061,9 +2192,11 @@ static int report_deliver_and_persist(const config_t *cfg, i18n_lang_t lang,
                                       const char *archive_path,
                                       storage_state_t *state, int barrier,
                                       char *detail, size_t detail_sz,
-                                      int *out_state_save_failed) {
+                                      int *out_state_save_failed,
+                                      int *out_proof_persisted) {
     if (detail && detail_sz) detail[0] = '\0';
     if (out_state_save_failed) *out_state_save_failed = 0;
+    if (out_proof_persisted) *out_proof_persisted = 0;
     char rec_err[CONFIG_STR_MAX], state_err[64];
     int rec_rc = STORAGE_OK, sav_rc = STORAGE_OK;
     report_persist_delivery_proof_raw(cfg, now_epoch, today_date,
@@ -2088,7 +2221,23 @@ static int report_deliver_and_persist(const config_t *cfg, i18n_lang_t lang,
         report_state_save_error_event(cfg, lang, now_epoch, errtmp);
     }
     if (out_state_save_failed) *out_state_save_failed = ssf;
+    if (out_proof_persisted) {
+        *out_proof_persisted = (rec_rc == STORAGE_OK || sav_rc == STORAGE_OK);
+    }
     return ssf ? STORAGE_ERR_IO : STORAGE_OK;
+}
+
+static void report_sync_pending_finish(const config_t *cfg,
+                                       const char *today_date, int64_t ts,
+                                       int attempt, int state_saved) {
+    if (state_saved) {
+        (void)report_pending_clear(cfg);
+    } else {
+        char perr[64];
+        (void)report_pending_update_status(
+            cfg, today_date, ts, attempt > 0 ? attempt : 1, "failed", perr,
+            sizeof(perr));
+    }
 }
 
 static void report_fill_result_common(report_attempt_result_t *res,
@@ -2114,6 +2263,12 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
                              report_async_t *ctx) {
     (void)manual;
     report_fill_result_common(res, now_epoch);
+    int attempt_num =
+        (strcmp(state->pending_report_date, res->today_date) == 0)
+            ? state->report_fail_count + 1
+            : 1;
+    if (attempt_num < 1) attempt_num = 1;
+    int64_t attempt_ts = now_epoch;
     char *text = NULL;
     int rc = report_generate(cfg, lang, now_epoch,
                              REPORT_DEFAULT_WINDOW_SECONDS, &text, &res->meta);
@@ -2124,11 +2279,15 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         report_state_mark_failed(state, res->today_date, now_epoch);
         char detail[64];
         detail[0] = '\0';
-        if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
-                                      sizeof(detail)) != STORAGE_OK) {
+        int saved_ok = report_save_state_checked(cfg, lang, now_epoch, state,
+                                                 detail, sizeof(detail)) ==
+                       STORAGE_OK;
+        if (!saved_ok) {
             res->state_save_failed = 1;
             snprintf(res->state_error, sizeof(res->state_error), "%s", detail);
         }
+        report_sync_pending_finish(cfg, res->today_date, attempt_ts,
+                                   attempt_num, saved_ok);
         free(text);
         return rc != STORAGE_OK ? rc : STORAGE_ERR_IO;
     }
@@ -2156,15 +2315,51 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         report_state_mark_failed(state, res->today_date, now_epoch);
         char detail[64];
         detail[0] = '\0';
-        if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
-                                      sizeof(detail)) != STORAGE_OK) {
+        int saved_ok = report_save_state_checked(cfg, lang, now_epoch, state,
+                                                 detail, sizeof(detail)) ==
+                       STORAGE_OK;
+        if (!saved_ok) {
             res->state_save_failed = 1;
             snprintf(res->state_error, sizeof(res->state_error), "%s", detail);
         }
+        report_sync_pending_finish(cfg, res->today_date, attempt_ts,
+                                   attempt_num, saved_ok);
         free(text);
         return STORAGE_OK;
     }
     res->archived = 1;
+
+    /* Persist durable pending send intent before contacting Feishu; without
+       it storage failure after confirmation could permit a duplicate resend. */
+    {
+        char perr[CONFIG_STR_MAX];
+        perr[0] = '\0';
+        if (report_pending_write_raw(cfg, res->today_date, attempt_ts,
+                                     attempt_num, "attempt", perr,
+                                     sizeof(perr)) != STORAGE_OK) {
+            res->sent = 0;
+            snprintf(res->error, sizeof(res->error),
+                     "cannot persist report attempt intent: %.400s",
+                     perr[0] ? perr : "storage error");
+            report_event(cfg, lang, now_epoch, "report_failed", "error",
+                         "event.report_failed", res->error);
+            report_state_mark_failed(state, res->today_date, now_epoch);
+            char detail[64];
+            detail[0] = '\0';
+            int saved_ok = report_save_state_checked(
+                               cfg, lang, now_epoch, state, detail,
+                               sizeof(detail)) == STORAGE_OK;
+            if (!saved_ok) {
+                res->state_save_failed = 1;
+                snprintf(res->state_error, sizeof(res->state_error), "%s",
+                         detail);
+            }
+            report_sync_pending_finish(cfg, res->today_date, attempt_ts,
+                                       attempt_num, saved_ok);
+            free(text);
+            return STORAGE_OK;
+        }
+    }
 
     char send_err[CONFIG_STR_MAX];
     send_err[0] = '\0';
@@ -2193,11 +2388,15 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         report_state_mark_failed(state, res->today_date, now_epoch);
         char detail[64];
         detail[0] = '\0';
-        if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
-                                      sizeof(detail)) != STORAGE_OK) {
+        int saved_ok = report_save_state_checked(cfg, lang, now_epoch, state,
+                                                 detail, sizeof(detail)) ==
+                       STORAGE_OK;
+        if (!saved_ok) {
             res->state_save_failed = 1;
             snprintf(res->state_error, sizeof(res->state_error), "%s", detail);
         }
+        report_sync_pending_finish(cfg, res->today_date, attempt_ts,
+                                   attempt_num, saved_ok);
         return STORAGE_OK;
     }
 
@@ -2205,12 +2404,19 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
     free(text);
     if (src == MTRTOOL_OK) {
         res->sent = 1;
+        char pdet[64];
+        pdet[0] = '\0';
+        (void)report_pending_update_status(cfg, res->today_date, attempt_ts,
+                                           attempt_num, "delivered", pdet,
+                                           sizeof(pdet));
         char detail[CONFIG_STR_MAX];
         detail[0] = '\0';
         int ssf = 0;
+        int proof_persisted = 0;
         int drc = report_deliver_and_persist(
             cfg, lang, now_epoch, res->today_date, res->archive_path, state,
-            0, detail, sizeof(detail), &ssf);
+            0, detail, sizeof(detail), &ssf, &proof_persisted);
+        if (proof_persisted) (void)report_pending_clear(cfg);
         if (drc != STORAGE_OK || ssf) {
             res->state_save_failed = 1;
             snprintf(res->error, sizeof(res->error), "%s", detail);
@@ -2227,11 +2433,15 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
     report_state_mark_failed(state, res->today_date, now_epoch);
     char detail[64];
     detail[0] = '\0';
-    if (report_save_state_checked(cfg, lang, now_epoch, state, detail,
-                                  sizeof(detail)) != STORAGE_OK) {
+    int saved_ok = report_save_state_checked(cfg, lang, now_epoch, state,
+                                             detail, sizeof(detail)) ==
+                   STORAGE_OK;
+    if (!saved_ok) {
         res->state_save_failed = 1;
         snprintf(res->state_error, sizeof(res->state_error), "%s", detail);
     }
+    report_sync_pending_finish(cfg, res->today_date, attempt_ts, attempt_num,
+                               saved_ok);
     return STORAGE_OK;
 }
 
@@ -2782,6 +2992,71 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
             snprintf(detail, sizeof(detail), "%s", sdet);
         }
     }
+    /* Durable pending/attempt intent record handling. */
+    report_pending_t pend;
+    int pend_rc = report_pending_read(cfg, &pend);
+    if (pend_rc == 1 && combined.last_report_date[0] != '\0' &&
+        strcmp(combined.last_report_date, msg.today_date) >= 0 &&
+        strcmp(pend.date, combined.last_report_date) <= 0) {
+        (void)report_pending_clear(cfg);
+        pend_rc = 0;
+    }
+    if (pend_rc < 0) {
+        msg.has_state = 1;
+        msg.state = combined;
+        msg.state_save_failed = save_failed;
+        msg.reconcile_incomplete = incomplete;
+        snprintf(msg.state_error, sizeof(msg.state_error), "%s", detail);
+        msg.pending_unconfirmed = 1;
+        snprintf(msg.pending_date, sizeof(msg.pending_date), "%s",
+                 msg.today_date);
+        msg.rc = STORAGE_OK;
+        msg.lock_held = 0;
+        report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
+    }
+    if (pend_rc == 1 && strcmp(pend.date, msg.today_date) >= 0) {
+        if (strcmp(pend.status, "failed") == 0) {
+            int already =
+                strcmp(combined.pending_report_date, pend.date) == 0 &&
+                combined.report_fail_count >= pend.attempt &&
+                combined.report_last_attempt_epoch >= pend.attempt_ts;
+            if (!already) {
+                snprintf(combined.pending_report_date,
+                         sizeof(combined.pending_report_date), "%s",
+                         pend.date);
+                if (combined.report_fail_count < pend.attempt) {
+                    combined.report_fail_count = pend.attempt;
+                }
+                if (combined.report_last_attempt_epoch < pend.attempt_ts) {
+                    combined.report_last_attempt_epoch = pend.attempt_ts;
+                }
+                int src_p = storage_state_save(cfg->storage_dir, &combined);
+                if (src_p == STORAGE_OK) {
+                    (void)report_pending_clear(cfg);
+                } else if (!save_failed) {
+                    save_failed = 1;
+                    snprintf(detail, sizeof(detail), "%s",
+                             storage_strerror(src_p));
+                }
+            } else {
+                (void)report_pending_clear(cfg);
+            }
+        } else {
+            /* attempt/delivered pending record means delivery is unconfirmed:
+               conservatively refuse to resend until manual confirmation. */
+            msg.has_state = 1;
+            msg.state = combined;
+            msg.state_save_failed = save_failed;
+            msg.reconcile_incomplete = incomplete;
+            snprintf(msg.state_error, sizeof(msg.state_error), "%s", detail);
+            msg.pending_unconfirmed = 1;
+            snprintf(msg.pending_date, sizeof(msg.pending_date), "%s",
+                     pend.date);
+            msg.rc = STORAGE_OK;
+            msg.lock_held = 0;
+            report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
+        }
+    }
     msg.has_state = 1;
     msg.state = combined;
     msg.state_save_failed = save_failed;
@@ -2814,6 +3089,12 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         msg.lock_held = 0;
         report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
     }
+    msg.attempt_ts = now_epoch;
+    msg.attempt_num =
+        (strcmp(combined.pending_report_date, msg.today_date) == 0)
+            ? combined.report_fail_count + 1
+            : 1;
+    if (msg.attempt_num < 1) msg.attempt_num = 1;
     char *text = NULL;
     report_meta_t meta;
     memset(&meta, 0, sizeof(meta));
@@ -2848,6 +3129,22 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
                     msg.text_len = (uint32_t)tl;
                 }
             }
+        }
+    }
+    if (msg.rc == STORAGE_OK && msg.has_data && msg.archived &&
+        msg.text_len > 0) {
+        char perr[CONFIG_STR_MAX];
+        perr[0] = '\0';
+        if (report_pending_write_raw(cfg, msg.today_date, msg.attempt_ts,
+                                     msg.attempt_num, "attempt", perr,
+                                     sizeof(perr)) != STORAGE_OK) {
+            msg.rc = STORAGE_ERR_IO;
+            msg.has_data = 0;
+            msg.archived = 0;
+            msg.text_len = 0;
+            snprintf(msg.error, sizeof(msg.error),
+                     "cannot persist report attempt intent: %.400s",
+                     perr[0] ? perr : "storage error");
         }
     }
     /* Keep report.lock held by this child while the parent sends/finalizes;
@@ -2886,8 +3183,9 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
                                       const char *reason,
                                       const char *today_date,
                                       const char *archive_path,
-                                      const storage_state_t *state_in, int fd,
-                                      pid_t parent_pid) {
+                                      const storage_state_t *state_in,
+                                      int attempt_num, int64_t attempt_ts,
+                                      int fd, pid_t parent_pid) {
     int out_fd = report_child_sanitize_fds(fd, parent_pid);
     if (out_fd < 0) _exit(1);
     report_finalize_msg_t msg;
@@ -2907,8 +3205,19 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
         char persist_fail_detail[CONFIG_STR_MAX];
         int persist_reported = 0;
         int had_retry = 0;
+        int pending_marked = 0;
+        int f_attempt = attempt_num > 0 ? attempt_num : 1;
+        int64_t f_ts = attempt_ts > 0 ? attempt_ts : now_epoch;
         persist_fail_detail[0] = '\0';
         for (;;) {
+            if (!pending_marked) {
+                char perr[64];
+                if (report_pending_update_status(
+                        cfg, today_date, f_ts, f_attempt, "delivered", perr,
+                        sizeof(perr)) == STORAGE_OK) {
+                    pending_marked = 1;
+                }
+            }
             rec_err[0] = '\0';
             state_err[0] = '\0';
             report_persist_delivery_proof_raw(
@@ -2948,6 +3257,9 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
             }
             usleep(50000);
         }
+        /* Proof is durable: pending intent may now be cleared. If removal
+           itself fails a later reconciliation clears it from proof. */
+        (void)report_pending_clear(cfg);
         memset(&msg, 0, sizeof(msg));
         msg.magic = REPORT_FINALIZE_MAGIC;
         msg.stage = 1;
@@ -3041,6 +3353,13 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
         char last_fail[CONFIG_STR_MAX];
         int persist_reported = 0;
         int had_retry = 0;
+        int f_attempt = attempt_num > 0 ? attempt_num : 1;
+        int64_t f_ts = attempt_ts > 0 ? attempt_ts : now_epoch;
+        if (st.pending_report_date[0] != '\0' &&
+            strcmp(st.pending_report_date, today_date) == 0 &&
+            st.report_fail_count > f_attempt) {
+            f_attempt = st.report_fail_count;
+        }
         sd[0] = '\0';
         last_fail[0] = '\0';
         for (;;) {
@@ -3052,6 +3371,12 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
             if (sav_rc == STORAGE_OK) break;
             had_retry = 1;
             snprintf(last_fail, sizeof(last_fail), "%s", sd);
+            {
+                char perr[64];
+                (void)report_pending_update_status(
+                    cfg, today_date, f_ts, f_attempt, "failed", perr,
+                    sizeof(perr));
+            }
             if (!persist_reported) {
                 report_finalize_msg_t pmsg;
                 memset(&pmsg, 0, sizeof(pmsg));
@@ -3070,6 +3395,9 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
             }
             usleep(50000);
         }
+        /* Failure/backoff state is durable in state; pending attempt no
+           longer needed (a lingering failed copy is reconciled/cleared). */
+        (void)report_pending_clear(cfg);
         msg.stage = 1;
         msg.has_state = 1;
         msg.state = st;
@@ -3248,7 +3576,8 @@ static int report_finalize_launch(const config_t *cfg, i18n_lang_t lang,
         close(pfd[0]);
         report_finalize_child_run(cfg, lang, fz->now_epoch, fz->outcome,
                                   fz->reason, fz->today_date, fz->archive_path,
-                                  &fz->state, pfd[1], parent_pid);
+                                  &fz->state, fz->attempt_num, fz->attempt_ts,
+                                  pfd[1], parent_pid);
         _exit(1);
     }
     close(pfd[1]);
@@ -3279,6 +3608,8 @@ static int report_finalize_start_ex(const config_t *cfg, i18n_lang_t lang,
     snprintf(fz->archive_path, sizeof(fz->archive_path), "%s",
              ctx->archive_path);
     if (reason) snprintf(fz->reason, sizeof(fz->reason), "%s", reason);
+    fz->attempt_num = ctx->attempt_num > 0 ? ctx->attempt_num : 1;
+    fz->attempt_ts = ctx->attempt_ts >= 0 ? ctx->attempt_ts : now_epoch;
     fz->state = ctx->state;
     ctx->finalize = fz;
     ctx->phase = REPORT_PHASE_FINALIZE;
@@ -3316,6 +3647,11 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
     if (ctx->scan_incomplete_until != 0 &&
         ctx->scan_incomplete_until <= now_epoch) {
         ctx->scan_incomplete_until = 0;
+    }
+    if (ctx->pending_unconfirmed_until > now_epoch) return 0;
+    if (ctx->pending_unconfirmed_until != 0 &&
+        ctx->pending_unconfirmed_until <= now_epoch) {
+        ctx->pending_unconfirmed_until = 0;
     }
     if (ctx->next_begin_epoch > 0 && now_epoch < ctx->next_begin_epoch) {
         return 0;
@@ -3474,6 +3810,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                 "report preparation failed");
         }
         report_prep_msg_t *pm = &pr->msg;
+        if (pm->attempt_num > 0) ctx->attempt_num = pm->attempt_num;
+        if (pm->attempt_ts > 0) ctx->attempt_ts = pm->attempt_ts;
         if (pm->lock_held) {
             ctx->lock_holder_pid = pr->pid;
             ctx->lock_holder_fd = pr->control_fd;
@@ -3527,6 +3865,23 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                 snprintf(res->state_error, sizeof(res->state_error), "%s",
                          pm->state_error);
             }
+            report_prep_free(pr);
+            ctx->prep = NULL;
+            ctx->in_flight = 0;
+            ctx->phase = REPORT_PHASE_NONE;
+            ctx->state_retry = ctx->state_dirty ? 1 : 0;
+            report_release_lock(ctx);
+            return 1;
+        }
+        if (pm->pending_unconfirmed) {
+            res->attempted = 0;
+            res->pending_unconfirmed = 1;
+            snprintf(res->pending_date, sizeof(res->pending_date), "%s",
+                     pm->pending_date[0] ? pm->pending_date
+                                         : ctx->today_date);
+            snprintf(res->error, sizeof(res->error), "%s",
+                     "pending report delivery requires manual confirmation");
+            ctx->pending_unconfirmed_until = now_epoch + 60;
             report_prep_free(pr);
             ctx->prep = NULL;
             ctx->in_flight = 0;
@@ -4299,6 +4654,14 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
                             rec_detail, sizeof(rec_detail), &rec_incomplete);
     char today[16];
     format_today_date(now_epoch, today);
+    report_pending_t mpend;
+    int mprc = report_pending_read(cfg, &mpend);
+    if (mprc == 1 && fresh.last_report_date[0] != '\0' &&
+        strcmp(fresh.last_report_date, today) >= 0 &&
+        strcmp(mpend.date, fresh.last_report_date) <= 0) {
+        (void)report_pending_clear(cfg);
+        mprc = 0;
+    }
     if (fresh.last_report_date[0] != '\0' &&
         strcmp(today, fresh.last_report_date) <= 0) {
         memset(res, 0, sizeof(*res));
@@ -4316,6 +4679,119 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         *state = fresh;
         storage_lock_release(&lock);
         return STORAGE_OK;
+    }
+    if (mprc < 0) {
+        memset(res, 0, sizeof(*res));
+        res->now_epoch = now_epoch;
+        res->window_end = now_epoch;
+        res->window_start = now_epoch - REPORT_DEFAULT_WINDOW_SECONDS;
+        if (res->window_start < 0) res->window_start = 0;
+        snprintf(res->today_date, sizeof(res->today_date), "%s", today);
+        snprintf(res->pending_date, sizeof(res->pending_date), "%s", today);
+        res->attempted = 0;
+        res->pending_unconfirmed = 1;
+        snprintf(res->error, sizeof(res->error), "%s",
+                 "report.pending unreadable/corrupt");
+        *state = fresh;
+        storage_lock_release(&lock);
+        return STORAGE_OK;
+    }
+    if (mprc == 1 && strcmp(mpend.date, today) >= 0) {
+        if (strcmp(mpend.status, "failed") == 0) {
+            int already_merge =
+                strcmp(fresh.pending_report_date, mpend.date) == 0 &&
+                fresh.report_fail_count >= mpend.attempt &&
+                fresh.report_last_attempt_epoch >= mpend.attempt_ts;
+            if (!already_merge) {
+                snprintf(fresh.pending_report_date,
+                         sizeof(fresh.pending_report_date), "%s",
+                         mpend.date);
+                if (fresh.report_fail_count < mpend.attempt) {
+                    fresh.report_fail_count = mpend.attempt;
+                }
+                if (fresh.report_last_attempt_epoch < mpend.attempt_ts) {
+                    fresh.report_last_attempt_epoch = mpend.attempt_ts;
+                }
+                int msave = storage_state_save(cfg->storage_dir, &fresh);
+                if (msave == STORAGE_OK) {
+                    (void)report_pending_clear(cfg);
+                } else {
+                    rec_save_failed = 1;
+                    snprintf(rec_detail, sizeof(rec_detail), "%s",
+                             storage_strerror(msave));
+                }
+            } else {
+                (void)report_pending_clear(cfg);
+            }
+            int in_backoff =
+                fresh.report_last_attempt_epoch > 0 &&
+                now_epoch >= fresh.report_last_attempt_epoch &&
+                now_epoch - fresh.report_last_attempt_epoch <
+                    REPORT_RETRY_INTERVAL_SECONDS;
+            if (fresh.report_fail_count >= REPORT_RETRY_MAX_ATTEMPTS ||
+                in_backoff) {
+                memset(res, 0, sizeof(*res));
+                res->now_epoch = now_epoch;
+                res->window_end = now_epoch;
+                res->window_start = now_epoch - REPORT_DEFAULT_WINDOW_SECONDS;
+                if (res->window_start < 0) res->window_start = 0;
+                snprintf(res->today_date, sizeof(res->today_date), "%s",
+                         today);
+                snprintf(res->pending_date, sizeof(res->pending_date), "%s",
+                         mpend.date);
+                res->attempted = 0;
+                res->pending_backoff = 1;
+                snprintf(res->error, sizeof(res->error), "%s",
+                         "pending failure retry backoff or max attempts");
+                *state = fresh;
+                storage_lock_release(&lock);
+                return STORAGE_OK;
+            }
+        } else {
+            memset(res, 0, sizeof(*res));
+            res->now_epoch = now_epoch;
+            res->window_end = now_epoch;
+            res->window_start = now_epoch - REPORT_DEFAULT_WINDOW_SECONDS;
+            if (res->window_start < 0) res->window_start = 0;
+            snprintf(res->today_date, sizeof(res->today_date), "%s", today);
+            snprintf(res->pending_date, sizeof(res->pending_date), "%s",
+                     mpend.date);
+            res->attempted = 0;
+            res->pending_unconfirmed = 1;
+            snprintf(res->error, sizeof(res->error), "%s",
+                     "pending report delivery requires manual confirmation");
+            *state = fresh;
+            storage_lock_release(&lock);
+            return STORAGE_OK;
+        }
+    }
+    {
+        int state_retry = fresh.pending_report_date[0] != '\0' &&
+                          strcmp(fresh.pending_report_date, today) == 0;
+        int state_cap = state_retry &&
+                        fresh.report_fail_count >= REPORT_RETRY_MAX_ATTEMPTS;
+        int state_backoff =
+            state_retry && fresh.report_last_attempt_epoch > 0 &&
+            now_epoch >= fresh.report_last_attempt_epoch &&
+            now_epoch - fresh.report_last_attempt_epoch <
+                REPORT_RETRY_INTERVAL_SECONDS;
+        if (state_cap || state_backoff) {
+            memset(res, 0, sizeof(*res));
+            res->now_epoch = now_epoch;
+            res->window_end = now_epoch;
+            res->window_start = now_epoch - REPORT_DEFAULT_WINDOW_SECONDS;
+            if (res->window_start < 0) res->window_start = 0;
+            snprintf(res->today_date, sizeof(res->today_date), "%s", today);
+            snprintf(res->pending_date, sizeof(res->pending_date), "%s",
+                     today);
+            res->attempted = 0;
+            res->pending_backoff = 1;
+            snprintf(res->error, sizeof(res->error), "%s",
+                     "failure retry backoff or max attempts");
+            *state = fresh;
+            storage_lock_release(&lock);
+            return STORAGE_OK;
+        }
     }
     if (rec_incomplete) {
         memset(res, 0, sizeof(*res));
@@ -4410,6 +4886,24 @@ int report_cli_run(const config_t *cfg, int send) {
     if (res.no_data) {
         char msg[512];
         i18n_format_for(lang, msg, sizeof(msg), "report.err.no_data");
+        fputs(msg, stderr);
+        return 1;
+    }
+    if (res.pending_unconfirmed) {
+        char msg[STORAGE_PATH_MAX + 1024];
+        i18n_format_for(lang, msg, sizeof(msg),
+                        "report.err.pending_unconfirmed",
+                        res.pending_date[0] ? res.pending_date
+                                            : res.today_date,
+                        cfg->storage_dir);
+        fputs(msg, stderr);
+        return 1;
+    }
+    if (res.pending_backoff) {
+        char msg[512];
+        i18n_format_for(lang, msg, sizeof(msg), "report.err.pending_backoff",
+                        res.pending_date[0] ? res.pending_date
+                                            : res.today_date);
         fputs(msg, stderr);
         return 1;
     }

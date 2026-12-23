@@ -472,7 +472,16 @@ static const i18n_entry_t k_entries[] = {
      "mtrtool report: failed to persist report delivery/retry state during shutdown: %s\n"},
     {"report.err.persist_retry",
      "mtrtool report: 送达/重试状态尚未持久化，正持有 report.lock 重试：%s\n",
-     "mtrtool report: delivery/retry state not yet persisted; holding report.lock and retrying: %s\n"}
+     "mtrtool report: delivery/retry state not yet persisted; holding report.lock and retrying: %s\n"},
+    {"report.err.pending_unconfirmed",
+     "mtrtool report: 报告 %s 的送达状态尚未确认（存在 report.pending 记录）；为防止重复发送已拒绝重发。请核实飞书后手动确认并移除 %s/report.pending。\n",
+     "mtrtool report: delivery for %s is unconfirmed (report.pending record present); refusing resend to avoid duplicates. Verify Feishu delivery, then manually confirm and remove %s/report.pending.\n"},
+    {"report.err.pending_backoff",
+     "mtrtool report: 报告 %s 的上次失败尝试仍在退避或已达最大尝试次数；暂不发送。\n",
+     "mtrtool report: report for %s is still in failure retry backoff or at max attempts; refusing immediate resend.\n"},
+    {"daemon.report.pending_unconfirmed",
+     "mtrtool daemon: 每日报告 %s 送达状态未确认；已跳过重发，请核实飞书后手动确认并移除 %s/report.pending。\n",
+     "mtrtool daemon: daily report %s delivery is unconfirmed; skipping resend. Verify Feishu delivery, then manually confirm and remove %s/report.pending.\n"}
 };
 
 static i18n_lang_t g_lang = I18N_LANG_ZH;

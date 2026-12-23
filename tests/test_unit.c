@@ -12240,8 +12240,11 @@ static void test_report_attempt_and_cli(void) {
         CHECK(strstr(resF4.error, "delivered") == NULL);
         CHECK(resF4.state_error[0] != '\0');
         /* CLI: exit 1 with failed + state save wording, never delivered. */
+        /* Pending failed-attempt record preserves the 300 s backoff
+           (round 8 P1); advance past it to exercise the CLI error wording. */
         char nowF4str[32];
-        snprintf(nowF4str, sizeof(nowF4str), "%lld", (long long)nowF4);
+        snprintf(nowF4str, sizeof(nowF4str), "%lld",
+                 (long long)(nowF4 + 300));
         setenv("MTRTOOL_TEST_NOW_EPOCH", nowF4str, 1);
         CHECK(write_text_file(log, "") == 0);
         const char *cli_f4[] = {"./mtrtool", "report", "--config", cfgF4,
@@ -15627,7 +15630,8 @@ static void test_daemon_integration(void) {
         saved_env_t sbar39 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
         char dir39[1024], abs39[400], bar39[1200], ready39[1300];
         char mout39[1200], merr39[1200], rcp39[1300], state39[1300];
-        char ev39[1300], logbuf39[65536], mrbuf39[2048], evbuf39[4096];
+        char pend39[1300], ev39[1300], logbuf39[65536], mrbuf39[2048];
+        char evbuf39[4096];
         snprintf(dir39, sizeof(dir39), "%s/pgroup_stop", root);
         abs_from_cwd(dir39, abs39, sizeof(abs39));
         int64_t base39 = local_epoch(2026, 12, 22, 12, 0, 0);
@@ -15645,6 +15649,7 @@ static void test_daemon_integration(void) {
         fmt_path_buf(merr39, sizeof(merr39), "%s/manual_pgroup.err", root);
         fmt_path_buf(rcp39, sizeof(rcp39), "%s/report.receipt", abs39);
         fmt_path_buf(state39, sizeof(state39), "%s/state", abs39);
+        fmt_path_buf(pend39, sizeof(pend39), "%s/report.pending", abs39);
         fmt_path_buf(ev39, sizeof(ev39), "%s/events/events-20261222.log",
                      abs39);
         setenv("MTRTOOL_TEST_RECEIPT_DELAY_MS", "800", 1);
@@ -15682,6 +15687,7 @@ static void test_daemon_integration(void) {
         CHECK(wait_child_exit(mpid39, 6000, &mcode39, &msig39));
         CHECK(mcode39 == 1 && msig39 == 0);
         CHECK(file_exists_test(rcp39) == 1);
+        CHECK(file_exists_test(pend39) == 0);
         storage_state_t st39;
         CHECK(storage_state_load(abs39, &st39) == STORAGE_OK);
         CHECK(strcmp(st39.last_report_date, "2026-12-22") == 0);
@@ -15912,7 +15918,8 @@ static void test_daemon_integration(void) {
             save_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS");
         saved_env_t sbar42 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
         char dir42[1024], abs42[400], rcp42[1300], state42[1300];
-        char ev42[1300], evbuf42[8192], bar42[1200], ready42[1300];
+        char pend42[1300], ev42[1300], evbuf42[8192], bar42[1200];
+        char ready42[1300];
         snprintf(dir42, sizeof(dir42), "%s/receipt_fail_state_proof", root);
         abs_from_cwd(dir42, abs42, sizeof(abs42));
         int64_t base42 = local_epoch(2026, 12, 22, 12, 0, 0);
@@ -15925,6 +15932,7 @@ static void test_daemon_integration(void) {
         seed_host_day(abs42, base42, 300);
         fmt_path_buf(rcp42, sizeof(rcp42), "%s/report.receipt", abs42);
         fmt_path_buf(state42, sizeof(state42), "%s/state", abs42);
+        fmt_path_buf(pend42, sizeof(pend42), "%s/report.pending", abs42);
         fmt_path_buf(ev42, sizeof(ev42), "%s/events/events-20261222.log",
                      abs42);
         fmt_path_buf(bar42, sizeof(bar42), "%s/rcp_fail_barrier", root);
@@ -15946,6 +15954,7 @@ static void test_daemon_integration(void) {
         CHECK(wait_file_exists_test(ready42, 8000));
         CHECK(mkdir(rcp42, 0755) == 0);
         CHECK(wait_file_contains(ev42, "\"type\":\"report_sent\"", 8000));
+        CHECK(file_exists_test(pend42) == 0);
         storage_state_t st42;
         CHECK(storage_state_load(abs42, &st42) == STORAGE_OK);
         CHECK(strcmp(st42.last_report_date, "2026-12-22") == 0);
@@ -15970,6 +15979,275 @@ static void test_daemon_integration(void) {
         unsetenv("MTRTOOL_TEST_RECEIPT_BARRIER");
         restore_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS", &sdelay42);
         restore_env_var("MTRTOOL_TEST_RECEIPT_BARRIER", &sbar42);
+    }
+
+    /* ---- 43. Round 8 P1: delivered report where receipt+watermark writes
+       fail until the shutdown retry budget is exhausted; daemon exits 1 with
+       durable report.pending intent remaining; after storage recovers, a
+       same-day daemon restart and manual report --send both refuse resend
+       with localized unambiguous warnings. ---- */
+    {
+        saved_env_t sdelay43 =
+            save_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS");
+        saved_env_t sbar43 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
+        char dir43[1024], abs43[400], state43[1300], rcp43[1300];
+        char ev43[1300], evbuf43[8192], bar43[1200], ready43[1300];
+        char pend43[1300], pbuf43[1024], mout43[1200], merr43[1200];
+        char merr43buf[4096];
+        snprintf(dir43, sizeof(dir43), "%s/pending_success_timeout", root);
+        abs_from_cwd(dir43, abs43, sizeof(abs43));
+        int64_t base43 = local_epoch(2026, 12, 22, 12, 0, 0);
+        char basestr43[32];
+        snprintf(basestr43, sizeof(basestr43), "%lld", (long long)base43);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr43, 1);
+        char cerr43[256];
+        CHECK(storage_ensure_dirs(abs43, cerr43, sizeof(cerr43)) ==
+              STORAGE_OK);
+        seed_host_day(abs43, base43, 300);
+        fmt_path_buf(state43, sizeof(state43), "%s/state", abs43);
+        fmt_path_buf(rcp43, sizeof(rcp43), "%s/report.receipt", abs43);
+        fmt_path_buf(pend43, sizeof(pend43), "%s/report.pending", abs43);
+        fmt_path_buf(ev43, sizeof(ev43), "%s/events/events-20261222.log",
+                     abs43);
+        fmt_path_buf(bar43, sizeof(bar43), "%s/pending_success_barrier",
+                     root);
+        CHECK(mkdir(bar43, 0755) == 0);
+        fmt_path_buf(ready43, sizeof(ready43), "%s/started", bar43);
+        fmt_path_buf(mout43, sizeof(mout43), "%s/manual_pending43.out", root);
+        fmt_path_buf(merr43, sizeof(merr43), "%s/manual_pending43.err", root);
+        setenv("MTRTOOL_TEST_RECEIPT_DELAY_MS", "600", 1);
+        setenv("MTRTOOL_TEST_RECEIPT_BARRIER", bar43, 1);
+        CHECK(write_role_config(cfg, "en", abs43, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        unsetenv("FAKE_CURL_EXIT");
+        unsetenv("FAKE_CURL_SLEEP");
+        CHECK(write_text_file(log, "") == 0);
+        const char *argv43[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid43 = spawn_capture_argv(argv43, out, err);
+        CHECK(pid43 > 0);
+        CHECK(wait_file_contains(err, "daemon started", 4000));
+        CHECK(wait_file_exists_test(ready43, 8000));
+        /* Pending intent was persisted before the send; now make durable
+           receipt + watermark writes fail and let shutdown exhaust its 3 s
+           retry budget without restoring storage. */
+        CHECK(mkdir(state43, 0755) == 0);
+        CHECK(mkdir(rcp43, 0755) == 0);
+        CHECK(wait_file_contains(err, "holding report.lock and retrying",
+                                 10000));
+        CHECK(read_text_file_test(pend43, pbuf43, sizeof(pbuf43)) > 0);
+        CHECK(strstr(pbuf43, "date=2026-12-22") != NULL);
+        CHECK(strstr(pbuf43, "status=delivered") != NULL);
+        storage_lock_t lk43;
+        storage_lock_init(&lk43);
+        CHECK(storage_report_lock_acquire(abs43, 0, &lk43) ==
+              STORAGE_ERR_LOCKED);
+        CHECK(kill(pid43, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid43, 8000, &code, &sig));
+        CHECK(code == 1 && sig == 0);
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "failed to persist report delivery/retry state "
+                             "during shutdown") != NULL);
+        CHECK(file_exists_test(pend43) == 1);
+        CHECK(read_text_file_test(pend43, pbuf43, sizeof(pbuf43)) > 0);
+        CHECK(strstr(pbuf43, "date=2026-12-22") != NULL);
+        CHECK(strstr(pbuf43, "status=delivered") != NULL);
+        storage_lock_t lk43b;
+        storage_lock_init(&lk43b);
+        CHECK(storage_report_lock_acquire(abs43, 0, &lk43b) == STORAGE_OK);
+        storage_lock_release(&lk43b);
+        /* Storage recovers after exit: pending record remains the durable
+           conservative guard. Restart same day must not resend. */
+        CHECK(rmdir(state43) == 0);
+        CHECK(rmdir(rcp43) == 0);
+        unsetenv("MTRTOOL_TEST_RECEIPT_DELAY_MS");
+        unsetenv("MTRTOOL_TEST_RECEIPT_BARRIER");
+        restore_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS", &sdelay43);
+        restore_env_var("MTRTOOL_TEST_RECEIPT_BARRIER", &sbar43);
+        CHECK(write_text_file(log, "") == 0);
+        pid_t pid43b = spawn_capture_argv(argv43, out, err);
+        CHECK(pid43b > 0);
+        CHECK(wait_file_contains(err, "daemon started", 4000));
+        double pwait43 = test_mono_s();
+        while ((test_mono_s() - pwait43) < 4.0) {
+            if (read_text_file_test(err, errbuf, sizeof(errbuf)) > 0 &&
+                strstr(errbuf, "delivery is unconfirmed") != NULL) {
+                break;
+            }
+            usleep(50000);
+        }
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "delivery is unconfirmed") != NULL);
+        CHECK(strstr(errbuf, "report.pending") != NULL);
+        usleep(700000);
+        CHECK(pid_is_alive(pid43b) == 1);
+        CHECK(file_size_test(log) == 0);
+        CHECK(file_exists_test(pend43) == 1);
+        CHECK(read_text_file_test(ev43, evbuf43, sizeof(evbuf43)) >= 0);
+        CHECK(strstr(evbuf43, "\"type\":\"report_sent\"") == NULL);
+        /* Manual --send same day is also conservatively rejected. */
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr43, 1);
+        const char *manual43[] = {"./mtrtool", "report", "--config", cfg,
+                                  "--send", NULL};
+        pid_t mpid43 = spawn_capture_argv(manual43, mout43, merr43);
+        CHECK(mpid43 > 0);
+        int mcode43 = -1, msig43 = 0;
+        CHECK(wait_child_exit(mpid43, 6000, &mcode43, &msig43));
+        CHECK(mcode43 == 1 && msig43 == 0);
+        CHECK(read_text_file_test(merr43, merr43buf, sizeof(merr43buf)) > 0);
+        CHECK(strstr(merr43buf, "unconfirmed") != NULL);
+        CHECK(strstr(merr43buf, "report.pending") != NULL);
+        CHECK(file_size_test(log) == 0);
+        CHECK(read_text_file_test(pend43, pbuf43, sizeof(pbuf43)) > 0);
+        CHECK(strstr(pbuf43, "status=delivered") != NULL);
+        CHECK(kill(pid43b, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid43b, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+    }
+
+    /* ---- 44. Round 8 P1: failed attempt where failure/backoff state save
+       fails until shutdown budget exhaustion; report.pending marks the failed
+       attempt, survives exit 1, manual retry within 300 s is refused, and
+       same-day restart after recovery preserves failure count/backoff and the
+       3-attempt cap. ---- */
+    {
+        char dir44[1024], abs44[400], failscript44[1200], faillog44[1200];
+        char state44[1300], pend44[1300], pbuf44[1024];
+        char mout44[1200], merr44[1200], merr44buf[4096];
+        snprintf(dir44, sizeof(dir44), "%s/pending_failure_timeout", root);
+        abs_from_cwd(dir44, abs44, sizeof(abs44));
+        fmt_path_buf(failscript44, sizeof(failscript44),
+                     "%s/fail_curl_r8.sh", root);
+        fmt_path_buf(faillog44, sizeof(faillog44), "%s/fail_curl_r8.log",
+                     root);
+        char fsbuf44[2048];
+        snprintf(fsbuf44, sizeof(fsbuf44),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
+                 faillog44);
+        CHECK(write_text_file(failscript44, fsbuf44) == 0);
+        CHECK(chmod(failscript44, 0755) == 0);
+        CHECK(write_text_file(faillog44, "") == 0);
+        int64_t base44 = local_epoch(2026, 12, 22, 12, 0, 0);
+        char basestr44[32], t44str[32];
+        snprintf(basestr44, sizeof(basestr44), "%lld", (long long)base44);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr44, 1);
+        char cerr44[256];
+        CHECK(storage_ensure_dirs(abs44, cerr44, sizeof(cerr44)) ==
+              STORAGE_OK);
+        seed_host_day(abs44, base44, 300);
+        fmt_path_buf(state44, sizeof(state44), "%s/state", abs44);
+        CHECK(mkdir(state44, 0755) == 0);
+        fmt_path_buf(pend44, sizeof(pend44), "%s/report.pending", abs44);
+        fmt_path_buf(mout44, sizeof(mout44), "%s/manual_pending44.out", root);
+        fmt_path_buf(merr44, sizeof(merr44), "%s/manual_pending44.err", root);
+        CHECK(write_role_config(cfg, "en", abs44, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        setenv("MTRTOOL_CURL_PATH", failscript44, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        unsetenv("FAKE_CURL_SLEEP");
+        const char *argv44[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid44 = spawn_capture_argv(argv44, out, err);
+        CHECK(pid44 > 0);
+        CHECK(wait_file_contains(err, "daemon started", 4000));
+        CHECK(wait_file_contains(err, "holding report.lock and retrying",
+                                 10000));
+        CHECK(read_text_file_test(pend44, pbuf44, sizeof(pbuf44)) > 0);
+        CHECK(strstr(pbuf44, "date=2026-12-22") != NULL);
+        CHECK(strstr(pbuf44, "attempt=1") != NULL);
+        CHECK(strstr(pbuf44, "status=failed") != NULL);
+        storage_lock_t lk44;
+        storage_lock_init(&lk44);
+        CHECK(storage_report_lock_acquire(abs44, 0, &lk44) ==
+              STORAGE_ERR_LOCKED);
+        CHECK(kill(pid44, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid44, 8000, &code, &sig));
+        CHECK(code == 1 && sig == 0);
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "failed to persist report delivery/retry state "
+                             "during shutdown") != NULL);
+        CHECK(read_text_file_test(pend44, pbuf44, sizeof(pbuf44)) > 0);
+        CHECK(strstr(pbuf44, "attempt=1") != NULL);
+        CHECK(strstr(pbuf44, "status=failed") != NULL);
+        storage_lock_t lk44b;
+        storage_lock_init(&lk44b);
+        CHECK(storage_report_lock_acquire(abs44, 0, &lk44b) == STORAGE_OK);
+        storage_lock_release(&lk44b);
+        /* Manual --send inside pending backoff is refused, no extra curl. */
+        int64_t t44 = base44 + 10;
+        snprintf(t44str, sizeof(t44str), "%lld", (long long)t44);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", t44str, 1);
+        const char *manual44[] = {"./mtrtool", "report", "--config", cfg,
+                                  "--send", NULL};
+        pid_t mpid44 = spawn_capture_argv(manual44, mout44, merr44);
+        CHECK(mpid44 > 0);
+        int mcode44 = -1, msig44 = 0;
+        CHECK(wait_child_exit(mpid44, 6000, &mcode44, &msig44));
+        CHECK(mcode44 == 1 && msig44 == 0);
+        CHECK(read_text_file_test(merr44, merr44buf, sizeof(merr44buf)) > 0);
+        CHECK(strstr(merr44buf, "retry backoff") != NULL);
+        CHECK(read_text_file_test(faillog44, pbuf44, sizeof(pbuf44)) > 0);
+        CHECK(count_substr_test(pbuf44, "CALL") == 1);
+        /* Restore state writability; restart 10 s later must recover backoff
+           from pending into state and make no immediate curl call. */
+        CHECK(rmdir(state44) == 0);
+        CHECK(write_text_file(faillog44, "") == 0);
+        pid_t pid44b = spawn_capture_argv(argv44, out, err);
+        CHECK(pid44b > 0);
+        CHECK(wait_file_contains(err, "daemon started", 4000));
+        usleep(1200000);
+        CHECK(pid_is_alive(pid44b) == 1);
+        CHECK(file_size_test(faillog44) == 0);
+        storage_state_t st44;
+        CHECK(storage_state_load(abs44, &st44) == STORAGE_OK);
+        CHECK(strcmp(st44.pending_report_date, "2026-12-22") == 0);
+        CHECK(st44.report_fail_count == 1);
+        CHECK(st44.report_last_attempt_epoch >= base44 &&
+              st44.report_last_attempt_epoch <= base44 + 5);
+        CHECK(file_exists_test(pend44) == 0);
+        CHECK(kill(pid44b, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid44b, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        /* After 300 s it may retry (attempt 2), then attempt 3, then cap. */
+        for (int a = 2; a <= 3; a++) {
+            int64_t at = base44 + (int64_t)(a - 1) * 300;
+            snprintf(t44str, sizeof(t44str), "%lld", (long long)at);
+            setenv("MTRTOOL_TEST_NOW_EPOCH", t44str, 1);
+            CHECK(write_text_file(faillog44, "") == 0);
+            pid_t pidA = spawn_capture_argv(argv44, out, err);
+            CHECK(pidA > 0);
+            CHECK(wait_file_contains(err, "daily report send failed", 8000));
+            CHECK(read_text_file_test(faillog44, pbuf44, sizeof(pbuf44)) > 0);
+            CHECK(count_substr_test(pbuf44, "CALL") == 1);
+            CHECK(storage_state_load(abs44, &st44) == STORAGE_OK);
+            CHECK(strcmp(st44.pending_report_date, "2026-12-22") == 0);
+            CHECK(st44.report_fail_count == a);
+            CHECK(st44.report_last_attempt_epoch >= at &&
+                  st44.report_last_attempt_epoch <= at + 10);
+            CHECK(kill(pidA, SIGTERM) == 0);
+            CHECK(wait_child_exit(pidA, 5000, &code, &sig));
+            CHECK(code == 0 && sig == 0);
+        }
+        int64_t atCap = base44 + 900;
+        snprintf(t44str, sizeof(t44str), "%lld", (long long)atCap);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", t44str, 1);
+        CHECK(write_text_file(faillog44, "") == 0);
+        pid_t pidCap = spawn_capture_argv(argv44, out, err);
+        CHECK(pidCap > 0);
+        CHECK(wait_file_contains(err, "daemon started", 4000));
+        usleep(1200000);
+        CHECK(pid_is_alive(pidCap) == 1);
+        CHECK(file_size_test(faillog44) == 0);
+        CHECK(storage_state_load(abs44, &st44) == STORAGE_OK);
+        CHECK(st44.report_fail_count == 3);
+        CHECK(st44.report_last_attempt_epoch >= base44 + 600 &&
+              st44.report_last_attempt_epoch <= base44 + 610);
+        CHECK(kill(pidCap, SIGTERM) == 0);
+        CHECK(wait_child_exit(pidCap, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        configure_fake_curl_env(script, log);
     }
 
     /* ---- 31. Startup event write failure must fail daemon startup with
