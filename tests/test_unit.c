@@ -98,6 +98,14 @@ static int write_text_file(const char *path, const char *content) {
     return 0;
 }
 
+static int write_bytes_file(const char *path, const char *buf, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    size_t wrote = fwrite(buf, 1, len, fp);
+    fclose(fp);
+    return wrote == len ? 0 : -1;
+}
+
 static void escape_mount_token(const char *src, char *dst, size_t dstsz) {
     if (!dst || dstsz == 0) return;
     size_t o = 0;
@@ -2785,7 +2793,7 @@ static void test_collectors_services_beyond_512(void) {
     CHECK(root != NULL);
     if (!root) return;
     const int count = 520;
-    char rel[128];
+    char rel[256];
     for (int i = 0; i < count; i++) {
         snprintf(rel, sizeof(rel), "system.slice/svc%03d.service", i);
         write_cgroup_files(root, rel, "1\n", "1024\n", NULL, NULL);
@@ -11912,12 +11920,12 @@ static void test_report_attempt_and_cli(void) {
         config_free(&cfgSv);
     }
 
-    /* ---- Round 7 P1-2: failed send + unwritable state must NOT complete /
-       abandon finalizer before retry state persists; it keeps report.lock
-       while retrying, then completes once state becomes writable and honors
-       the persisted backoff/max-attempts. ---- */
+    /* ---- Round 9 date-keyed state: failed send + unwritable legacy state
+       still commits a durable per-date failed record (backoff/count) and
+       completes without blocking; a fresh context/restart enforces the
+       per-date 300 s backoff and 3-attempt cap from the date record. ---- */
     {
-        char dirT[1024], absT[400], cfgT[1200], stateT[1300];
+        char dirT[1024], absT[400], cfgT[1200], stateT[1300], recT[1300];
         snprintf(dirT, sizeof(dirT), "%s/storageT", root);
         abs_from_cwd(dirT, absT, sizeof(absT));
         fmt_path_buf(cfgT, sizeof(cfgT), "%s/reportT.ini", root);
@@ -11926,6 +11934,7 @@ static void test_report_attempt_and_cli(void) {
         seed_host_day(absT, tnow, 300);
         fmt_path_buf(stateT, sizeof(stateT), "%s/state", absT);
         CHECK(mkdir(stateT, 0755) == 0);
+        fmt_path_buf(recT, sizeof(recT), "%s/report-state/2026-12-22", absT);
         CHECK(write_role_config(cfgT, "en", absT, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
         config_t cfgTv;
@@ -11939,49 +11948,21 @@ static void test_report_attempt_and_cli(void) {
         report_attempt_result_t art;
         CHECK(report_async_begin(&cfgTv, I18N_LANG_EN, tnow, 10, 0, 300, 3,
                                  0, &act, &art) == STORAGE_OK);
-        int pre_done = 0;
-        double twait = test_mono_s();
-        while ((test_mono_s() - twait) < 5.0) {
-            if (report_async_poll(&cfgTv, I18N_LANG_EN, tnow, &act, &art)) {
-                pre_done = 1;
-                break;
-            }
-            char tcheck[65536];
-            if (read_text_file_test(log, tcheck, sizeof(tcheck)) > 0 &&
-                strstr(tcheck, "[Content-Type: application/json]") != NULL) {
-                break;
-            }
-            usleep(10000);
-        }
-        CHECK(pre_done == 0);
-        CHECK(wait_file_contains(log, "[Content-Type: application/json]",
-                                 5000));
-        usleep(250000);
-        /* Persistence failed: poll remains in-flight, lock is still held. */
-        CHECK(report_async_poll(&cfgTv, I18N_LANG_EN, tnow, &act, &art) == 0);
-        CHECK(act.in_flight == 1);
-        storage_lock_t rlkT;
-        storage_lock_init(&rlkT);
-        CHECK(storage_report_lock_acquire(absT, 0, &rlkT) ==
-              STORAGE_ERR_LOCKED);
-        CHECK(rmdir(stateT) == 0);
-        double tdone = test_mono_s();
-        int tdone_ok = 0;
-        while ((test_mono_s() - tdone) < 5.0) {
-            if (report_async_poll(&cfgTv, I18N_LANG_EN, tnow, &act, &art)) {
-                tdone_ok = 1;
-                break;
-            }
-            usleep(10000);
-        }
-        CHECK(tdone_ok == 1);
-        CHECK(art.sent == 0 && art.state_save_failed == 0);
+        CHECK(async_poll_until_done(&cfgTv, I18N_LANG_EN, tnow, &act, &art,
+                                    6000));
+        CHECK(art.sent == 0 && art.state_save_failed == 1);
         CHECK(act.state.report_fail_count == 1);
         CHECK(strcmp(act.state.pending_report_date, "2026-12-22") == 0);
-        CHECK(act.state.report_last_attempt_epoch == tnow);
-        storage_state_t tst0;
-        CHECK(storage_state_load(absT, &tst0) == STORAGE_OK);
-        CHECK(tst0.report_fail_count == 1);
+        CHECK(act.state.report_last_attempt_epoch >= tnow);
+        char rbufT[1024];
+        CHECK(read_text_file_test(recT, rbufT, sizeof(rbufT)) > 0);
+        CHECK(strstr(rbufT, "status=failed") != NULL);
+        CHECK(strstr(rbufT, "attempt=1") != NULL);
+        CHECK(act.in_flight == 0);
+        storage_lock_t rlkT;
+        storage_lock_init(&rlkT);
+        CHECK(storage_report_lock_acquire(absT, 0, &rlkT) == STORAGE_OK);
+        storage_lock_release(&rlkT);
         /* Immediate retry inside 300s backoff must be suppressed in memory. */
         int trc = report_async_begin(&cfgTv, I18N_LANG_EN, tnow + 10, 10, 0,
                                      300, 3, 0, &act, &art);
@@ -11993,8 +11974,12 @@ static void test_report_attempt_and_cli(void) {
                                      3, 0, &act, &art) == STORAGE_OK);
             CHECK(async_poll_until_done(&cfgTv, I18N_LANG_EN, at, &act,
                                         &art, 6000));
-            CHECK(art.sent == 0 && art.state_save_failed == 0);
+            CHECK(art.sent == 0 && art.state_save_failed == 1);
             CHECK(act.state.report_fail_count == attempt);
+            CHECK(read_text_file_test(recT, rbufT, sizeof(rbufT)) > 0);
+            char aneedle[32];
+            snprintf(aneedle, sizeof(aneedle), "attempt=%d", attempt);
+            CHECK(strstr(rbufT, aneedle) != NULL);
         }
         CHECK(act.state.report_fail_count == 3);
         /* Fourth attempt is blocked by max_attempts. */
@@ -12005,15 +11990,19 @@ static void test_report_attempt_and_cli(void) {
         CHECK(read_text_file_test(log, tlogbuf, sizeof(tlogbuf)) > 0);
         CHECK(count_substr_test(tlogbuf, "[Content-Type: application/json]") ==
               3);
-        storage_state_t tst;
-        CHECK(storage_state_load(absT, &tst) == STORAGE_OK);
-        CHECK(strcmp(tst.pending_report_date, "2026-12-22") == 0);
-        CHECK(tst.report_fail_count == 3);
-        CHECK(tst.report_last_attempt_epoch == tnow + 600);
-        char ttoday[16];
-        int tretry = 0;
-        CHECK(report_should_attempt(&tst, tnow + 900, 10, 0, 300, 3, ttoday,
-                                    &tretry) == 0);
+        /* Fresh context (simulated restart; legacy state unavailable) still
+           enforces cap from the per-date record. */
+        report_async_t act2;
+        report_async_init(&act2);
+        CHECK(report_async_begin(&cfgTv, I18N_LANG_EN, tnow + 900, 10, 0,
+                                 300, 3, 0, &act2, &art) == STORAGE_OK);
+        CHECK(async_poll_until_done(&cfgTv, I18N_LANG_EN, tnow + 900, &act2,
+                                    &art, 6000));
+        CHECK(art.attempted == 0 && art.sent == 0);
+        CHECK(read_text_file_test(log, tlogbuf, sizeof(tlogbuf)) > 0);
+        CHECK(count_substr_test(tlogbuf, "[Content-Type: application/json]") ==
+              3);
+        report_async_cancel(&cfgTv, I18N_LANG_EN, &act2);
         report_async_cancel(&cfgTv, I18N_LANG_EN, &act);
         config_free(&cfgTv);
     }
@@ -12812,7 +12801,7 @@ static void test_daemon_integration(void) {
     CHECK(delta < 0);
 
     char script[1200], log[1200], pidlog[1200], out[1200], err[1200];
-    char cfg[1200], errbuf[16384], outbuf[65536];
+    char cfg[1200], errbuf[16384], outbuf[65536], cferr[256];
     snprintf(script, sizeof(script), "%s/fake_curl.sh", root);
     snprintf(log, sizeof(log), "%s/curl.log", root);
     snprintf(pidlog, sizeof(pidlog), "%s/curl.pids", root);
@@ -13580,8 +13569,19 @@ static void test_daemon_integration(void) {
                      absdir2);
         CHECK(read_text_file_test(evpath, errbuf, sizeof(errbuf)) > 0);
         CHECK(strstr(errbuf, "\"type\":\"daemon_stop\"") != NULL);
-        CHECK(strstr(errbuf, "\"type\":\"report_failed\"") != NULL);
+        /* Round 9: an in-flight send canceled before a response is unknown,
+           never a retryable failed/removed intent. */
+        CHECK(strstr(errbuf, "\"type\":\"report_failed\"") == NULL);
         CHECK(daemon_read_event_file(evpath, errbuf, sizeof(errbuf)) == 1);
+        char recCancel[1300], recCancelBuf[1024];
+        fmt_path_buf(recCancel, sizeof(recCancel),
+                     "%s/report-state/2026-12-22", absdir2);
+        CHECK(read_text_file_test(recCancel, recCancelBuf,
+                                  sizeof(recCancelBuf)) > 0);
+        CHECK(strstr(recCancelBuf, "status=unknown") != NULL);
+        storage_state_t stCancel;
+        CHECK(storage_state_load(absdir2, &stCancel) == STORAGE_OK);
+        CHECK(stCancel.last_report_date[0] == '\0');
 
         /* Restore normal fast fake-curl env for following blocks. */
         configure_fake_curl_env(script, log);
@@ -14522,12 +14522,14 @@ static void test_daemon_integration(void) {
         restore_env_var("MTRTOOL_TEST_DAEMON_CACHE_LOOKUP", &slookup);
     }
 
-    /* ---- 26b. Round 7 P1-2: failed send + unwritable state must keep the
-       finalizer/retry state and report.lock while retrying (not complete or
-       abandon the attempt), then persist failure/backoff once state recovers
-       so a restart inside 300 s is suppressed. ---- */
+    /* ---- 26b. Round 9 date-keyed state: failed send with unwritable legacy
+       state completes with a durable per-date failed record (backoff/count),
+       reports failure + state warning, exits cleanly, and a fresh restart
+       inside 300 s recovers state from the record without retrying; after
+       backoff the next attempt succeeds and writes delivered record. ---- */
     {
-        char dir[1024], absdir[400], stateD[1300], evpath[1300], evbuf[8192];
+        char dir[1024], absdir[400], stateD[1300], evpath[1300];
+        char recpath[1300], rbuf[1024], logbuf26[65536];
         snprintf(dir, sizeof(dir), "%s/report_fail_state", root);
         abs_from_cwd(dir, absdir, sizeof(absdir));
         int64_t base = local_epoch(2026, 12, 22, 10, 5, 0);
@@ -14540,6 +14542,8 @@ static void test_daemon_integration(void) {
         seed_host_day(absdir, base, 300);
         fmt_path_buf(stateD, sizeof(stateD), "%s/state", absdir);
         CHECK(mkdir(stateD, 0755) == 0);
+        fmt_path_buf(recpath, sizeof(recpath), "%s/report-state/2026-12-22",
+                     absdir);
         configure_fake_curl_env(script, log);
         setenv("FAKE_CURL_EXIT", "1", 1);
         setenv("FAKE_CURL_BODY", "{\"code\":1,\"msg\":\"fail\"}", 1);
@@ -14549,52 +14553,74 @@ static void test_daemon_integration(void) {
         const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
-        CHECK(wait_file_contains(err,
-                                 "holding report.lock and retrying", 8000));
+        CHECK(wait_file_contains(err, "daily report send failed", 8000));
+        CHECK(wait_file_contains(err, "state save also failed", 4000));
         CHECK(pid_is_alive(pid) == 1);
         CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
         CHECK(strstr(errbuf, "delivered") == NULL);
-        storage_lock_t slk26;
-        storage_lock_init(&slk26);
-        CHECK(storage_report_lock_acquire(absdir, 0, &slk26) ==
-              STORAGE_ERR_LOCKED);
         fmt_path_buf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
                      absdir);
-        CHECK(read_text_file_test(evpath, evbuf, sizeof(evbuf)) >= 0);
-        CHECK(strstr(evbuf, "\"type\":\"report_failed\"") == NULL);
-        /* Restore state writability; retry persists failure/backoff and the
-           attempt finishes while the daemon stays alive. */
-        CHECK(rmdir(stateD) == 0);
-        CHECK(wait_file_contains(err, "daily report send failed", 8000));
-        CHECK(wait_file_contains(evpath, "\"type\":\"report_failed\"", 8000));
-        storage_state_t st26;
-        CHECK(storage_state_load(absdir, &st26) == STORAGE_OK);
-        CHECK(strcmp(st26.pending_report_date, "2026-12-22") == 0);
-        CHECK(st26.report_fail_count == 1);
-        CHECK(st26.report_last_attempt_epoch >= base);
-        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
-        CHECK(strstr(errbuf, "delivered") == NULL);
-        CHECK(pid_is_alive(pid) == 1);
+        CHECK(wait_file_contains(evpath, "\"type\":\"report_failed\"", 4000));
+        CHECK(read_text_file_test(recpath, rbuf, sizeof(rbuf)) > 0);
+        CHECK(strstr(rbuf, "status=failed") != NULL);
+        CHECK(strstr(rbuf, "attempt=1") != NULL);
+        storage_lock_t slk26;
+        storage_lock_init(&slk26);
+        CHECK(storage_report_lock_acquire(absdir, 0, &slk26) == STORAGE_OK);
+        storage_lock_release(&slk26);
         CHECK(kill(pid, SIGTERM) == 0);
         CHECK(wait_child_exit(pid, 5000, &code, &sig));
         CHECK(code == 0 && sig == 0);
-        /* Restart inside backoff: no resend attempt. */
+        /* Restore legacy state; restart inside backoff makes no curl call and
+           recovers failure/backoff fields from the date record. */
+        CHECK(rmdir(stateD) == 0);
         configure_fake_curl_env(script, log);
         setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
+        int64_t t2 = base + 10;
+        char t2str[32];
+        snprintf(t2str, sizeof(t2str), "%lld", (long long)t2);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", t2str, 1);
         pid_t pid26b = spawn_capture_argv(argv, out, err);
         CHECK(pid26b > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
         usleep(1200000);
         CHECK(pid_is_alive(pid26b) == 1);
         CHECK(file_size_test(log) == 0);
+        storage_state_t st26;
         CHECK(storage_state_load(absdir, &st26) == STORAGE_OK);
+        CHECK(strcmp(st26.pending_report_date, "2026-12-22") == 0);
         CHECK(st26.report_fail_count == 1);
+        CHECK(st26.report_last_attempt_epoch >= base &&
+              st26.report_last_attempt_epoch <= base + 5);
         CHECK(kill(pid26b, SIGTERM) == 0);
         CHECK(wait_child_exit(pid26b, 5000, &code, &sig));
         CHECK(code == 0 && sig == 0);
+        /* After backoff elapsed, attempt 2 succeeds and updates delivered
+           record + watermark. */
+        int64_t t3 = base + 300;
+        char t3str[32];
+        snprintf(t3str, sizeof(t3str), "%lld", (long long)t3);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", t3str, 1);
+        CHECK(write_text_file(log, "") == 0);
+        pid_t pid26c = spawn_capture_argv(argv, out, err);
+        CHECK(pid26c > 0);
+        CHECK(wait_file_contains(err, "daily report sent and archived", 8000));
+        CHECK(read_text_file_test(log, logbuf26, sizeof(logbuf26)) > 0);
+        CHECK(count_substr_test(logbuf26,
+                                "[Content-Type: application/json]") == 1);
+        CHECK(storage_state_load(absdir, &st26) == STORAGE_OK);
+        CHECK(strcmp(st26.last_report_date, "2026-12-22") == 0);
+        CHECK(read_text_file_test(recpath, rbuf, sizeof(rbuf)) > 0);
+        CHECK(strstr(rbuf, "status=delivered") != NULL);
+        CHECK(strstr(rbuf, "attempt=2") != NULL);
+        CHECK(kill(pid26c, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid26c, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        /* Restore env for following tests. */
+        unsetenv("MTRTOOL_TEST_NOW_EPOCH");
     }
 
     /* ---- 27. Load average is captured in the fast snapshot and reused on a
@@ -15630,7 +15656,7 @@ static void test_daemon_integration(void) {
         saved_env_t sbar39 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
         char dir39[1024], abs39[400], bar39[1200], ready39[1300];
         char mout39[1200], merr39[1200], rcp39[1300], state39[1300];
-        char pend39[1300], ev39[1300], logbuf39[65536], mrbuf39[2048];
+        char rec39[1300], ev39[1300], logbuf39[65536], mrbuf39[2048];
         char evbuf39[4096];
         snprintf(dir39, sizeof(dir39), "%s/pgroup_stop", root);
         abs_from_cwd(dir39, abs39, sizeof(abs39));
@@ -15649,7 +15675,8 @@ static void test_daemon_integration(void) {
         fmt_path_buf(merr39, sizeof(merr39), "%s/manual_pgroup.err", root);
         fmt_path_buf(rcp39, sizeof(rcp39), "%s/report.receipt", abs39);
         fmt_path_buf(state39, sizeof(state39), "%s/state", abs39);
-        fmt_path_buf(pend39, sizeof(pend39), "%s/report.pending", abs39);
+        fmt_path_buf(rec39, sizeof(rec39), "%s/report-state/2026-12-22",
+                     abs39);
         fmt_path_buf(ev39, sizeof(ev39), "%s/events/events-20261222.log",
                      abs39);
         setenv("MTRTOOL_TEST_RECEIPT_DELAY_MS", "800", 1);
@@ -15687,7 +15714,9 @@ static void test_daemon_integration(void) {
         CHECK(wait_child_exit(mpid39, 6000, &mcode39, &msig39));
         CHECK(mcode39 == 1 && msig39 == 0);
         CHECK(file_exists_test(rcp39) == 1);
-        CHECK(file_exists_test(pend39) == 0);
+        char rec39buf[1024];
+        CHECK(read_text_file_test(rec39, rec39buf, sizeof(rec39buf)) > 0);
+        CHECK(strstr(rec39buf, "status=delivered") != NULL);
         storage_state_t st39;
         CHECK(storage_state_load(abs39, &st39) == STORAGE_OK);
         CHECK(strcmp(st39.last_report_date, "2026-12-22") == 0);
@@ -15708,18 +15737,15 @@ static void test_daemon_integration(void) {
         restore_env_var("MTRTOOL_TEST_RECEIPT_BARRIER", &sbar39);
     }
 
-    /* ---- 40. Round 7 P1-2: receipt + state watermark persistence both fail
-       -> no durable stage; while the event lock is occupied and SIGTERM is
-       sent, the daemon keeps report.lock held and retries, then after the
-       event lock is released and storage recovers it persists proof, exits 0
-       and same-day restart does not resend. ---- */
+    /* ---- 40. Round 9 date-keyed delivered record: receipt/watermark conflicts
+       plus occupied event log cannot lose delivery proof; SIGTERM abandons the
+       diagnostic event append quickly, exits 0, and a same-day restart/recovery
+       uses the delivered date record to suppress resend and backfill state. ---- */
     {
-        saved_env_t sdelay40 =
-            save_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS");
-        saved_env_t sbar40 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
         char dir40[1024], abs40[400], state40[1300], rcp40[1300];
-        char ev40[1300], evbuf40[8192], bar40[1200], ready40[1300];
-        snprintf(dir40, sizeof(dir40), "%s/proof_retry_receipt_state", root);
+        char rec40[1300], rbuf40[1024], ev40[1300], evbuf40[8192];
+        char mkcurl40[1200], mklog40[1200];
+        snprintf(dir40, sizeof(dir40), "%s/delivered_record_proof", root);
         abs_from_cwd(dir40, abs40, sizeof(abs40));
         int64_t base40 = local_epoch(2026, 12, 22, 12, 0, 0);
         char basestr40[32];
@@ -15731,69 +15757,65 @@ static void test_daemon_integration(void) {
         seed_host_day(abs40, base40, 300);
         fmt_path_buf(state40, sizeof(state40), "%s/state", abs40);
         fmt_path_buf(rcp40, sizeof(rcp40), "%s/report.receipt", abs40);
+        fmt_path_buf(rec40, sizeof(rec40), "%s/report-state/2026-12-22",
+                     abs40);
         fmt_path_buf(ev40, sizeof(ev40), "%s/events/events-20261222.log",
                      abs40);
-        fmt_path_buf(bar40, sizeof(bar40), "%s/proof_retry_barrier", root);
-        CHECK(mkdir(bar40, 0755) == 0);
-        fmt_path_buf(ready40, sizeof(ready40), "%s/started", bar40);
-        setenv("MTRTOOL_TEST_RECEIPT_DELAY_MS", "800", 1);
-        setenv("MTRTOOL_TEST_RECEIPT_BARRIER", bar40, 1);
+        fmt_path_buf(mkcurl40, sizeof(mkcurl40), "%s/curl_mkconflict40.sh",
+                     root);
+        fmt_path_buf(mklog40, sizeof(mklog40), "%s/curl_mkconflict40.log",
+                     root);
+        char mks40[4096];
+        snprintf(mks40, sizeof(mks40),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "mkdir '%s' '%s'\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 mklog40, state40, rcp40);
+        CHECK(write_text_file(mkcurl40, mks40) == 0);
+        CHECK(chmod(mkcurl40, 0755) == 0);
+        CHECK(write_text_file(mklog40, "") == 0);
         CHECK(write_role_config(cfg, "en", abs40, 1, 1, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
         configure_fake_curl_env(script, log);
-        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        setenv("MTRTOOL_CURL_PATH", mkcurl40, 1);
+        unsetenv("FAKE_CURL_BODY");
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
-        CHECK(write_text_file(log, "") == 0);
+        unsetenv("FAKE_CURL_LOG");
         const char *argv40[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
         pid_t pid40 = spawn_capture_argv(argv40, out, err);
         CHECK(pid40 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
-        CHECK(wait_file_exists_test(ready40, 8000));
-        /* Create both persistence conflicts after prep/background startup and
-           while the receipt writer is delaying, so receipt+state writes fail
-           without making the initial background reconcile incomplete. */
-        CHECK(mkdir(state40, 0755) == 0);
-        CHECK(mkdir(rcp40, 0755) == 0);
         int evfd40 = open(ev40, O_RDWR | O_CLOEXEC);
         CHECK(evfd40 >= 0);
         if (evfd40 >= 0) CHECK(flock(evfd40, LOCK_EX) == 0);
-        CHECK(wait_file_contains(err, "holding report.lock and retrying",
-                                 10000));
-        CHECK(pid_is_alive(pid40) == 1);
+        double rwait40 = test_mono_s();
+        while ((test_mono_s() - rwait40) < 5000.0) {
+            if (read_text_file_test(rec40, rbuf40, sizeof(rbuf40)) > 0 &&
+                strstr(rbuf40, "status=delivered") != NULL) {
+                break;
+            }
+            usleep(20000);
+        }
+        CHECK(read_text_file_test(rec40, rbuf40, sizeof(rbuf40)) > 0);
+        CHECK(strstr(rbuf40, "status=delivered") != NULL);
+        usleep(300000); /* finalizer now blocked on report_sent event */
+        double tsig40 = test_mono_s();
+        CHECK(kill(pid40, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid40, 3000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        CHECK((test_mono_s() - tsig40) < 1.5);
         CHECK(read_text_file_test(ev40, evbuf40, sizeof(evbuf40)) >= 0);
         CHECK(strstr(evbuf40, "\"type\":\"report_sent\"") == NULL);
-        storage_lock_t lk40;
-        storage_lock_init(&lk40);
-        CHECK(storage_report_lock_acquire(abs40, 0, &lk40) ==
-              STORAGE_ERR_LOCKED);
-        CHECK(kill(pid40, SIGTERM) == 0);
-        usleep(400000);
-        CHECK(pid_is_alive(pid40) == 1);
-        storage_lock_t lk40b;
-        storage_lock_init(&lk40b);
-        CHECK(storage_report_lock_acquire(abs40, 0, &lk40b) ==
-              STORAGE_ERR_LOCKED);
         if (evfd40 >= 0) {
             CHECK(flock(evfd40, LOCK_UN) == 0);
             close(evfd40);
         }
         CHECK(rmdir(state40) == 0);
         CHECK(rmdir(rcp40) == 0);
-        CHECK(wait_child_exit(pid40, 6000, &code, &sig));
-        CHECK(code == 0 && sig == 0);
-        CHECK(file_exists_test(rcp40) == 1);
-        CHECK(file_exists_test(state40) == 1);
-        storage_state_t st40;
-        CHECK(storage_state_load(abs40, &st40) == STORAGE_OK);
-        CHECK(strcmp(st40.last_report_date, "2026-12-22") == 0);
-        CHECK(read_text_file_test(ev40, evbuf40, sizeof(evbuf40)) > 0);
-        CHECK(strstr(evbuf40, "\"type\":\"report_sent\"") != NULL);
-        storage_lock_t lk40c;
-        storage_lock_init(&lk40c);
-        CHECK(storage_report_lock_acquire(abs40, 0, &lk40c) == STORAGE_OK);
-        storage_lock_release(&lk40c);
-        /* Restart same day: durable proof suppresses resend. */
+        /* Restart same day with clean storage: date record proof suppresses
+           resend and backfills legacy state watermark. */
+        configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
         CHECK(write_text_file(log, "") == 0);
         pid_t pid40b = spawn_capture_argv(argv40, out, err);
         CHECK(pid40b > 0);
@@ -15801,36 +15823,31 @@ static void test_daemon_integration(void) {
         usleep(1200000);
         CHECK(pid_is_alive(pid40b) == 1);
         CHECK(file_size_test(log) == 0);
+        storage_state_t st40;
+        CHECK(storage_state_load(abs40, &st40) == STORAGE_OK);
+        CHECK(strcmp(st40.last_report_date, "2026-12-22") == 0);
+        CHECK(read_text_file_test(rec40, rbuf40, sizeof(rbuf40)) > 0);
+        CHECK(strstr(rbuf40, "status=delivered") != NULL);
         CHECK(kill(pid40b, SIGTERM) == 0);
         CHECK(wait_child_exit(pid40b, 5000, &code, &sig));
         CHECK(code == 0 && sig == 0);
-        unsetenv("MTRTOOL_TEST_RECEIPT_DELAY_MS");
-        unsetenv("MTRTOOL_TEST_RECEIPT_BARRIER");
-        restore_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS", &sdelay40);
-        restore_env_var("MTRTOOL_TEST_RECEIPT_BARRIER", &sbar40);
+        unsetenv("MTRTOOL_TEST_NOW_EPOCH");
     }
 
-    /* ---- 41. Round 7 P1-2: failure retry-state persistence fails while the
-       event lock is occupied + SIGTERM; after event lock release and state
-       recovery the daemon persists failure/backoff state, writes report_failed,
-       exits 0 and a restart inside 300 s makes no new attempt. ---- */
+    /* ---- 41. Round 9 date-keyed failed record: failure with state-save
+       conflict + occupied report_failed event log + SIGTERM exits quickly,
+       leaving failed date record/backoff; recovery restart at +10 s makes no
+       curl call and backfills state from the record. ---- */
     {
         char dir41[1024], abs41[400], failscript41[1200], faillog41[1200];
-        char state41[1300], ev41[1300], evbuf41[8192];
-        snprintf(dir41, sizeof(dir41), "%s/failure_state_retry", root);
+        char state41[1300], rec41[1300], rbuf41[1024], ev41[1300];
+        char evbuf41[8192];
+        snprintf(dir41, sizeof(dir41), "%s/failed_record_proof", root);
         abs_from_cwd(dir41, abs41, sizeof(abs41));
         fmt_path_buf(failscript41, sizeof(failscript41),
-                     "%s/fail_curl_r7.sh", root);
-        fmt_path_buf(faillog41, sizeof(faillog41), "%s/fail_curl_r7.log",
-                     root);
-        char fsbuf41[2048];
-        snprintf(fsbuf41, sizeof(fsbuf41),
-                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "printf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
-                 faillog41);
-        CHECK(write_text_file(failscript41, fsbuf41) == 0);
-        CHECK(chmod(failscript41, 0755) == 0);
-        CHECK(write_text_file(faillog41, "") == 0);
+                     "%s/curl_mkstatefail41.sh", root);
+        fmt_path_buf(faillog41, sizeof(faillog41),
+                     "%s/curl_mkstatefail41.log", root);
         int64_t base41 = local_epoch(2026, 12, 22, 12, 0, 0);
         char basestr41[32];
         snprintf(basestr41, sizeof(basestr41), "%lld", (long long)base41);
@@ -15840,9 +15857,18 @@ static void test_daemon_integration(void) {
               STORAGE_OK);
         seed_host_day(abs41, base41, 300);
         fmt_path_buf(state41, sizeof(state41), "%s/state", abs41);
-        CHECK(mkdir(state41, 0755) == 0);
+        fmt_path_buf(rec41, sizeof(rec41), "%s/report-state/2026-12-22",
+                     abs41);
         fmt_path_buf(ev41, sizeof(ev41), "%s/events/events-20261222.log",
                      abs41);
+        char fsbuf41[4096];
+        snprintf(fsbuf41, sizeof(fsbuf41),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "mkdir '%s'\nprintf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
+                 faillog41, state41);
+        CHECK(write_text_file(failscript41, fsbuf41) == 0);
+        CHECK(chmod(failscript41, 0755) == 0);
+        CHECK(write_text_file(faillog41, "") == 0);
         CHECK(write_role_config(cfg, "en", abs41, 1, 1, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
         setenv("MTRTOOL_CURL_PATH", failscript41, 1);
@@ -15853,62 +15879,60 @@ static void test_daemon_integration(void) {
         pid_t pid41 = spawn_capture_argv(argv41, out, err);
         CHECK(pid41 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
-        /* State load failure is reported by prep before the finalizer retry;
-           wait for the failure-retry status first, then occupy the event log. */
-        CHECK(wait_file_contains(err, "holding report.lock and retrying",
-                                 10000));
-        double ewait41 = test_mono_s();
-        while (!file_exists_test(ev41) && (test_mono_s() - ewait41) < 2000.0) {
-            usleep(10000);
-        }
-        CHECK(file_exists_test(ev41));
         int evfd41 = open(ev41, O_RDWR | O_CLOEXEC);
         CHECK(evfd41 >= 0);
         if (evfd41 >= 0) CHECK(flock(evfd41, LOCK_EX) == 0);
-        CHECK(pid_is_alive(pid41) == 1);
-        storage_lock_t lk41;
-        storage_lock_init(&lk41);
-        CHECK(storage_report_lock_acquire(abs41, 0, &lk41) ==
-              STORAGE_ERR_LOCKED);
+        double rwait41 = test_mono_s();
+        while ((test_mono_s() - rwait41) < 5000.0) {
+            if (read_text_file_test(rec41, rbuf41, sizeof(rbuf41)) > 0 &&
+                strstr(rbuf41, "status=failed") != NULL) {
+                break;
+            }
+            usleep(20000);
+        }
+        CHECK(read_text_file_test(rec41, rbuf41, sizeof(rbuf41)) > 0);
+        CHECK(strstr(rbuf41, "status=failed") != NULL);
+        CHECK(strstr(rbuf41, "attempt=1") != NULL);
+        usleep(300000);
+        double tsig41 = test_mono_s();
         CHECK(kill(pid41, SIGTERM) == 0);
-        usleep(400000);
-        CHECK(pid_is_alive(pid41) == 1);
-        storage_lock_t lk41b;
-        storage_lock_init(&lk41b);
-        CHECK(storage_report_lock_acquire(abs41, 0, &lk41b) ==
-              STORAGE_ERR_LOCKED);
+        CHECK(wait_child_exit(pid41, 3000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        CHECK((test_mono_s() - tsig41) < 1.5);
+        CHECK(read_text_file_test(ev41, evbuf41, sizeof(evbuf41)) >= 0);
+        CHECK(strstr(evbuf41, "\"type\":\"report_failed\"") == NULL);
         if (evfd41 >= 0) {
             CHECK(flock(evfd41, LOCK_UN) == 0);
             close(evfd41);
         }
         CHECK(rmdir(state41) == 0);
-        CHECK(wait_child_exit(pid41, 6000, &code, &sig));
-        CHECK(code == 0 && sig == 0);
-        storage_state_t st41;
-        CHECK(storage_state_load(abs41, &st41) == STORAGE_OK);
-        CHECK(strcmp(st41.pending_report_date, "2026-12-22") == 0);
-        CHECK(st41.report_fail_count == 1);
-        CHECK(read_text_file_test(ev41, evbuf41, sizeof(evbuf41)) > 0);
-        CHECK(strstr(evbuf41, "\"type\":\"report_failed\"") != NULL);
-        storage_lock_t lk41c;
-        storage_lock_init(&lk41c);
-        CHECK(storage_report_lock_acquire(abs41, 0, &lk41c) == STORAGE_OK);
-        storage_lock_release(&lk41c);
+        /* Restart +10 s inside backoff: recover state fields, zero curl. */
         configure_fake_curl_env(script, log);
         setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
-        unsetenv("FAKE_CURL_EXIT");
         CHECK(write_text_file(log, "") == 0);
+        int64_t t41 = base41 + 10;
+        char t41str[32];
+        snprintf(t41str, sizeof(t41str), "%lld", (long long)t41);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", t41str, 1);
         pid_t pid41b = spawn_capture_argv(argv41, out, err);
         CHECK(pid41b > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
         usleep(1200000);
         CHECK(pid_is_alive(pid41b) == 1);
         CHECK(file_size_test(log) == 0);
+        storage_state_t st41;
         CHECK(storage_state_load(abs41, &st41) == STORAGE_OK);
+        CHECK(strcmp(st41.pending_report_date, "2026-12-22") == 0);
         CHECK(st41.report_fail_count == 1);
+        CHECK(st41.report_last_attempt_epoch >= base41 &&
+              st41.report_last_attempt_epoch <= base41 + 5);
+        CHECK(read_text_file_test(rec41, rbuf41, sizeof(rbuf41)) > 0);
+        CHECK(strstr(rbuf41, "status=failed") != NULL);
+        CHECK(strstr(rbuf41, "attempt=1") != NULL);
         CHECK(kill(pid41b, SIGTERM) == 0);
         CHECK(wait_child_exit(pid41b, 5000, &code, &sig));
         CHECK(code == 0 && sig == 0);
+        unsetenv("MTRTOOL_TEST_NOW_EPOCH");
     }
 
     /* ---- 42. Round 7 P1-2: state watermark alone is sufficient durable
@@ -15918,7 +15942,7 @@ static void test_daemon_integration(void) {
             save_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS");
         saved_env_t sbar42 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
         char dir42[1024], abs42[400], rcp42[1300], state42[1300];
-        char pend42[1300], ev42[1300], evbuf42[8192], bar42[1200];
+        char rec42[1300], ev42[1300], evbuf42[8192], bar42[1200];
         char ready42[1300];
         snprintf(dir42, sizeof(dir42), "%s/receipt_fail_state_proof", root);
         abs_from_cwd(dir42, abs42, sizeof(abs42));
@@ -15932,7 +15956,8 @@ static void test_daemon_integration(void) {
         seed_host_day(abs42, base42, 300);
         fmt_path_buf(rcp42, sizeof(rcp42), "%s/report.receipt", abs42);
         fmt_path_buf(state42, sizeof(state42), "%s/state", abs42);
-        fmt_path_buf(pend42, sizeof(pend42), "%s/report.pending", abs42);
+        fmt_path_buf(rec42, sizeof(rec42), "%s/report-state/2026-12-22",
+                     abs42);
         fmt_path_buf(ev42, sizeof(ev42), "%s/events/events-20261222.log",
                      abs42);
         fmt_path_buf(bar42, sizeof(bar42), "%s/rcp_fail_barrier", root);
@@ -15954,7 +15979,9 @@ static void test_daemon_integration(void) {
         CHECK(wait_file_exists_test(ready42, 8000));
         CHECK(mkdir(rcp42, 0755) == 0);
         CHECK(wait_file_contains(ev42, "\"type\":\"report_sent\"", 8000));
-        CHECK(file_exists_test(pend42) == 0);
+        char rec42buf[1024];
+        CHECK(read_text_file_test(rec42, rec42buf, sizeof(rec42buf)) > 0);
+        CHECK(strstr(rec42buf, "status=delivered") != NULL);
         storage_state_t st42;
         CHECK(storage_state_load(abs42, &st42) == STORAGE_OK);
         CHECK(strcmp(st42.last_report_date, "2026-12-22") == 0);
@@ -15981,96 +16008,78 @@ static void test_daemon_integration(void) {
         restore_env_var("MTRTOOL_TEST_RECEIPT_BARRIER", &sbar42);
     }
 
-    /* ---- 43. Round 8 P1: delivered report where receipt+watermark writes
-       fail until the shutdown retry budget is exhausted; daemon exits 1 with
-       durable report.pending intent remaining; after storage recovers, a
-       same-day daemon restart and manual report --send both refuse resend
-       with localized unambiguous warnings. ---- */
+    /* ---- 43. Round 9 P1: D intent/unknown record survives D+1 preparation,
+       failure and clock rollback; D+1 first attempt fails independently
+       without deleting D evidence; daemon/manual hints distinguish delivered
+       vs not-delivered manual handling. ---- */
     {
-        saved_env_t sdelay43 =
-            save_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS");
-        saved_env_t sbar43 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
-        char dir43[1024], abs43[400], state43[1300], rcp43[1300];
-        char ev43[1300], evbuf43[8192], bar43[1200], ready43[1300];
-        char pend43[1300], pbuf43[1024], mout43[1200], merr43[1200];
-        char merr43buf[4096];
-        snprintf(dir43, sizeof(dir43), "%s/pending_success_timeout", root);
+        char dir43[1024], abs43[400], slowcur43[1200], slowlog43[1200];
+        char recD43[1300], recD143[1300], rbufD43[1024], rbufD143[1024];
+        char evD43[1300], evbufD43[8192], mout43[1200], merr43[1200];
+        char merr43buf[8192];
+        snprintf(dir43, sizeof(dir43), "%s/day_rollover_unknown", root);
         abs_from_cwd(dir43, abs43, sizeof(abs43));
-        int64_t base43 = local_epoch(2026, 12, 22, 12, 0, 0);
-        char basestr43[32];
-        snprintf(basestr43, sizeof(basestr43), "%lld", (long long)base43);
-        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr43, 1);
+        int64_t baseD = local_epoch(2026, 12, 22, 12, 0, 0);
+        int64_t baseD1 = local_epoch(2026, 12, 23, 12, 0, 0);
+        char bDstr[32], bD1str[32];
+        snprintf(bDstr, sizeof(bDstr), "%lld", (long long)baseD);
+        snprintf(bD1str, sizeof(bD1str), "%lld", (long long)baseD1);
         char cerr43[256];
         CHECK(storage_ensure_dirs(abs43, cerr43, sizeof(cerr43)) ==
               STORAGE_OK);
-        seed_host_day(abs43, base43, 300);
-        fmt_path_buf(state43, sizeof(state43), "%s/state", abs43);
-        fmt_path_buf(rcp43, sizeof(rcp43), "%s/report.receipt", abs43);
-        fmt_path_buf(pend43, sizeof(pend43), "%s/report.pending", abs43);
-        fmt_path_buf(ev43, sizeof(ev43), "%s/events/events-20261222.log",
+        seed_host_day(abs43, baseD, 300);
+        seed_host_day(abs43, baseD1, 300);
+        fmt_path_buf(recD43, sizeof(recD43), "%s/report-state/2026-12-22",
                      abs43);
-        fmt_path_buf(bar43, sizeof(bar43), "%s/pending_success_barrier",
-                     root);
-        CHECK(mkdir(bar43, 0755) == 0);
-        fmt_path_buf(ready43, sizeof(ready43), "%s/started", bar43);
-        fmt_path_buf(mout43, sizeof(mout43), "%s/manual_pending43.out", root);
-        fmt_path_buf(merr43, sizeof(merr43), "%s/manual_pending43.err", root);
-        setenv("MTRTOOL_TEST_RECEIPT_DELAY_MS", "600", 1);
-        setenv("MTRTOOL_TEST_RECEIPT_BARRIER", bar43, 1);
+        fmt_path_buf(recD143, sizeof(recD143),
+                     "%s/report-state/2026-12-23", abs43);
+        fmt_path_buf(evD43, sizeof(evD43),
+                     "%s/events/events-20261222.log", abs43);
+        fmt_path_buf(slowcur43, sizeof(slowcur43), "%s/slow43.sh", root);
+        fmt_path_buf(slowlog43, sizeof(slowlog43), "%s/slow43.log", root);
+        char s43[2048];
+        snprintf(s43, sizeof(s43),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "sleep 5\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 slowlog43);
+        CHECK(write_text_file(slowcur43, s43) == 0);
+        CHECK(chmod(slowcur43, 0755) == 0);
+        CHECK(write_text_file(slowlog43, "") == 0);
         CHECK(write_role_config(cfg, "en", abs43, 1, 1, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", bDstr, 1);
+        setenv("MTRTOOL_CURL_PATH", slowcur43, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        unsetenv("FAKE_CURL_SLEEP");
+        unsetenv("FAKE_CURL_LOG");
+        const char *argv43[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid43 = spawn_capture_argv(argv43, out, err);
+        CHECK(pid43 > 0);
+        CHECK(wait_file_contains(slowlog43, "CALL", 4000));
+        CHECK(kill(pid43, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid43, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        CHECK(read_text_file_test(recD43, rbufD43, sizeof(rbufD43)) > 0);
+        CHECK(strstr(rbufD43, "status=unknown") != NULL);
+        CHECK(strstr(rbufD43, "attempt=1") != NULL);
+        CHECK(read_text_file_test(evD43, evbufD43, sizeof(evbufD43)) > 0);
+        CHECK(strstr(evbufD43, "\"type\":\"report_failed\"") == NULL);
+        storage_state_t stD43;
+        CHECK(storage_state_load(abs43, &stD43) == STORAGE_OK);
+        CHECK(stD43.last_report_date[0] == '\0');
+        /* Same-day restart: unknown record never auto-resends, localized hint
+           covers both delivered and not-delivered operator decisions. */
         configure_fake_curl_env(script, log);
         setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv43[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
-        pid_t pid43 = spawn_capture_argv(argv43, out, err);
-        CHECK(pid43 > 0);
-        CHECK(wait_file_contains(err, "daemon started", 4000));
-        CHECK(wait_file_exists_test(ready43, 8000));
-        /* Pending intent was persisted before the send; now make durable
-           receipt + watermark writes fail and let shutdown exhaust its 3 s
-           retry budget without restoring storage. */
-        CHECK(mkdir(state43, 0755) == 0);
-        CHECK(mkdir(rcp43, 0755) == 0);
-        CHECK(wait_file_contains(err, "holding report.lock and retrying",
-                                 10000));
-        CHECK(read_text_file_test(pend43, pbuf43, sizeof(pbuf43)) > 0);
-        CHECK(strstr(pbuf43, "date=2026-12-22") != NULL);
-        CHECK(strstr(pbuf43, "status=delivered") != NULL);
-        storage_lock_t lk43;
-        storage_lock_init(&lk43);
-        CHECK(storage_report_lock_acquire(abs43, 0, &lk43) ==
-              STORAGE_ERR_LOCKED);
-        CHECK(kill(pid43, SIGTERM) == 0);
-        CHECK(wait_child_exit(pid43, 8000, &code, &sig));
-        CHECK(code == 1 && sig == 0);
-        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
-        CHECK(strstr(errbuf, "failed to persist report delivery/retry state "
-                             "during shutdown") != NULL);
-        CHECK(file_exists_test(pend43) == 1);
-        CHECK(read_text_file_test(pend43, pbuf43, sizeof(pbuf43)) > 0);
-        CHECK(strstr(pbuf43, "date=2026-12-22") != NULL);
-        CHECK(strstr(pbuf43, "status=delivered") != NULL);
-        storage_lock_t lk43b;
-        storage_lock_init(&lk43b);
-        CHECK(storage_report_lock_acquire(abs43, 0, &lk43b) == STORAGE_OK);
-        storage_lock_release(&lk43b);
-        /* Storage recovers after exit: pending record remains the durable
-           conservative guard. Restart same day must not resend. */
-        CHECK(rmdir(state43) == 0);
-        CHECK(rmdir(rcp43) == 0);
-        unsetenv("MTRTOOL_TEST_RECEIPT_DELAY_MS");
-        unsetenv("MTRTOOL_TEST_RECEIPT_BARRIER");
-        restore_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS", &sdelay43);
-        restore_env_var("MTRTOOL_TEST_RECEIPT_BARRIER", &sbar43);
-        CHECK(write_text_file(log, "") == 0);
         pid_t pid43b = spawn_capture_argv(argv43, out, err);
         CHECK(pid43b > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
-        double pwait43 = test_mono_s();
-        while ((test_mono_s() - pwait43) < 4.0) {
+        double w43 = test_mono_s();
+        while ((test_mono_s() - w43) < 5.0) {
             if (read_text_file_test(err, errbuf, sizeof(errbuf)) > 0 &&
                 strstr(errbuf, "delivery is unconfirmed") != NULL) {
                 break;
@@ -16079,17 +16088,17 @@ static void test_daemon_integration(void) {
         }
         CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
         CHECK(strstr(errbuf, "delivery is unconfirmed") != NULL);
-        CHECK(strstr(errbuf, "report.pending") != NULL);
+        CHECK(strstr(errbuf, "report-state/2026-12-22") != NULL);
+        CHECK(strstr(errbuf, "do NOT delete") != NULL);
+        CHECK(strstr(errbuf, "not delivered") != NULL);
         usleep(700000);
         CHECK(pid_is_alive(pid43b) == 1);
         CHECK(file_size_test(log) == 0);
-        CHECK(file_exists_test(pend43) == 1);
-        CHECK(read_text_file_test(ev43, evbuf43, sizeof(evbuf43)) >= 0);
-        CHECK(strstr(evbuf43, "\"type\":\"report_sent\"") == NULL);
-        /* Manual --send same day is also conservatively rejected. */
-        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr43, 1);
+        fmt_path_buf(mout43, sizeof(mout43), "%s/manual43.out", root);
+        fmt_path_buf(merr43, sizeof(merr43), "%s/manual43.err", root);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", bDstr, 1);
         const char *manual43[] = {"./mtrtool", "report", "--config", cfg,
-                                  "--send", NULL};
+                                  "--send", "--lang", "en", NULL};
         pid_t mpid43 = spawn_capture_argv(manual43, mout43, merr43);
         CHECK(mpid43 > 0);
         int mcode43 = -1, msig43 = 0;
@@ -16097,157 +16106,848 @@ static void test_daemon_integration(void) {
         CHECK(mcode43 == 1 && msig43 == 0);
         CHECK(read_text_file_test(merr43, merr43buf, sizeof(merr43buf)) > 0);
         CHECK(strstr(merr43buf, "unconfirmed") != NULL);
-        CHECK(strstr(merr43buf, "report.pending") != NULL);
+        CHECK(strstr(merr43buf, "report-state/2026-12-22") != NULL);
+        CHECK(strstr(merr43buf, "do NOT delete") != NULL);
+        CHECK(strstr(merr43buf, "not delivered") != NULL);
+        CHECK(strstr(merr43buf, "manually remove") != NULL);
         CHECK(file_size_test(log) == 0);
-        CHECK(read_text_file_test(pend43, pbuf43, sizeof(pbuf43)) > 0);
-        CHECK(strstr(pbuf43, "status=delivered") != NULL);
+        CHECK(read_text_file_test(recD43, rbufD43, sizeof(rbufD43)) > 0);
+        CHECK(strstr(rbufD43, "status=unknown") != NULL);
         CHECK(kill(pid43b, SIGTERM) == 0);
         CHECK(wait_child_exit(pid43b, 5000, &code, &sig));
         CHECK(code == 0 && sig == 0);
+        /* D+1 failure writes only D+1 record and preserves D unknown record. */
+        char failcur43[1200], faillog43[1200];
+        fmt_path_buf(failcur43, sizeof(failcur43), "%s/fail43.sh", root);
+        fmt_path_buf(faillog43, sizeof(faillog43), "%s/fail43.log", root);
+        snprintf(s43, sizeof(s43),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
+                 faillog43);
+        CHECK(write_text_file(failcur43, s43) == 0);
+        CHECK(chmod(failcur43, 0755) == 0);
+        CHECK(write_text_file(faillog43, "") == 0);
+        setenv("MTRTOOL_CURL_PATH", failcur43, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        unsetenv("FAKE_CURL_LOG");
+        setenv("MTRTOOL_TEST_NOW_EPOCH", bD1str, 1);
+        pid_t pid43c = spawn_capture_argv(argv43, out, err);
+        CHECK(pid43c > 0);
+        CHECK(wait_file_contains(err, "daily report send failed", 8000));
+        CHECK(read_text_file_test(recD143, rbufD143, sizeof(rbufD143)) > 0);
+        CHECK(strstr(rbufD143, "date=2026-12-23") != NULL);
+        CHECK(strstr(rbufD143, "status=failed") != NULL);
+        CHECK(strstr(rbufD143, "attempt=1") != NULL);
+        CHECK(read_text_file_test(recD43, rbufD43, sizeof(rbufD43)) > 0);
+        CHECK(strstr(rbufD43, "date=2026-12-22") != NULL);
+        CHECK(strstr(rbufD43, "status=unknown") != NULL);
+        CHECK(strstr(rbufD43, "attempt=1") != NULL);
+        CHECK(kill(pid43c, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid43c, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        /* Clock rollback to D: unknown record blocks D again; D+1 record stays. */
+        configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        unsetenv("FAKE_CURL_EXIT");
+        CHECK(write_text_file(log, "") == 0);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", bDstr, 1);
+        pid_t pid43d = spawn_capture_argv(argv43, out, err);
+        CHECK(pid43d > 0);
+        CHECK(wait_file_contains(err, "daemon started", 4000));
+        w43 = test_mono_s();
+        while ((test_mono_s() - w43) < 5.0) {
+            if (read_text_file_test(err, errbuf, sizeof(errbuf)) > 0 &&
+                strstr(errbuf, "delivery is unconfirmed") != NULL) {
+                break;
+            }
+            usleep(50000);
+        }
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "delivery is unconfirmed") != NULL);
+        usleep(700000);
+        CHECK(file_size_test(log) == 0);
+        CHECK(read_text_file_test(recD43, rbufD43, sizeof(rbufD43)) > 0);
+        CHECK(strstr(rbufD43, "status=unknown") != NULL);
+        CHECK(read_text_file_test(recD143, rbufD143, sizeof(rbufD143)) > 0);
+        CHECK(strstr(rbufD143, "status=failed") != NULL);
+        CHECK(kill(pid43d, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid43d, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        unsetenv("MTRTOOL_TEST_NOW_EPOCH");
     }
 
-    /* ---- 44. Round 8 P1: failed attempt where failure/backoff state save
-       fails until shutdown budget exhaustion; report.pending marks the failed
-       attempt, survives exit 1, manual retry within 300 s is refused, and
-       same-day restart after recovery preserves failure count/backoff and the
-       3-attempt cap. ---- */
+    /* ---- 44. Round 9 P1/P2: per-date failure count/backoff independence,
+       manual backoff under same-day clock rollback, yesterday 3 attempts do
+       not cap today's first attempt, and clock rollback to yesterday still
+       honors yesterday's cap. ---- */
     {
-        char dir44[1024], abs44[400], failscript44[1200], faillog44[1200];
-        char state44[1300], pend44[1300], pbuf44[1024];
-        char mout44[1200], merr44[1200], merr44buf[4096];
-        snprintf(dir44, sizeof(dir44), "%s/pending_failure_timeout", root);
+        char dir44[1024], abs44[400], failcur44[1200], faillog44[1200];
+        char recD44[1300], recD144[1300], rbuf44[1024];
+        snprintf(dir44, sizeof(dir44), "%s/date_keyed_retries", root);
         abs_from_cwd(dir44, abs44, sizeof(abs44));
-        fmt_path_buf(failscript44, sizeof(failscript44),
-                     "%s/fail_curl_r8.sh", root);
-        fmt_path_buf(faillog44, sizeof(faillog44), "%s/fail_curl_r8.log",
-                     root);
-        char fsbuf44[2048];
-        snprintf(fsbuf44, sizeof(fsbuf44),
+        fmt_path_buf(failcur44, sizeof(failcur44), "%s/fail44.sh", root);
+        fmt_path_buf(faillog44, sizeof(faillog44), "%s/fail44.log", root);
+        char s44[2048];
+        snprintf(s44, sizeof(s44),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
                  "printf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
                  faillog44);
-        CHECK(write_text_file(failscript44, fsbuf44) == 0);
-        CHECK(chmod(failscript44, 0755) == 0);
+        CHECK(write_text_file(failcur44, s44) == 0);
+        CHECK(chmod(failcur44, 0755) == 0);
         CHECK(write_text_file(faillog44, "") == 0);
-        int64_t base44 = local_epoch(2026, 12, 22, 12, 0, 0);
-        char basestr44[32], t44str[32];
-        snprintf(basestr44, sizeof(basestr44), "%lld", (long long)base44);
-        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr44, 1);
         char cerr44[256];
         CHECK(storage_ensure_dirs(abs44, cerr44, sizeof(cerr44)) ==
               STORAGE_OK);
-        seed_host_day(abs44, base44, 300);
-        fmt_path_buf(state44, sizeof(state44), "%s/state", abs44);
-        CHECK(mkdir(state44, 0755) == 0);
-        fmt_path_buf(pend44, sizeof(pend44), "%s/report.pending", abs44);
-        fmt_path_buf(mout44, sizeof(mout44), "%s/manual_pending44.out", root);
-        fmt_path_buf(merr44, sizeof(merr44), "%s/manual_pending44.err", root);
+        int64_t d0 = local_epoch(2026, 12, 22, 10, 5, 0);
+        int64_t d1 = local_epoch(2026, 12, 23, 10, 5, 0);
+        seed_host_day(abs44, d0, 300);
+        seed_host_day(abs44, d1, 300);
         CHECK(write_role_config(cfg, "en", abs44, 1, 1, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        setenv("MTRTOOL_CURL_PATH", failscript44, 1);
+        config_t cfg44;
+        CHECK(config_load(cfg, &cfg44, cferr, sizeof(cferr)) == 0);
+        setenv("MTRTOOL_CURL_PATH", failcur44, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        fmt_path_buf(recD44, sizeof(recD44), "%s/report-state/2026-12-22",
+                     abs44);
+        fmt_path_buf(recD144, sizeof(recD144), "%s/report-state/2026-12-23",
+                     abs44);
+        storage_state_t st44;
+        report_attempt_result_t res44;
+        storage_state_init(&st44);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d0, &st44, 1, &res44) ==
+              STORAGE_OK);
+        CHECK(res44.sent == 0 && st44.report_fail_count == 1);
+        CHECK(read_text_file_test(recD44, rbuf44, sizeof(rbuf44)) > 0);
+        CHECK(strstr(rbuf44, "status=failed") != NULL);
+        CHECK(strstr(rbuf44, "attempt=1") != NULL);
+        CHECK(file_size_test(faillog44) > 0);
+        int calls44 = count_substr_test((read_text_file_test(faillog44, rbuf44,
+                                                             sizeof(rbuf44)) > 0)
+                                            ? rbuf44
+                                            : "",
+                                        "CALL");
+        CHECK(calls44 == 1);
+        /* Within backoff (future +100 and same-day rollback -100) refused. */
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d0 + 100, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.pending_backoff == 1 && res44.attempted == 0);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d0 - 100, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.pending_backoff == 1 && res44.attempted == 0);
+        CHECK(read_text_file_test(faillog44, rbuf44, sizeof(rbuf44)) > 0);
+        CHECK(count_substr_test(rbuf44, "CALL") == 1);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d0 + 300, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.sent == 0 && st44.report_fail_count == 2);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d0 + 600, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.sent == 0 && st44.report_fail_count == 3);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d0 + 900, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.pending_backoff == 1 && res44.attempted == 0);
+        CHECK(read_text_file_test(faillog44, rbuf44, sizeof(rbuf44)) > 0);
+        CHECK(count_substr_test(rbuf44, "CALL") == 3);
+        CHECK(read_text_file_test(recD44, rbuf44, sizeof(rbuf44)) > 0);
+        CHECK(strstr(rbuf44, "attempt=3") != NULL);
+        /* D+1 starts at attempt 1 despite D having 3 attempts; D record stays. */
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d1, &st44, 1, &res44) ==
+              STORAGE_OK);
+        CHECK(res44.sent == 0 && res44.attempted == 1);
+        CHECK(read_text_file_test(recD144, rbuf44, sizeof(rbuf44)) > 0);
+        CHECK(strstr(rbuf44, "date=2026-12-23") != NULL);
+        CHECK(strstr(rbuf44, "status=failed") != NULL);
+        CHECK(strstr(rbuf44, "attempt=1") != NULL);
+        CHECK(read_text_file_test(recD44, rbuf44, sizeof(rbuf44)) > 0);
+        CHECK(strstr(rbuf44, "date=2026-12-22") != NULL);
+        CHECK(strstr(rbuf44, "attempt=3") != NULL);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d1 - 100, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.pending_backoff == 1 && res44.attempted == 0);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d1 + 300, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.sent == 0 && st44.report_fail_count == 2);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d1 + 600, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.sent == 0 && st44.report_fail_count == 3);
+        CHECK(report_attempt(&cfg44, I18N_LANG_EN, d1 + 900, &st44, 1,
+                             &res44) == STORAGE_OK);
+        CHECK(res44.pending_backoff == 1 && res44.attempted == 0);
+        CHECK(read_text_file_test(faillog44, rbuf44, sizeof(rbuf44)) > 0);
+        CHECK(count_substr_test(rbuf44, "CALL") == 6);
+        config_free(&cfg44);
+    }
+
+    /* ---- 45. Round 9 P2: failed record backoff uses failure completion time
+       (async slow failed curl), not attempt/prep start time. ---- */
+    {
+        char dir45[1024], abs45[400], slowfail45[1200], slowflog45[1200];
+        char rec45[1300], rbuf45[1024];
+        snprintf(dir45, sizeof(dir45), "%s/failure_completion_time", root);
+        abs_from_cwd(dir45, abs45, sizeof(abs45));
+        fmt_path_buf(slowfail45, sizeof(slowfail45), "%s/slowfail45.sh", root);
+        fmt_path_buf(slowflog45, sizeof(slowflog45), "%s/slowfail45.log",
+                     root);
+        char s45[2048];
+        snprintf(s45, sizeof(s45),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "sleep 1.8\nprintf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
+                 slowflog45);
+        CHECK(write_text_file(slowfail45, s45) == 0);
+        CHECK(chmod(slowfail45, 0755) == 0);
+        CHECK(write_text_file(slowflog45, "") == 0);
+        char cerr45[256];
+        CHECK(storage_ensure_dirs(abs45, cerr45, sizeof(cerr45)) ==
+              STORAGE_OK);
+        int64_t base45 = local_epoch(2026, 12, 22, 12, 0, 0);
+        seed_host_day(abs45, base45, 300);
+        CHECK(write_role_config(cfg, "en", abs45, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        char b45str[32];
+        snprintf(b45str, sizeof(b45str), "%lld", (long long)base45);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", b45str, 1);
+        setenv("MTRTOOL_CURL_PATH", slowfail45, 1);
         unsetenv("FAKE_CURL_BODY");
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
-        const char *argv44[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
-        pid_t pid44 = spawn_capture_argv(argv44, out, err);
-        CHECK(pid44 > 0);
-        CHECK(wait_file_contains(err, "daemon started", 4000));
+        const char *argv45[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid45 = spawn_capture_argv(argv45, out, err);
+        CHECK(pid45 > 0);
+        CHECK(wait_file_contains(err, "daily report send failed", 8000));
+        CHECK(kill(pid45, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid45, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        fmt_path_buf(rec45, sizeof(rec45), "%s/report-state/2026-12-22",
+                     abs45);
+        CHECK(read_text_file_test(rec45, rbuf45, sizeof(rbuf45)) > 0);
+        const char *ps45 = strstr(rbuf45, "started_ts=");
+        const char *pu45 = strstr(rbuf45, "updated_ts=");
+        CHECK(ps45 != NULL && pu45 != NULL);
+        int64_t started45 = ps45 ? strtoll(ps45 + 11, NULL, 10) : 0;
+        int64_t updated45 = pu45 ? strtoll(pu45 + 11, NULL, 10) : 0;
+        CHECK(updated45 >= started45 + 1);
+        storage_state_t st45;
+        CHECK(storage_state_load(abs45, &st45) == STORAGE_OK);
+        CHECK(st45.report_fail_count == 1);
+        CHECK(st45.report_last_attempt_epoch == updated45);
+        config_t cfg45;
+        CHECK(config_load(cfg, &cfg45, cferr, sizeof(cferr)) == 0);
+        report_attempt_result_t res45;
+        storage_state_t tmp45;
+        storage_state_init(&tmp45);
+        /* A time that would be past backoff if started_ts were used, but is
+           still within 300 s of failure completion, must be refused. */
+        int64_t probe45 = started45 + 300;
+        if (probe45 > updated45 + 299) probe45 = updated45 + 299;
+        CHECK(probe45 > updated45);
+        CHECK(report_attempt(&cfg45, I18N_LANG_EN, probe45, &tmp45, 1,
+                             &res45) == STORAGE_OK);
+        CHECK(res45.pending_backoff == 1 && res45.attempted == 0);
+        CHECK(report_attempt(&cfg45, I18N_LANG_EN, updated45 + 300, &tmp45, 1,
+                             &res45) == STORAGE_OK);
+        CHECK(res45.attempted == 1 && res45.sent == 0);
+        CHECK(read_text_file_test(slowflog45, rbuf45, sizeof(rbuf45)) > 0);
+        CHECK(count_substr_test(rbuf45, "CALL") == 2);
+        CHECK(read_text_file_test(rec45, rbuf45, sizeof(rbuf45)) > 0);
+        CHECK(strstr(rbuf45, "attempt=2") != NULL);
+        config_free(&cfg45);
+        unsetenv("MTRTOOL_TEST_NOW_EPOCH");
+    }
+
+    /* ---- 46. Round 9 P1: cancel during preparation before curl starts
+       clears only this attempt's intent (restoring previous failed record if
+       any), consumes no attempt, keeps lock safe and allows later same-day
+       send. ---- */
+    {
+        saved_env_t sbar46 = save_env_var("MTRTOOL_TEST_PREP_INTENT_BARRIER");
+        char dir46[1024], abs46[400], bar46[1200], ready46[1300];
+        char rec46[1300], rbuf46[1024], cur46[1200], log46[1200];
+        snprintf(dir46, sizeof(dir46), "%s/prep_cancel_intent", root);
+        abs_from_cwd(dir46, abs46, sizeof(abs46));
+        fmt_path_buf(bar46, sizeof(bar46), "%s/bar46", root);
+        CHECK(mkdir(bar46, 0755) == 0);
+        fmt_path_buf(ready46, sizeof(ready46), "%s/ready", bar46);
+        fmt_path_buf(cur46, sizeof(cur46), "%s/cur46.sh", root);
+        fmt_path_buf(log46, sizeof(log46), "%s/cur46.log", root);
+        char cs46[2048];
+        snprintf(cs46, sizeof(cs46),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 log46);
+        CHECK(write_text_file(cur46, cs46) == 0);
+        CHECK(chmod(cur46, 0755) == 0);
+        CHECK(write_text_file(log46, "") == 0);
+        char cerr46[256];
+        CHECK(storage_ensure_dirs(abs46, cerr46, sizeof(cerr46)) ==
+              STORAGE_OK);
+        int64_t t46 = local_epoch(2026, 12, 22, 12, 0, 0);
+        seed_host_day(abs46, t46, 300);
+        CHECK(write_role_config(cfg, "en", abs46, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfg46;
+        CHECK(config_load(cfg, &cfg46, cferr, sizeof(cferr)) == 0);
+        setenv("MTRTOOL_CURL_PATH", cur46, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        setenv("MTRTOOL_TEST_PREP_INTENT_BARRIER", bar46, 1);
+        fmt_path_buf(rec46, sizeof(rec46), "%s/report-state/2026-12-22",
+                     abs46);
+        report_async_t ctx46;
+        report_async_init(&ctx46);
+        report_attempt_result_t res46;
+        CHECK(report_async_begin(&cfg46, I18N_LANG_EN, t46, 10, 0, 300, 3, 0,
+                                 &ctx46, &res46) == STORAGE_OK);
+        double w46 = test_mono_s();
+        while (!file_exists_test(ready46) && (test_mono_s() - w46) < 5000.0) {
+            (void)report_async_poll(&cfg46, I18N_LANG_EN, t46, &ctx46, &res46);
+            usleep(10000);
+        }
+        CHECK(file_exists_test(ready46));
+        (void)report_async_poll(&cfg46, I18N_LANG_EN, t46, &ctx46, &res46);
+        CHECK(read_text_file_test(rec46, rbuf46, sizeof(rbuf46)) > 0);
+        CHECK(strstr(rbuf46, "status=intent") != NULL);
+        CHECK(strstr(rbuf46, "attempt=1") != NULL);
+        CHECK(file_size_test(log46) == 0);
+        CHECK(report_async_cancel_at(&cfg46, I18N_LANG_EN, t46, &ctx46) ==
+              STORAGE_OK);
+        CHECK(ctx46.in_flight == 0);
+        CHECK(file_exists_test(rec46) == 0);
+        CHECK(file_size_test(log46) == 0);
+        storage_lock_t lk46;
+        storage_lock_init(&lk46);
+        CHECK(storage_report_lock_acquire(abs46, 0, &lk46) == STORAGE_OK);
+        storage_lock_release(&lk46);
+        unsetenv("MTRTOOL_TEST_PREP_INTENT_BARRIER");
+        storage_state_t st46;
+        storage_state_init(&st46);
+        CHECK(report_attempt(&cfg46, I18N_LANG_EN, t46, &st46, 1, &res46) ==
+              STORAGE_OK);
+        CHECK(res46.sent == 1);
+        CHECK(read_text_file_test(log46, rbuf46, sizeof(rbuf46)) > 0);
+        CHECK(count_substr_test(rbuf46, "CALL") == 1);
+        CHECK(read_text_file_test(rec46, rbuf46, sizeof(rbuf46)) > 0);
+        CHECK(strstr(rbuf46, "status=delivered") != NULL);
+        CHECK(strstr(rbuf46, "attempt=1") != NULL);
+        config_free(&cfg46);
+        restore_env_var("MTRTOOL_TEST_PREP_INTENT_BARRIER", &sbar46);
+    }
+
+    /* ---- 46b. Round 9 P1: prep-phase cancel after intent when a previous
+       failed attempt exists restores that prior failed record/backoff instead
+       of consuming a new attempt or deleting history. ---- */
+    {
+        saved_env_t sbar46b =
+            save_env_var("MTRTOOL_TEST_PREP_INTENT_BARRIER");
+        char dir46b[1024], abs46b[400], bar46b[1200], ready46b[1300];
+        char rec46b[1300], rbuf46b[1024], failcur46b[1200], faillog46b[1200];
+        char cur46b[1200], log46b[1200];
+        snprintf(dir46b, sizeof(dir46b), "%s/prep_cancel_restore", root);
+        abs_from_cwd(dir46b, abs46b, sizeof(abs46b));
+        fmt_path_buf(bar46b, sizeof(bar46b), "%s/bar46b", root);
+        CHECK(mkdir(bar46b, 0755) == 0);
+        fmt_path_buf(ready46b, sizeof(ready46b), "%s/ready", bar46b);
+        fmt_path_buf(failcur46b, sizeof(failcur46b), "%s/fail46b.sh", root);
+        fmt_path_buf(faillog46b, sizeof(faillog46b), "%s/fail46b.log", root);
+        fmt_path_buf(cur46b, sizeof(cur46b), "%s/cur46b.sh", root);
+        fmt_path_buf(log46b, sizeof(log46b), "%s/cur46b.log", root);
+        char s46b[4096];
+        snprintf(s46b, sizeof(s46b),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
+                 faillog46b);
+        CHECK(write_text_file(failcur46b, s46b) == 0);
+        CHECK(chmod(failcur46b, 0755) == 0);
+        CHECK(write_text_file(faillog46b, "") == 0);
+        snprintf(s46b, sizeof(s46b),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 log46b);
+        CHECK(write_text_file(cur46b, s46b) == 0);
+        CHECK(chmod(cur46b, 0755) == 0);
+        CHECK(write_text_file(log46b, "") == 0);
+        char cerr46b[256];
+        CHECK(storage_ensure_dirs(abs46b, cerr46b, sizeof(cerr46b)) ==
+              STORAGE_OK);
+        int64_t t46b = local_epoch(2026, 12, 22, 12, 0, 0);
+        seed_host_day(abs46b, t46b, 300);
+        CHECK(write_role_config(cfg, "en", abs46b, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfg46b;
+        CHECK(config_load(cfg, &cfg46b, cferr, sizeof(cferr)) == 0);
+        setenv("MTRTOOL_CURL_PATH", failcur46b, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        fmt_path_buf(rec46b, sizeof(rec46b), "%s/report-state/2026-12-22",
+                     abs46b);
+        storage_state_t st46b;
+        storage_state_init(&st46b);
+        report_attempt_result_t res46b;
+        CHECK(report_attempt(&cfg46b, I18N_LANG_EN, t46b, &st46b, 1,
+                             &res46b) == STORAGE_OK);
+        CHECK(res46b.sent == 0);
+        CHECK(read_text_file_test(rec46b, rbuf46b, sizeof(rbuf46b)) > 0);
+        CHECK(strstr(rbuf46b, "status=failed") != NULL);
+        CHECK(strstr(rbuf46b, "attempt=1") != NULL);
+        CHECK(read_text_file_test(faillog46b, rbuf46b, sizeof(rbuf46b)) > 0);
+        CHECK(count_substr_test(rbuf46b, "CALL") == 1);
+        setenv("MTRTOOL_CURL_PATH", cur46b, 1);
+        CHECK(write_text_file(log46b, "") == 0);
+        setenv("MTRTOOL_TEST_PREP_INTENT_BARRIER", bar46b, 1);
+        report_async_t ctx46b;
+        report_async_init(&ctx46b);
+        CHECK(report_async_begin(&cfg46b, I18N_LANG_EN, t46b + 300, 10, 0,
+                                 300, 3, 0, &ctx46b, &res46b) == STORAGE_OK);
+        double w46b = test_mono_s();
+        while (!file_exists_test(ready46b) &&
+               (test_mono_s() - w46b) < 5000.0) {
+            (void)report_async_poll(&cfg46b, I18N_LANG_EN, t46b + 300,
+                                    &ctx46b, &res46b);
+            usleep(10000);
+        }
+        CHECK(file_exists_test(ready46b));
+        (void)report_async_poll(&cfg46b, I18N_LANG_EN, t46b + 300, &ctx46b,
+                                &res46b);
+        CHECK(read_text_file_test(rec46b, rbuf46b, sizeof(rbuf46b)) > 0);
+        CHECK(strstr(rbuf46b, "status=intent") != NULL);
+        CHECK(strstr(rbuf46b, "attempt=2") != NULL);
+        CHECK(strstr(rbuf46b, "prev_attempt=1") != NULL);
+        CHECK(file_size_test(log46b) == 0);
+        CHECK(report_async_cancel_at(&cfg46b, I18N_LANG_EN, t46b + 300,
+                                     &ctx46b) == STORAGE_OK);
+        CHECK(read_text_file_test(rec46b, rbuf46b, sizeof(rbuf46b)) > 0);
+        CHECK(strstr(rbuf46b, "status=failed") != NULL);
+        CHECK(strstr(rbuf46b, "attempt=1") != NULL);
+        CHECK(strstr(rbuf46b, "prev_attempt=0") != NULL);
+        CHECK(file_size_test(log46b) == 0);
+        storage_lock_t lk46b;
+        storage_lock_init(&lk46b);
+        CHECK(storage_report_lock_acquire(abs46b, 0, &lk46b) == STORAGE_OK);
+        storage_lock_release(&lk46b);
+        unsetenv("MTRTOOL_TEST_PREP_INTENT_BARRIER");
+        CHECK(report_attempt(&cfg46b, I18N_LANG_EN, t46b + 300, &st46b, 1,
+                             &res46b) == STORAGE_OK);
+        CHECK(res46b.sent == 1);
+        CHECK(read_text_file_test(log46b, rbuf46b, sizeof(rbuf46b)) > 0);
+        CHECK(count_substr_test(rbuf46b, "CALL") == 1);
+        CHECK(read_text_file_test(rec46b, rbuf46b, sizeof(rbuf46b)) > 0);
+        CHECK(strstr(rbuf46b, "status=delivered") != NULL);
+        CHECK(strstr(rbuf46b, "attempt=2") != NULL);
+        config_free(&cfg46b);
+        restore_env_var("MTRTOOL_TEST_PREP_INTENT_BARRIER", &sbar46b);
+    }
+
+    /* ---- 47. Round 9 P1: synchronous shutdown fallback completes the same
+       date-record transitions: explicit send failure -> failed/backoff,
+       ambiguous in-flight cancellation -> unknown (never failed/removed). ---- */
+    {
+        saved_env_t sfail47 =
+            save_env_var("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
+        char dir47[1024], abs47[400], cur47[1200], log47[1200];
+        char rec47[1300], rbuf47[1024];
+        snprintf(dir47, sizeof(dir47), "%s/sync_fallback_fail", root);
+        abs_from_cwd(dir47, abs47, sizeof(abs47));
+        fmt_path_buf(cur47, sizeof(cur47), "%s/cur47.sh", root);
+        fmt_path_buf(log47, sizeof(log47), "%s/cur47.log", root);
+        char s47[2048];
+        snprintf(s47, sizeof(s47),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":1,\"msg\":\"fail\"}'\nexit 1\n",
+                 log47);
+        CHECK(write_text_file(cur47, s47) == 0);
+        CHECK(chmod(cur47, 0755) == 0);
+        CHECK(write_text_file(log47, "") == 0);
+        char cerr47[256];
+        CHECK(storage_ensure_dirs(abs47, cerr47, sizeof(cerr47)) ==
+              STORAGE_OK);
+        int64_t t47 = local_epoch(2026, 12, 22, 12, 0, 0);
+        seed_host_day(abs47, t47, 300);
+        CHECK(write_role_config(cfg, "en", abs47, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfg47;
+        CHECK(config_load(cfg, &cfg47, cferr, sizeof(cferr)) == 0);
+        setenv("MTRTOOL_CURL_PATH", cur47, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        report_async_t ctx47;
+        report_async_init(&ctx47);
+        report_attempt_result_t res47;
+        CHECK(report_async_begin(&cfg47, I18N_LANG_EN, t47, 10, 0, 300, 3, 0,
+                                 &ctx47, &res47) == STORAGE_OK);
+        double w47 = test_mono_s();
+        while (ctx47.phase != 2 && (test_mono_s() - w47) < 5000.0) {
+            (void)report_async_poll(&cfg47, I18N_LANG_EN, t47, &ctx47, &res47);
+            usleep(5000);
+        }
+        CHECK(ctx47.phase == 2);
+        CHECK(wait_file_contains(log47, "CALL", 2000));
+        usleep(180000);
+        setenv("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT", "100", 1);
+        int64_t t47can = t47 + 50;
+        CHECK(report_async_cancel_at(&cfg47, I18N_LANG_EN, t47can, &ctx47) ==
+              STORAGE_OK);
+        unsetenv("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
+        fmt_path_buf(rec47, sizeof(rec47), "%s/report-state/2026-12-22",
+                     abs47);
+        CHECK(read_text_file_test(rec47, rbuf47, sizeof(rbuf47)) > 0);
+        CHECK(strstr(rbuf47, "status=failed") != NULL);
+        CHECK(strstr(rbuf47, "attempt=1") != NULL);
+        char updneedle[64];
+        snprintf(updneedle, sizeof(updneedle), "updated_ts=%lld",
+                 (long long)t47can);
+        CHECK(strstr(rbuf47, updneedle) != NULL);
+        storage_state_t st47;
+        CHECK(storage_state_load(abs47, &st47) == STORAGE_OK);
+        CHECK(strcmp(st47.pending_report_date, "2026-12-22") == 0);
+        CHECK(st47.report_fail_count == 1);
+        CHECK(st47.report_last_attempt_epoch == t47can);
+        storage_lock_t lk47;
+        storage_lock_init(&lk47);
+        CHECK(storage_report_lock_acquire(abs47, 0, &lk47) == STORAGE_OK);
+        storage_lock_release(&lk47);
+        CHECK(report_attempt(&cfg47, I18N_LANG_EN, t47can + 10, &st47, 1,
+                             &res47) == STORAGE_OK);
+        CHECK(res47.pending_backoff == 1 && res47.attempted == 0);
+        CHECK(read_text_file_test(log47, rbuf47, sizeof(rbuf47)) > 0);
+        CHECK(count_substr_test(rbuf47, "CALL") == 1);
+        config_free(&cfg47);
+        restore_env_var("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT", &sfail47);
+    }
+
+    /* ---- 47b. Round 9 P1: sync shutdown fallback for an ambiguous canceled
+       in-flight send writes unknown (never failed/removed) and blocks resend. ---- */
+    {
+        saved_env_t sfail47b =
+            save_env_var("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
+        char dir47b[1024], abs47b[400], slow47b[1200], log47b[1200];
+        char rec47b[1300], rbuf47b[1024];
+        snprintf(dir47b, sizeof(dir47b), "%s/sync_fallback_unknown", root);
+        abs_from_cwd(dir47b, abs47b, sizeof(abs47b));
+        fmt_path_buf(slow47b, sizeof(slow47b), "%s/slow47b.sh", root);
+        fmt_path_buf(log47b, sizeof(log47b), "%s/slow47b.log", root);
+        char s47b[2048];
+        snprintf(s47b, sizeof(s47b),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "sleep 5\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 log47b);
+        CHECK(write_text_file(slow47b, s47b) == 0);
+        CHECK(chmod(slow47b, 0755) == 0);
+        CHECK(write_text_file(log47b, "") == 0);
+        char cerr47b[256];
+        CHECK(storage_ensure_dirs(abs47b, cerr47b, sizeof(cerr47b)) ==
+              STORAGE_OK);
+        int64_t t47b = local_epoch(2026, 12, 22, 12, 0, 0);
+        seed_host_day(abs47b, t47b, 300);
+        CHECK(write_role_config(cfg, "en", abs47b, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfg47b;
+        CHECK(config_load(cfg, &cfg47b, cferr, sizeof(cferr)) == 0);
+        setenv("MTRTOOL_CURL_PATH", slow47b, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        report_async_t ctx47b;
+        report_async_init(&ctx47b);
+        report_attempt_result_t res47b;
+        CHECK(report_async_begin(&cfg47b, I18N_LANG_EN, t47b, 10, 0, 300, 3,
+                                 0, &ctx47b, &res47b) == STORAGE_OK);
+        double w47b = test_mono_s();
+        while (ctx47b.phase != 2 && (test_mono_s() - w47b) < 5000.0) {
+            (void)report_async_poll(&cfg47b, I18N_LANG_EN, t47b, &ctx47b,
+                                    &res47b);
+            usleep(5000);
+        }
+        CHECK(ctx47b.phase == 2);
+        CHECK(wait_file_contains(log47b, "CALL", 2000));
+        setenv("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT", "100", 1);
+        CHECK(report_async_cancel_at(&cfg47b, I18N_LANG_EN, t47b + 10,
+                                     &ctx47b) == STORAGE_OK);
+        unsetenv("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
+        fmt_path_buf(rec47b, sizeof(rec47b), "%s/report-state/2026-12-22",
+                     abs47b);
+        CHECK(read_text_file_test(rec47b, rbuf47b, sizeof(rbuf47b)) > 0);
+        CHECK(strstr(rbuf47b, "status=unknown") != NULL);
+        CHECK(strstr(rbuf47b, "attempt=1") != NULL);
+        CHECK(strstr(rbuf47b, "status=failed") == NULL);
+        storage_state_t st47b;
+        CHECK(storage_state_load(abs47b, &st47b) == STORAGE_OK);
+        CHECK(st47b.last_report_date[0] == '\0');
+        storage_lock_t lk47b;
+        storage_lock_init(&lk47b);
+        CHECK(storage_report_lock_acquire(abs47b, 0, &lk47b) == STORAGE_OK);
+        storage_lock_release(&lk47b);
+        CHECK(report_attempt(&cfg47b, I18N_LANG_EN, t47b + 20, &st47b, 1,
+                             &res47b) == STORAGE_OK);
+        CHECK(res47b.pending_unconfirmed == 1 && res47b.attempted == 0);
+        CHECK(read_text_file_test(log47b, rbuf47b, sizeof(rbuf47b)) > 0);
+        CHECK(count_substr_test(rbuf47b, "CALL") == 1);
+        config_free(&cfg47b);
+        restore_env_var("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT", &sfail47b);
+    }
+
+    /* ---- 48. Round 9 P2: strict record parsing rejects duplicate/truncated/
+       trailing/NUL corruption conservatively; strict directory fsync failure
+       and path conflicts refuse sending before curl. ---- */
+    {
+        char dir48[1024], abs48[400], cur48[1200], log48[1200];
+        char rec48[1300], orig48[1024];
+        snprintf(dir48, sizeof(dir48), "%s/strict_state_record", root);
+        abs_from_cwd(dir48, abs48, sizeof(abs48));
+        fmt_path_buf(cur48, sizeof(cur48), "%s/cur48.sh", root);
+        fmt_path_buf(log48, sizeof(log48), "%s/cur48.log", root);
+        char s48[2048];
+        snprintf(s48, sizeof(s48),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 log48);
+        CHECK(write_text_file(cur48, s48) == 0);
+        CHECK(chmod(cur48, 0755) == 0);
+        CHECK(write_text_file(log48, "") == 0);
+        char cerr48[256];
+        CHECK(storage_ensure_dirs(abs48, cerr48, sizeof(cerr48)) ==
+              STORAGE_OK);
+        int64_t t48 = local_epoch(2026, 12, 22, 12, 0, 0);
+        seed_host_day(abs48, t48, 300);
+        CHECK(write_role_config(cfg, "en", abs48, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        config_t cfg48;
+        CHECK(config_load(cfg, &cfg48, cferr, sizeof(cferr)) == 0);
+        setenv("MTRTOOL_CURL_PATH", cur48, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        storage_state_t st48;
+        storage_state_init(&st48);
+        report_attempt_result_t res48;
+        CHECK(report_attempt(&cfg48, I18N_LANG_EN, t48, &st48, 1, &res48) ==
+              STORAGE_OK);
+        CHECK(res48.sent == 1);
+        fmt_path_buf(rec48, sizeof(rec48), "%s/report-state/2026-12-22",
+                     abs48);
+        CHECK(read_text_file_test(rec48, orig48, sizeof(orig48)) > 0);
+        long log48sz = file_size_test(log48);
+        CHECK(log48sz > 0);
+        char *variants[5];
+        size_t vlens[5];
+        for (int i = 0; i < 5; i++) {
+            variants[i] = calloc(1, 2048);
+            CHECK(variants[i] != NULL);
+        }
+        /* duplicate date appended */
+        snprintf(variants[0], 2048, "%sdate=2026-12-22\n", orig48);
+        vlens[0] = strlen(variants[0]);
+        /* duplicate status appended */
+        snprintf(variants[1], 2048, "%sstatus=delivered\n", orig48);
+        vlens[1] = strlen(variants[1]);
+        /* truncated mid-record */
+        vlens[2] = strlen(orig48) / 2;
+        memcpy(variants[2], orig48, vlens[2]);
+        /* trailing garbage */
+        snprintf(variants[3], 2048, "%strailing-garbage", orig48);
+        vlens[3] = strlen(variants[3]);
+        /* embedded NUL replacing a byte inside the record */
+        size_t olen = strlen(orig48);
+        memcpy(variants[4], orig48, olen);
+        variants[4][olen / 2] = '\0';
+        vlens[4] = olen;
+        for (int i = 0; i < 5; i++) {
+            CHECK(write_bytes_file(rec48, variants[i], vlens[i]) == 0);
+            storage_state_t ts;
+            storage_state_init(&ts);
+            memset(&res48, 0, sizeof(res48));
+            CHECK(report_attempt(&cfg48, I18N_LANG_EN, t48, &ts, 1, &res48) ==
+                  STORAGE_OK);
+            CHECK(res48.state_corrupt == 1 && res48.attempted == 0);
+            CHECK(file_size_test(log48) == log48sz);
+            char chk[2048];
+            CHECK(read_text_file_test(rec48, chk, sizeof(chk)) >= 0);
+            free(variants[i]);
+        }
+        /* Daemon/manual-style localized corrupt hint via CLI on truncated. */
+        CHECK(write_bytes_file(rec48, orig48, strlen(orig48) / 2) == 0);
+        char now48str[32];
+        snprintf(now48str, sizeof(now48str), "%lld", (long long)t48);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", now48str, 1);
+        const char *badcli48[] = {"./mtrtool", "report", "--config", cfg,
+                                  "--send", "--lang", "en", NULL};
+        char mout48[1200], merr48[1200], merr48buf[8192];
+        fmt_path_buf(mout48, sizeof(mout48), "%s/mout48", root);
+        fmt_path_buf(merr48, sizeof(merr48), "%s/merr48", root);
+        pid_t mpid48 = spawn_capture_argv(badcli48, mout48, merr48);
+        CHECK(mpid48 > 0);
+        int mcode48 = -1, msig48 = 0;
+        CHECK(wait_child_exit(mpid48, 6000, &mcode48, &msig48));
+        CHECK(mcode48 == 1 && msig48 == 0);
+        CHECK(read_text_file_test(merr48, merr48buf, sizeof(merr48buf)) > 0);
+        CHECK(strstr(merr48buf, "state record for 2026-12-22 is corrupt") !=
+              NULL);
+        CHECK(strstr(merr48buf, "do NOT delete") != NULL);
+        CHECK(strstr(merr48buf, "not delivered") != NULL);
+        CHECK(file_size_test(log48) == log48sz);
+        config_free(&cfg48);
+        /* Strict directory-fsync failure refuses send before curl. */
+        char dir48b[1024], abs48b[400], log48b[1200], cur48b[1200];
+        snprintf(dir48b, sizeof(dir48b), "%s/strict_fsync_fail", root);
+        abs_from_cwd(dir48b, abs48b, sizeof(abs48b));
+        fmt_path_buf(log48b, sizeof(log48b), "%s/log48b", root);
+        fmt_path_buf(cur48b, sizeof(cur48b), "%s/cur48b.sh", root);
+        snprintf(s48, sizeof(s48),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 log48b);
+        CHECK(write_text_file(cur48b, s48) == 0);
+        CHECK(chmod(cur48b, 0755) == 0);
+        CHECK(write_text_file(log48b, "") == 0);
+        char cerr48b[256];
+        CHECK(storage_ensure_dirs(abs48b, cerr48b, sizeof(cerr48b)) ==
+              STORAGE_OK);
+        seed_host_day(abs48b, t48, 300);
+        CHECK(write_role_config(cfg, "en", abs48b, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        setenv("MTRTOOL_CURL_PATH", cur48b, 1);
+        setenv("MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO", "22", 1);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", now48str, 1);
+        char rerr48b[1200], m48berr[1200];
+        char m48bbuf[8192];
+        fmt_path_buf(rerr48b, sizeof(rerr48b), "%s/m48bout", root);
+        fmt_path_buf(m48berr, sizeof(m48berr), "%s/m48berr", root);
+        const char *cli48b[] = {"./mtrtool", "report", "--config", cfg,
+                                "--send", "--lang", "en", NULL};
+        pid_t pid48b = spawn_capture_argv(cli48b, rerr48b, m48berr);
+        CHECK(pid48b > 0);
+        int c48b = -1, s48b = 0;
+        CHECK(wait_child_exit(pid48b, 6000, &c48b, &s48b));
+        CHECK(c48b == 1 && s48b == 0);
+        CHECK(read_text_file_test(m48berr, m48bbuf, sizeof(m48bbuf)) > 0);
+        CHECK(strstr(m48bbuf, "cannot persist report state record") != NULL);
+        CHECK(strstr(m48bbuf, "state directory fsync failed") != NULL);
+        CHECK(file_size_test(log48b) == 0);
+        unsetenv("MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO");
+        /* Path conflict at report-state refuses send before curl. */
+        char dir48c[1024], abs48c[400], log48c[1200], cur48c[1200];
+        snprintf(dir48c, sizeof(dir48c), "%s/strict_path_conflict", root);
+        abs_from_cwd(dir48c, abs48c, sizeof(abs48c));
+        fmt_path_buf(log48c, sizeof(log48c), "%s/log48c", root);
+        fmt_path_buf(cur48c, sizeof(cur48c), "%s/cur48c.sh", root);
+        snprintf(s48, sizeof(s48),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 log48c);
+        CHECK(write_text_file(cur48c, s48) == 0);
+        CHECK(chmod(cur48c, 0755) == 0);
+        CHECK(write_text_file(log48c, "") == 0);
+        char cerr48c[256];
+        CHECK(storage_ensure_dirs(abs48c, cerr48c, sizeof(cerr48c)) ==
+              STORAGE_OK);
+        seed_host_day(abs48c, t48, 300);
+        CHECK(write_role_config(cfg, "en", abs48c, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        char conflict48[1300];
+        fmt_path_buf(conflict48, sizeof(conflict48), "%s/report-state",
+                     abs48c);
+        CHECK(write_text_file(conflict48, "not-a-directory") == 0);
+        setenv("MTRTOOL_CURL_PATH", cur48c, 1);
+        char m48berr2[1200], m48bbuf2[8192];
+        fmt_path_buf(m48berr2, sizeof(m48berr2), "%s/m48cerr", root);
+        const char *cli48c[] = {"./mtrtool", "report", "--config", cfg,
+                                "--send", "--lang", "en", NULL};
+        pid_t pid48c = spawn_capture_argv(cli48c, rerr48b, m48berr2);
+        CHECK(pid48c > 0);
+        c48b = -1;
+        s48b = 0;
+        CHECK(wait_child_exit(pid48c, 6000, &c48b, &s48b));
+        CHECK(c48b == 1 && s48b == 0);
+        CHECK(read_text_file_test(m48berr2, m48bbuf2, sizeof(m48bbuf2)) > 0);
+        CHECK(strstr(m48bbuf2, "corrupt or unreadable") != NULL);
+        CHECK(strstr(m48bbuf2, "report-state") != NULL);
+        CHECK(file_size_test(log48c) == 0);
+        unsetenv("MTRTOOL_TEST_NOW_EPOCH");
+    }
+
+    /* ---- 49. Round 8 regression in date-keyed design: delivered record
+       write fails at shutdown budget exhaustion; durable pre-send intent
+       remains and conservatively blocks resend after recovery/restart. ---- */
+    {
+        char dir49[1024], abs49[400], cur49[1200], log49[1200];
+        char rec49[1300], rbuf49[1024], statedir49[1300];
+        snprintf(dir49, sizeof(dir49), "%s/budget_exhaust_intent", root);
+        abs_from_cwd(dir49, abs49, sizeof(abs49));
+        fmt_path_buf(cur49, sizeof(cur49), "%s/cur49.sh", root);
+        fmt_path_buf(log49, sizeof(log49), "%s/cur49.log", root);
+        fmt_path_buf(statedir49, sizeof(statedir49), "%s/report-state",
+                     abs49);
+        char s49[4096];
+        snprintf(s49, sizeof(s49),
+                 "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
+                 "chmod 0555 '%s'\n"
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 log49, statedir49);
+        CHECK(write_text_file(cur49, s49) == 0);
+        CHECK(chmod(cur49, 0755) == 0);
+        CHECK(write_text_file(log49, "") == 0);
+        char cerr49[256];
+        CHECK(storage_ensure_dirs(abs49, cerr49, sizeof(cerr49)) ==
+              STORAGE_OK);
+        int64_t t49 = local_epoch(2026, 12, 22, 12, 0, 0);
+        seed_host_day(abs49, t49, 300);
+        CHECK(write_role_config(cfg, "en", abs49, 1, 1, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        char t49str[32];
+        snprintf(t49str, sizeof(t49str), "%lld", (long long)t49);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", t49str, 1);
+        setenv("MTRTOOL_CURL_PATH", cur49, 1);
+        unsetenv("FAKE_CURL_BODY");
+        unsetenv("FAKE_CURL_EXIT");
+        unsetenv("FAKE_CURL_SLEEP");
+        const char *argv49[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        pid_t pid49 = spawn_capture_argv(argv49, out, err);
+        CHECK(pid49 > 0);
         CHECK(wait_file_contains(err, "holding report.lock and retrying",
                                  10000));
-        CHECK(read_text_file_test(pend44, pbuf44, sizeof(pbuf44)) > 0);
-        CHECK(strstr(pbuf44, "date=2026-12-22") != NULL);
-        CHECK(strstr(pbuf44, "attempt=1") != NULL);
-        CHECK(strstr(pbuf44, "status=failed") != NULL);
-        storage_lock_t lk44;
-        storage_lock_init(&lk44);
-        CHECK(storage_report_lock_acquire(abs44, 0, &lk44) ==
-              STORAGE_ERR_LOCKED);
-        CHECK(kill(pid44, SIGTERM) == 0);
-        CHECK(wait_child_exit(pid44, 8000, &code, &sig));
+        fmt_path_buf(rec49, sizeof(rec49), "%s/report-state/2026-12-22",
+                     abs49);
+        CHECK(read_text_file_test(rec49, rbuf49, sizeof(rbuf49)) > 0);
+        CHECK(strstr(rbuf49, "status=intent") != NULL);
+        CHECK(strstr(rbuf49, "attempt=1") != NULL);
+        CHECK(kill(pid49, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid49, 8000, &code, &sig));
         CHECK(code == 1 && sig == 0);
         CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
         CHECK(strstr(errbuf, "failed to persist report delivery/retry state "
                              "during shutdown") != NULL);
-        CHECK(read_text_file_test(pend44, pbuf44, sizeof(pbuf44)) > 0);
-        CHECK(strstr(pbuf44, "attempt=1") != NULL);
-        CHECK(strstr(pbuf44, "status=failed") != NULL);
-        storage_lock_t lk44b;
-        storage_lock_init(&lk44b);
-        CHECK(storage_report_lock_acquire(abs44, 0, &lk44b) == STORAGE_OK);
-        storage_lock_release(&lk44b);
-        /* Manual --send inside pending backoff is refused, no extra curl. */
-        int64_t t44 = base44 + 10;
-        snprintf(t44str, sizeof(t44str), "%lld", (long long)t44);
-        setenv("MTRTOOL_TEST_NOW_EPOCH", t44str, 1);
-        const char *manual44[] = {"./mtrtool", "report", "--config", cfg,
-                                  "--send", NULL};
-        pid_t mpid44 = spawn_capture_argv(manual44, mout44, merr44);
-        CHECK(mpid44 > 0);
-        int mcode44 = -1, msig44 = 0;
-        CHECK(wait_child_exit(mpid44, 6000, &mcode44, &msig44));
-        CHECK(mcode44 == 1 && msig44 == 0);
-        CHECK(read_text_file_test(merr44, merr44buf, sizeof(merr44buf)) > 0);
-        CHECK(strstr(merr44buf, "retry backoff") != NULL);
-        CHECK(read_text_file_test(faillog44, pbuf44, sizeof(pbuf44)) > 0);
-        CHECK(count_substr_test(pbuf44, "CALL") == 1);
-        /* Restore state writability; restart 10 s later must recover backoff
-           from pending into state and make no immediate curl call. */
-        CHECK(rmdir(state44) == 0);
-        CHECK(write_text_file(faillog44, "") == 0);
-        pid_t pid44b = spawn_capture_argv(argv44, out, err);
-        CHECK(pid44b > 0);
-        CHECK(wait_file_contains(err, "daemon started", 4000));
-        usleep(1200000);
-        CHECK(pid_is_alive(pid44b) == 1);
-        CHECK(file_size_test(faillog44) == 0);
-        storage_state_t st44;
-        CHECK(storage_state_load(abs44, &st44) == STORAGE_OK);
-        CHECK(strcmp(st44.pending_report_date, "2026-12-22") == 0);
-        CHECK(st44.report_fail_count == 1);
-        CHECK(st44.report_last_attempt_epoch >= base44 &&
-              st44.report_last_attempt_epoch <= base44 + 5);
-        CHECK(file_exists_test(pend44) == 0);
-        CHECK(kill(pid44b, SIGTERM) == 0);
-        CHECK(wait_child_exit(pid44b, 5000, &code, &sig));
-        CHECK(code == 0 && sig == 0);
-        /* After 300 s it may retry (attempt 2), then attempt 3, then cap. */
-        for (int a = 2; a <= 3; a++) {
-            int64_t at = base44 + (int64_t)(a - 1) * 300;
-            snprintf(t44str, sizeof(t44str), "%lld", (long long)at);
-            setenv("MTRTOOL_TEST_NOW_EPOCH", t44str, 1);
-            CHECK(write_text_file(faillog44, "") == 0);
-            pid_t pidA = spawn_capture_argv(argv44, out, err);
-            CHECK(pidA > 0);
-            CHECK(wait_file_contains(err, "daily report send failed", 8000));
-            CHECK(read_text_file_test(faillog44, pbuf44, sizeof(pbuf44)) > 0);
-            CHECK(count_substr_test(pbuf44, "CALL") == 1);
-            CHECK(storage_state_load(abs44, &st44) == STORAGE_OK);
-            CHECK(strcmp(st44.pending_report_date, "2026-12-22") == 0);
-            CHECK(st44.report_fail_count == a);
-            CHECK(st44.report_last_attempt_epoch >= at &&
-                  st44.report_last_attempt_epoch <= at + 10);
-            CHECK(kill(pidA, SIGTERM) == 0);
-            CHECK(wait_child_exit(pidA, 5000, &code, &sig));
-            CHECK(code == 0 && sig == 0);
-        }
-        int64_t atCap = base44 + 900;
-        snprintf(t44str, sizeof(t44str), "%lld", (long long)atCap);
-        setenv("MTRTOOL_TEST_NOW_EPOCH", t44str, 1);
-        CHECK(write_text_file(faillog44, "") == 0);
-        pid_t pidCap = spawn_capture_argv(argv44, out, err);
-        CHECK(pidCap > 0);
-        CHECK(wait_file_contains(err, "daemon started", 4000));
-        usleep(1200000);
-        CHECK(pid_is_alive(pidCap) == 1);
-        CHECK(file_size_test(faillog44) == 0);
-        CHECK(storage_state_load(abs44, &st44) == STORAGE_OK);
-        CHECK(st44.report_fail_count == 3);
-        CHECK(st44.report_last_attempt_epoch >= base44 + 600 &&
-              st44.report_last_attempt_epoch <= base44 + 610);
-        CHECK(kill(pidCap, SIGTERM) == 0);
-        CHECK(wait_child_exit(pidCap, 5000, &code, &sig));
-        CHECK(code == 0 && sig == 0);
+        CHECK(chmod(statedir49, 0755) == 0);
+        CHECK(read_text_file_test(rec49, rbuf49, sizeof(rbuf49)) > 0);
+        CHECK(strstr(rbuf49, "status=intent") != NULL);
+        storage_lock_t lk49;
+        storage_lock_init(&lk49);
+        CHECK(storage_report_lock_acquire(abs49, 0, &lk49) == STORAGE_OK);
+        storage_lock_release(&lk49);
         configure_fake_curl_env(script, log);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        unsetenv("FAKE_CURL_EXIT");
+        CHECK(write_text_file(log, "") == 0);
+        pid_t pid49b = spawn_capture_argv(argv49, out, err);
+        CHECK(pid49b > 0);
+        CHECK(wait_file_contains(err, "daemon started", 4000));
+        double w49 = test_mono_s();
+        while ((test_mono_s() - w49) < 5.0) {
+            if (read_text_file_test(err, errbuf, sizeof(errbuf)) > 0 &&
+                strstr(errbuf, "delivery is unconfirmed") != NULL) {
+                break;
+            }
+            usleep(50000);
+        }
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "delivery is unconfirmed") != NULL);
+        CHECK(strstr(errbuf, "report-state/2026-12-22") != NULL);
+        usleep(700000);
+        CHECK(pid_is_alive(pid49b) == 1);
+        CHECK(file_size_test(log) == 0);
+        CHECK(read_text_file_test(rec49, rbuf49, sizeof(rbuf49)) > 0);
+        CHECK(strstr(rbuf49, "status=intent") != NULL);
+        CHECK(kill(pid49b, SIGTERM) == 0);
+        CHECK(wait_child_exit(pid49b, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        unsetenv("MTRTOOL_TEST_NOW_EPOCH");
     }
 
     /* ---- 31. Startup event write failure must fail daemon startup with

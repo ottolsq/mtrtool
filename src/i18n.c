@@ -474,14 +474,20 @@ static const i18n_entry_t k_entries[] = {
      "mtrtool report: 送达/重试状态尚未持久化，正持有 report.lock 重试：%s\n",
      "mtrtool report: delivery/retry state not yet persisted; holding report.lock and retrying: %s\n"},
     {"report.err.pending_unconfirmed",
-     "mtrtool report: 报告 %s 的送达状态尚未确认（存在 report.pending 记录）；为防止重复发送已拒绝重发。请核实飞书后手动确认并移除 %s/report.pending。\n",
-     "mtrtool report: delivery for %s is unconfirmed (report.pending record present); refusing resend to avoid duplicates. Verify Feishu delivery, then manually confirm and remove %s/report.pending.\n"},
+     "mtrtool report: 报告 %s 的送达状态未确认（存在 report-state/%s 记录）；已拒绝重发。请核实飞书：若已送达，切勿删除该记录，保留记录或先在无并发发送时持久化该日期送达水位；若确认未送达，确保无并发发送后手动删除 %s/report-state/%s 以允许补发。\n",
+     "mtrtool report: delivery for %s is unconfirmed (report-state/%s record present); refusing resend. Verify Feishu: if delivered, do NOT delete the record—keep it, or only after ensuring no concurrent send persist that date's delivered watermark; if confirmed not delivered, ensure no concurrent send then manually remove %s/report-state/%s to allow a retry.\n"},
     {"report.err.pending_backoff",
-     "mtrtool report: 报告 %s 的上次失败尝试仍在退避或已达最大尝试次数；暂不发送。\n",
-     "mtrtool report: report for %s is still in failure retry backoff or at max attempts; refusing immediate resend.\n"},
+     "mtrtool report: 报告 %s 的上次失败尝试仍在 5 分钟退避内或已达每日 3 次上限（按报告日期独立计算）；暂不发送，请等待退避结束或次日再试。\n",
+     "mtrtool report: report for %s is still in the 5-minute failure retry backoff or at the daily 3-attempt limit (counted per report date); refusing immediate resend. Wait for backoff or the next day.\n"},
+    {"report.err.state_corrupt",
+     "mtrtool report: 报告 %s 的状态记录损坏或不可读（%s/report-state/%s）；已保守拒绝发送。请人工检查/修复该日期记录：若可能已送达切勿删除，先核实飞书并保留送达证据；仅确认未送达且无并发发送后才可清除损坏记录。\n",
+     "mtrtool report: report state record for %s is corrupt or unreadable (%s/report-state/%s); refusing to send conservatively. Manually inspect/repair that date record: if delivery may have happened do NOT delete it—verify Feishu and preserve delivery evidence; only clear the corrupt record after confirming not delivered with no concurrent send.\n"},
     {"daemon.report.pending_unconfirmed",
-     "mtrtool daemon: 每日报告 %s 送达状态未确认；已跳过重发，请核实飞书后手动确认并移除 %s/report.pending。\n",
-     "mtrtool daemon: daily report %s delivery is unconfirmed; skipping resend. Verify Feishu delivery, then manually confirm and remove %s/report.pending.\n"}
+     "mtrtool daemon: 每日报告 %s 送达状态未确认（存在 report-state/%s 记录）；已跳过重发。请核实飞书：若已送达，切勿删除该记录，保留记录或先在无并发发送时持久化送达水位；若确认未送达，确保无并发发送后手动删除 %s/report-state/%s 以允许补发。\n",
+     "mtrtool daemon: daily report %s delivery is unconfirmed (report-state/%s record present); skipping resend. Verify Feishu: if delivered, do NOT delete the record—keep it, or only after ensuring no concurrent send persist the delivered watermark; if confirmed not delivered, ensure no concurrent send then manually remove %s/report-state/%s to allow a retry.\n"},
+    {"daemon.report.state_corrupt",
+     "mtrtool daemon: 每日报告 %s 的状态记录损坏或不可读（%s/report-state/%s）；已保守跳过发送。请人工检查/修复该日期记录：若可能已送达切勿删除，先核实飞书并保留送达证据；仅确认未送达且无并发发送后才可清除损坏记录。\n",
+     "mtrtool daemon: daily report %s state record is corrupt or unreadable (%s/report-state/%s); skipping send conservatively. Manually inspect/repair that date record: if delivery may have happened do NOT delete it—verify Feishu and preserve delivery evidence; only clear the corrupt record after confirming not delivered with no concurrent send.\n"}
 };
 
 static i18n_lang_t g_lang = I18N_LANG_ZH;

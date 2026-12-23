@@ -1410,11 +1410,18 @@ int daemon_run(const config_t *cfg) {
         if (report_ctx.in_flight) {
             report_attempt_result_t rres;
             if (report_async_poll(cfg, lang, wall, &report_ctx, &rres)) {
-                if (rres.pending_unconfirmed || rres.pending_backoff) {
-                    stderr_fmt(lang, "daemon.report.pending_unconfirmed",
-                               rres.pending_date[0] ? rres.pending_date
-                                                    : rres.today_date,
-                               cfg->storage_dir);
+                if (rres.state_corrupt) {
+                    const char *sd = rres.pending_date[0]
+                                         ? rres.pending_date
+                                         : rres.today_date;
+                    stderr_fmt(lang, "daemon.report.state_corrupt", sd,
+                               cfg->storage_dir, sd);
+                } else if (rres.pending_unconfirmed) {
+                    const char *pd = rres.pending_date[0]
+                                         ? rres.pending_date
+                                         : rres.today_date;
+                    stderr_fmt(lang, "daemon.report.pending_unconfirmed", pd,
+                               pd, cfg->storage_dir, pd);
                 } else if (rres.already_sent) {
                     /* delivery proof reconciled; no log/send */
                 } else if (rres.sent) {

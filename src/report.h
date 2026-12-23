@@ -95,8 +95,9 @@ typedef struct {
     int in_flight;        /* async Feishu send started; poll/report lock held */
     int state_save_failed;/* delivered but state persistence failed */
     int already_sent;     /* this local date already has delivery proof */
-    int pending_unconfirmed; /* durable pending attempt/delivery blocks resend */
-    int pending_backoff;  /* pending failed attempt enforces backoff/max cap */
+    int pending_unconfirmed; /* durable unknown/intent date record blocks resend */
+    int pending_backoff;  /* failed date record enforces backoff/max cap */
+    int state_corrupt;    /* strict date-record store is corrupt/unreadable */
     char pending_date[16];
     int64_t now_epoch;
     int64_t window_start;
@@ -124,9 +125,13 @@ typedef struct {
     int lock_holder_pid; /* prep child kept alive until parent releases lock */
     int lock_holder_fd;  /* control pipe write end: close to release holder */
     int64_t next_begin_epoch; /* cheap backoff after lock busy/error */
-    int64_t pending_unconfirmed_until; /* cheap suppression after pending block */
+    int64_t pending_unconfirmed_until; /* cheap suppression after record block */
     int attempt_num;
     int64_t attempt_ts;
+    uint64_t attempt_token;
+    int prev_attempt;
+    int64_t prev_started_ts;
+    int64_t prev_updated_ts;
     storage_lock_t lock;
     storage_state_t state;
     int state_dirty;

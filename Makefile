@@ -1,5 +1,5 @@
 CC ?= gcc
-CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc -ffunction-sections -fdata-sections
+CFLAGS = -std=c11 -Os -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc -ffunction-sections -fdata-sections
 LDFLAGS = -Wl,--gc-sections
 LDLIBS = -lncursesw -lcrypto -lm
 
