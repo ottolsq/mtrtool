@@ -1,0 +1,537 @@
+# mtrtool implementation notes
+
+This document records implementation details that used to live in the READMEs, as merged in v0.4a
+(`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5). Design documents remain
+[`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
+Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
+test-only environment are in [`testing.md`](testing.md).
+
+## 1. Modules and CLI
+
+Source modules (`src/`):
+
+- `main.c` — CLI parsing and subcommand dispatch.
+- `config.c/.h` — INI parser, defaults, validation, environment overrides.
+- `i18n.c/.h` — zh/en string table (`i18n_set_lang`, `i18n_get`); unknown keys return the key.
+- `util.c/.h` — UTF-8 display width/truncation (`wcwidth`, CJK = 2, safe on invalid bytes), byte/rate/ms formatting.
+- `charts.c/.h` — 2×4-dot Braille canvas and line-chart renderer.
+- `metrics.h/.c` — snapshot structures, per-collector update masks, ring buffers/windows, history sizing.
+- `collectors.c/.h` — direct `/proc`, `/sys`, `statvfs`, cgroup v2 collectors, async GPU and mount helper children.
+- `alerts.c/.h` — pure alert state machine plus the `watch`/daemon alert loop.
+- `feishu.c/.h` — payload construction, HMAC signing, webhook validation, `curl` execution and redaction.
+- `storage.c/.h`, `history.c/.h` — history files, meta, events, state, locks, retention, range reads, aggregation.
+- `daemon.c/.h` — v0.4a daemon (`daemon`/`watch`), event loop, history tick, report scheduling.
+- `report.c` — daily report generation, per-date state machine, archive/receipt/reconciliation, manual `report` CLI.
+- `ui.c/.h` — ncursesw TUI.
+
+CLI:
+
+```text
+mtrtool [--config <path>] [--lang zh|en] [--help|-h] [--version]
+mtrtool tui (default)
+mtrtool daemon [--config <path>] [--lang zh|en]        # watch is the compatibility alias
+mtrtool export --range 1h|24h|7d [--from ...] [--to ...] --type host|disk|mount|service
+               [--name <dev|mount_key|hash|cgroup_path>] --out <file.csv>
+mtrtool report [--config <path>] [--lang zh|en] [--send]
+mtrtool test-feishu [--config <path>] [--lang zh|en]
+```
+
+- `--version` prints `mtrtool 0.4.0`; help/version need no TTY and exit 0.
+- An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
+  text, export errors, and `test-feishu` output.
+- Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
+  success and 1 on failure; `daemon`/`watch` exit 1 on setup/storage/lock/collector-init failures, failure to write the
+  startup event, or inability to persist durable report state during bounded shutdown retries (localized
+  `report.err.cancel_state`), and 0 after a normal signal stop; `export` exits 0 success, 1 runtime error/no data, 2
+  usage error; `report` exits 0 on success and 1 on error/no data.
+
+## 2. Configuration and environment
+
+- Default user path `~/.config/mtrtool/config.ini`, overridable with `--config <path>`; the systemd service uses
+  `/etc/mtrtool/config.ini`. Precedence: command line > environment > config file > built-in defaults.
+- A missing default config file falls back to built-in defaults (environment overrides still apply); an explicit
+  `--config` path that is missing or invalid reports an error and exits non-zero.
+- Parser: `[section]`, `key = value`, whole-line and safe trailing `#`/`;` comments, whitespace trimming, matching
+  single/double quotes, line-numbered errors, warnings for unknown keys/sections and for a config file with a non-empty
+  webhook/secret readable by group/others (permissions are never changed automatically).
+- `MTRTOOL_FEISHU_WEBHOOK`, `MTRTOOL_FEISHU_SECRET`, and `MTRTOOL_STORAGE_DIR` (non-empty values) override config
+  values with the same validation and apply even when the default config file is absent.
+
+Defaults and validation:
+
+| Section / key | Default | Validation / notes |
+|---|---|---|
+| `[general] language` | `zh` | `zh` or `en` |
+| `[sampling] interval_seconds` | `1` | positive integer |
+| `[sampling] history_seconds` | `900` | positive integer; points/series and max chart window |
+| `[sampling] disk_usage_seconds` | `5` | positive integer |
+| `[sampling] services_seconds` | `2` | positive integer |
+| `[network] public_interfaces` | `eth0` | comma-separated interface names |
+| `[network] internal_interfaces` | `tailscale0` | comma-separated interface names |
+| `[storage] enabled` | `true` | boolean; `false` = collect+alert only, no dirs/locks/events/history/report |
+| `[storage] dir` | `/var/lib/mtrtool` | non-empty absolute path; `MTRTOOL_STORAGE_DIR` overrides |
+| `[storage] raw_interval_seconds` | `5` | integer 1–300 |
+| `[storage] raw_retention_days` | `7` | integer 1–3650 |
+| `[storage] event_retention_days` | `30` | integer 1–3650 |
+| `[storage] report_retention_days` | `30` | integer 1–3650 |
+| `[report] enabled` | `true` | boolean |
+| `[report] daily_time` | `10:00` | strict local `HH:MM` 00:00–23:59 |
+| `[ui] default_range` | `1h` | `1h`/`24h`/`7d`; reserved for v0.4b TUI |
+| `[alerts] enabled` | `false` | boolean |
+| `[alerts.feishu] webhook` | empty | http/https URL; validated when used |
+| `[alerts.feishu] secret` | empty | optional HMAC secret |
+| `[alerts.feishu] timeout_seconds` | `5` | positive integer |
+
+Rule defaults (`[rules.*]`; config order `cpu`, `memory`, `swap`, `disk`, `io_busy`, `await`; keys `enabled`,
+`warn`, `crit`, `for_seconds`, `cooldown_seconds`; validation `warn >= 0`, `warn < crit`, `for_seconds > 0`,
+`cooldown_seconds > 0`):
+
+| Rule | enabled | warn | crit | for_seconds | cooldown_seconds |
+|---|---|---|---|---|---|
+| `cpu` | true | 85 | 95 | 60 | 900 |
+| `memory` | true | 85 | 92 | 30 | 900 |
+| `swap` | true | 80 | 90 | 60 | 900 |
+| `disk` | true | 85 | 90 | 60 | 900 |
+| `io_busy` | true | 85 | 95 | 60 | 900 |
+| `await` | true | 100 | 500 | 60 | 900 |
+
+New v0.4a validation details are localized for `--lang zh|en` with `path:line` context. Numeric parsing/formatting of
+config and machine output (including `/proc/loadavg` and `/proc/uptime`) follows the C locale (`.` decimal separator),
+so comma-decimal locales cannot break config loading, load averages, JSONL or CSV. Because `storage.enabled=true` and
+`dir=/var/lib/mtrtool` are defaults, `daemon`/`watch` without a writable directory exits 1 with a localized error; tests
+and one-off runs should set a temp `[storage] dir` or `enabled=false`.
+
+### Environment variables and test hooks
+
+Production overrides (non-empty values only):
+
+- `MTRTOOL_FEISHU_WEBHOOK`, `MTRTOOL_FEISHU_SECRET` — override `[alerts.feishu] webhook`/`secret`.
+- `MTRTOOL_STORAGE_DIR` — overrides `[storage] dir` with the same absolute-path validation.
+
+Test/compatibility only — **never set these in production**:
+
+- `MTRTOOL_CURL_PATH` — alternate curl executable (default `/usr/bin/curl`; tests point to a fake script).
+- Clock/scheduling injection: `MTRTOOL_TEST_NOW_EPOCH` (wall-clock base advancing with the monotonic clock for
+  daemon/export/report), `MTRTOOL_TEST_REPORT_PREP_DELAY_MS` (slow async report preparation),
+  `MTRTOOL_TEST_STATE_LOAD_DELAY_MS`, `MTRTOOL_TEST_STATE_LOAD_BARRIER`, `MTRTOOL_TEST_RECEIPT_DELAY_MS`,
+  `MTRTOOL_TEST_RECEIPT_BARRIER`, `MTRTOOL_TEST_PREP_INTENT_BARRIER`.
+- Fault/barrier hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`,
+  `MTRTOOL_TEST_APPEND_DIR_BARRIER`, `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`,
+  `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`, `MTRTOOL_TEST_FINALIZE_BARRIER`, `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`,
+  `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
+  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`.
+- Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
+  `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
+  `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
+
+## 3. Collectors, metrics, and TUI
+
+Formulas and design rationale are in [`architecture.md`](architecture.md) §6–7; implementation specifics:
+
+- All rates use the real monotonic interval `Δt`; counter rollback (`Δ < 0`) discards the sample and rebuilds the
+  baseline; unavailable values render `--`. CPU uses the first `/proc/stat` line (`busy = total - idle - iowait`).
+  Memory uses `MemTotal - MemAvailable`; Swap uses `SwapTotal - SwapFree`. Network TX scans all of `/proc/net/dev` for
+  configured comma-separated interface lists (summing them, ignoring `lo`; missing interfaces show `--`).
+- GPU exists only when NVIDIA (`/dev/nvidia*` + executable `nvidia-smi`) or AMD sysfs is detected. NVIDIA queries are
+  async across event-loop turns: nonblocking pipe setup, bounded reads per poll (8×1024 bytes then yield),
+  `waitpid(WNOHANG)`, 500 ms timeout, `SIGKILL` + deferred reap, 50 ms poll wake, first CSV line retained, multi-GPU
+  drain, per-field `[N/A]`, independent used/total formatting; paused completions keep their completion timestamp; no
+  GPU means zero subprocesses and a localized notice.
+- Disk usage probes run as per-mount helper child processes:
+  `fork`/`exec <exe> --mount-probe-helper <path> <fstype> <device>`, at most one in-flight helper per mount in a
+  bounded slot table (128 slots, scanning beyond the 16-mount display cap, alias dedup by `st_dev`). The helper opens
+  the mount path once and derives identity/capacity/fstype via
+  `fstat`/`fstatvfs`/`fstatfs` (with `O_PATH` fallback), rejecting a resolved filesystem magic that does not match the
+  recorded fstype (for example NFS/FUSE overmounted behind a stale ext4 record) as stale/unavailable. Local-fs
+  allowlist: ext2/3/4, xfs, btrfs, vfat/fat/msdos, exfat, ntfs/ntfs3, f2fs, jfs, reiserfs/4, nilfs2, minix, ufs,
+  hfs/hfsplus, iso9660, udf, squashfs, erofs, zfs. Reads are bounded/NUL-terminated by read length; timeout/cancel sends
+  `SIGKILL` and reaps with `waitpid(WNOHANG)` without joining, so a helper stuck in uninterruptible wait cannot block
+  the TUI/shell exit. Healthy mounts publish independently; failed/timed-out/rejected mounts become `-- [stale]` with
+  NaN fields; device/fstype changes invalidate cached values. `getline` reads full records, full unescaped paths live in
+  `mount_key` (display label truncated independently), and paths overflowing `PATH_MAX` are skipped before probing.
+- Disk IO reads `/proc/diskstats` for whole physical disks only: partitions excluded via sysfs `partition` + name rules;
+  virtual/stacked devices excluded (`loop`, `ram`, `sr`, `zram`, `fd`, `dm-*`, `md*`, `nbd`, `rbd`, `drbd`, `bcache`,
+  `mtdblock`, `zd*`) plus sysfs topology checks (`device` link, no path under `/virtual/`, non-empty `slaves/`).
+  Metrics: read/write KB/s, await ms, svctm ms, busy %; baselines use the monotonic timestamp at the diskstats read
+  (injectable clock in tests); busy% clamped 0–100. All physical disks (up to 256 baselines) feed overview aggregates;
+  Disk Details shows up to 16; overview IO Busy is the max per-disk busy%. Zero denominators render `--`.
+- Services read cgroup v2 (`/sys/fs/cgroup`) active cgroups (`pids.current > 0`): systemd system/user `.service` units,
+  `.scope` units, and Docker scopes (`docker-<id>.scope` → `docker:<12-char-id>`); `.slice`, `init.scope`, non-service
+  and plain non-unit dirs are excluded. Columns: Tasks, %CPU (`Δusage_usec`), Memory (`memory.current`), Input/s and
+  Output/s (`Δio.stat rbytes`/`wbytes`). Uses dirfd `openat`/`fdopendir`, same-fd `fstat` identity, rolling full-path
+  hash, path-identity hash table with free list and dev/inode recreation validation. Candidates use bounded streaming
+  top-K min-heaps (K=512) per CPU/Memory/IO key, unioned/deduplicated by cgroup identity (`path_hash`/`dev`/`ino`) into
+  a bounded snapshot (3×K=1536) sorted with qsort; same display names in different slices stay distinct, and services
+  beyond position 512 still enter for `m`/`i`. `io.stat` is streamed with `getline`; missing/malformed resets baselines;
+  readable empty `io.stat` is zero traffic after baseline.
+- Metric data: snapshot with per-group update masks and timestamps; per-disk IO records; disk usage keeps a full-length
+  `mount_key` identity; service records; fixed ring buffers; `metrics_store_t` sizes capacity from the minimum positive
+  collector period so a fast=10 s configuration still keeps full 15-minute GPU/disk-usage windows. Groups append only
+  at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
+  `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
+  independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
+- TUI (three pages: `1` Overview, `2` Services, `3` Disk Details) renders Braille charts with current value and
+  Y-axis min/max, gap intervals, and dashed reference lines that color only breaching cells. Keys: `1/2/3`, `←/→`
+  (60s/5min/15min clamped to `history_seconds`), `↑/↓`, `l`, `p`, `r`, `c/m/i`, `?`, `q`; help overlay is scrollable.
+  Before curses it falls back to a UTF-8 locale (`C.UTF-8`/`C.utf8`/`en_US.UTF-8`) and rejects non-UTF-8 with a
+  localized error; `newterm()` handles missing terminfo. It enters the alternate screen, handles `KEY_RESIZE`, restores
+  the terminal/cursor on `q`/`SIGINT`/`SIGTERM`, and rejects non-TTY or `TERM=dumb` with a localized error.
+- The TUI is read-only and the 5-page redesign plus 1h/24h/7d historical views are v0.4b (not implemented).
+
+## 4. Alerts and Feishu delivery
+
+- `alerts_init_rule`/`alerts_evaluate` implement the pure state machine. Disabled rule: no events, state reset to OK.
+  Non-finite/NaN/Inf value: state unchanged, no event (unavailable data never recovers). OK: `value >= warn` →
+  PENDING (`pending_since = now`, provisional WARN/CRIT, duration 0). PENDING: `value < warn` → OK quietly;
+  `now - pending_since >= for_seconds` (exact boundary supported) → FIRING(WARN/CRIT) with
+  `firing_since = last_sent_time = now`, `last_sent_level`, duration and threshold. FIRING(WARN): `value <= warn` → OK +
+  RECOVERED (threshold warn); `value >= crit` → FIRING(CRIT) + ESCALATED (threshold crit, bypasses cooldown); same
+  level re-notifies FIRING only after `cooldown_seconds`. FIRING(CRIT): `value <= warn` → RECOVERED; `value <= crit`
+  → downgrade to FIRING(WARN) (notify FIRING only if cooldown elapsed); otherwise re-notify after cooldown. Returned
+  events fill type, level, value, threshold, duration_seconds and rule_index. Timestamps start at 0 with monotonic
+  `now`, so the first firing is not suppressed by cooldown.
+- daemon rule values: `cpu`→`cpu_util_pct`, `memory`→`mem_util_pct`, `swap`→`swap_util_pct`, `disk`→max `use_pct` of
+  non-stale finite mounts, `io_busy`→`io_busy_pct`, `await`→max finite per-disk `await_ms` falling back to
+  `io_await_ms`; rules are evaluated only when their collector group updated in that sample and the value is finite.
+  Events write `alert_triggered`/`alert_escalated`/`alert_recovered`; notes are `触发 (FIRING)`/`升级 (ESCALATED)`/
+  `恢复 (RECOVERED)` (English: `FIRING`/`ESCALATED`/`RECOVERED`).
+- `[alerts] enabled=false` gates rule evaluation, alert sending/polling, pending-alert dispatch and all alert event
+  types; the daemon still collects, persists history and schedules the daily report. When enabled, delivery is a single
+  in-flight async curl with at most one latest-pending alert queued (bounded; newer replaces older). Success logs and
+  writes `alert_sent`; failure logs a short redacted stderr line and writes `alert_send_failed` (never the full
+  webhook/secret). Missing/invalid webhook is not a startup precondition: it warns and records send failures.
+- Feishu payload/signing (`src/feishu.c/.h`): `feishu_sign` computes
+  `Base64(HMAC-SHA256(key=secret, msg=timestamp + "\n" + secret))` via libcrypto EVP (NUL-terminated; errors on
+  empty/NULL args or undersized buffer). Payload is
+  `{"msg_type":"text","content":{"text":"<escaped>"}}` with JSON escaping (`\u00XX` for control chars), UTF-8 preserved,
+  hostname, localized rule name/level, event/note, value, threshold, duration, readable time and epoch timestamp. With
+  a secret, top-level `timestamp` (Unix seconds) and `sign` are added; without a secret neither appears. Helper builders
+  cover explicit timestamps and the localized test payload.
+- Webhook validation accepts only `http`/`https`, no whitespace/control chars, and an authority with hostname, dotted
+  IPv4 or bracketed IPv6 literal plus optional port 1–65535 (rejects empty host, invalid labels/chars, userinfo `@`,
+  bad IPv6/brackets/ports) with localized errors in daemon alerts, `report --send`, and `test-feishu`. Delivery
+  `fork`/`exec`s curl (`/usr/bin/curl`, test override `MTRTOOL_CURL_PATH`) with
+  `--silent --show-error --max-time <timeout> -X POST -H 'Content-Type: application/json' --data-binary @- <webhook>`
+  and JSON on stdin. stdout (response
+  body) and stderr (diagnostics) use separate nonblocking pipes, drained boundedly on every poll and after exit; success
+  uses stdout only while stderr is only for redacted failure diagnostics. Child fds/signals are reset before exec.
+- Success requires curl exit 0 **and** a complete valid UTF-8 JSON object on stdout whose **top-level** `code` or
+  `StatusCode` member is numeric `0`. Rejected: strings (`"0"`), nested values (`{"data":{"code":0}}`), malformed JSON,
+  invalid UTF-8/unpaired `\u` surrogates, trailing garbage, empty stdout (even if stderr has JSON), stdout larger than
+  the 4095-byte capture cap (truncated), and stdout containing an embedded NUL. Timeout sends `SIGKILL` after
+  `timeout_seconds + 0.5 s` grace and reaps boundedly. Failure diagnostics use bounded snippets scrubbed of the full
+  webhook/secret (`[redacted]`); full webhooks are never printed. `feishu_send_test` is synchronous: localized success
+  on stdout/0, or localized redacted error (`error.runtime`) and exit 1.
+
+## 5. Storage layout and binary format
+
+All files live under `[storage] dir` (default `/var/lib/mtrtool`; `MTRTOOL_STORAGE_DIR` overrides). Directories are
+created on demand with mode `0700`, files with `0600`:
+
+```text
+/var/lib/mtrtool/
+├── lock                          # flock(LOCK_EX|LOCK_NB) single-instance daemon lock
+├── report.lock                   # flock shared by daemon and manual `report --send`
+├── report.receipt                # durable last-delivered report receipt (reconciliation proof)
+├── report-state/                 # per-report-date durable records (never cross-day overwritten)
+│   └── YYYY-MM-DD                # version=1: date, status, attempt, started_ts, updated_ts, token, prev_*
+├── state                         # legacy key=value watermark/cache, backfilled from date records
+├── history/
+│   ├── host-YYYYMMDD.bin         # host metrics, one record per raw_interval_seconds
+│   ├── disk-<dev>-YYYYMMDD.bin   # per physical disk IO
+│   ├── mount-<hash>-YYYYMMDD.bin # per mount usage
+│   └── svc-<hash>-YYYYMMDD.bin   # per active cgroup service
+├── meta/
+│   ├── mounts.tsv                # hash <TAB> mount_key <TAB> mount label <TAB> device <TAB> fstype
+│   └── services.tsv              # hash <TAB> cgroup relative path <TAB> display name
+├── events/events-YYYYMMDD.log    # JSONL event log (30-day default retention)
+└── reports/report-YYYYMMDD-HHMM.txt  # plain-text daily report archive (30-day default retention)
+```
+
+- Every binary file starts with a 20-byte little-endian header: 8-byte magic (`MTRHOST1`, `MTRDISK1`, `MTRMNT01`,
+  `MTRSVC01`), `u32 version=1`, `u32 record_size`, `u32 reserved=0`. Records are explicit little-endian fixed-size
+  buffers (no C struct padding/alignment reliance); IEEE-754 doubles are little-endian and unavailable values are
+  encoded/decoded as `NAN` (`--` in text/CSV).
+- Record layouts: **host 144 B** = `i64 epoch` + 17 doubles (`cpu_pct`, `mem_used_mb`, `mem_total_mb`, `mem_util_pct`,
+  `swap_used_mb`, `swap_total_mb`, `swap_util_pct`, `net_public_tx_mbps`, `net_internal_tx_mbps`, `disk_read_kbps`,
+  `disk_write_kbps`, `io_await_ms`, `io_svctm_ms`, `io_busy_pct`, `load1`, `load5`, `load15`); **disk 48 B** = epoch +
+  5 doubles (`read_kbps`, `write_kbps`, `await_ms`, `svctm_ms`, `busy_pct`); **mount 44 B** = epoch + 4 doubles
+  (`used_bytes`, `total_bytes`, `avail_bytes`, `use_pct`) + `u32 flags` (bit 0 = stale; stale records carry NAN numeric
+  fields and stay in the timeline); **service 44 B** = epoch + `u32 tasks` + 4 doubles (`cpu_pct`, `memory_bytes`,
+  `input_bps`, `output_bps`). Load averages are captured from `/proc/loadavg` in the fast snapshot with that sample's
+  publication wall epoch and reused on history retries/misaligned raw ticks (not re-read at write time).
+- Only raw samples are persisted; aggregated results/other granularities are never written. Each sample carries a real
+  wall-clock epoch captured at collector publication (`fast_wall_epoch` for host/disk, mount completion `wall_epoch`,
+  service `wall_epoch`), independent of write-loop time or wall-clock jumps; injected test clocks use the same mapping.
+  Host/disk write only when the fast collector publishes a new sample (`snap->fast_timestamp` advances); mounts write
+  with each mount's own completion timestamp; services write one record per new services sample (`sample_time`). If
+  `raw_interval_seconds` is shorter than a sampling interval, stale values are not duplicated; cross-midnight records
+  roll by the real sample timestamp. Host/disk/mount/service series track their own last successfully appended sample
+  timestamp so a partial failure never duplicates already-written series on retry while the failed series retries and
+  retains the `sampling_gap` baseline. All active services (not just the TUI top-K union) and all active physical disks
+  (up to 256 baselines, independent of the 16-disk detail cap) are persisted; full paths (up to 4096 bytes) are used in
+  meta and identity hashes.
+- Storage size estimate at 5 s: host ≈ 2,488,340 B/day (≈ 2.37 MiB), each disk ≈ 829,460 B/day (≈ 0.79 MiB), each mount
+  ≈ 760,340 B/day (≈ 0.73 MiB), each active service ≈ 760,340 B/day (≈ 0.73 MiB).
+- Files roll over by **local date** (`YYYYMMDD` from the record epoch via `localtime_r`). Writes use `O_APPEND`/
+  `O_CREAT`, write the header first for a new date file, write each record with one `write()` (no per-record fsync; OS
+  page cache). Before appending, the writer takes `flock(LOCK_EX)` on the history file, validates the header, and
+  `ftruncate()`s a partial trailing record back to the last complete boundary (a file shorter than its header is
+  corrupt and never overwritten). Event appends and report archive writes call `fsync()`. Reads ignore a trailing
+  incomplete record and skip files with wrong magic/version/record_size (counted as corrupt/skipped); missing files mean
+  no data. Out-of-order epochs (wall-clock rollback) append to their own local-date file and never overwrite bytes; reads
+  filter/aggregate by epoch.
+- Mount/service hashes use stable **FNV-1a 64-bit** (offset basis 14695981039346656037, prime 1099511628211), formatted
+  as 16 lowercase hex chars. Mount hash input is the full unescaped `mount_key`; service hash input is the cgroup v2
+  path relative to the cgroup root (e.g. `system.slice/foo.service`), never a truncated buffer. Meta TSV fields escape
+  `\\`, `\t`, `\n`, `\r`; upserts deduplicate by hash and update atomically (temp file + rename). Service meta upserts
+  stream `services.tsv` in two bounded-memory passes with a hash index for only submitted rows, rewriting only when a
+  row is new/changed; unchanged ticks do not rewrite, and the daemon submits only new/changed identities from a bounded
+  cache. Series enumeration uses a compact open-addressing hash set sized by distinct names; report service enumeration
+  streams directly into a bounded top-5 + total count without copying all service hashes. `storage_state_load()` checks
+  persisted `last_report_date`/`pending_report_date` as real calendar dates; invalid/corrupt watermarks are treated as
+  unsent so reconciliation can repair them. The daemon prunes its per-service timestamp map to the active set each
+  services tick and compacts meta cache slots on disappearance while preserving probe chains.
+- Path safety: subdirectories (`history/`, `meta/`, `events/`, `reports/`) must be real directories; creation/
+  validation uses `lstat`/`openat(O_NOFOLLOW|O_DIRECTORY)`/`fstat` and rejects symlinks. Cleanup enumerates opened
+  directory fds with `fdopendir()` and deletes only with `unlinkat()` relative to the validated dirfd; the validated
+  `meta/` dirfd stays open across reference scanning and atomic metadata replacement so swapping `meta/` for a symlink
+  mid-cleanup cannot write outside the storage root. All append/read paths use validated dirfds and regular-file checks:
+  history/event appends open with `openat(O_NOFOLLOW|O_DIRECTORY)` then `openat(O_NOFOLLOW|O_NONBLOCK)`, verify regular
+  file via `fstat`, then `flock(LOCK_EX)`/repair/write on that fd; flock failure aborts before tail inspection/repair.
+  State/history/events/meta reads open with `O_NOFOLLOW|O_NONBLOCK` and require a regular file before reading, rejecting
+  FIFOs/symlinks without blocking. State/meta/archive/receipt updates use exclusive dirfd temp names
+  (`openat(O_CREAT|O_EXCL|O_NOFOLLOW, 0600)`; collision retries a new unique name), `fsync`, `renameat`, and directory
+  fsync, replacing a final symlink entry without following its target. The storage root is normalized and walked
+  component-by-component from `/` with `openat(O_DIRECTORY|O_NOFOLLOW)`; `mkdirat` runs on the validated parent dirfd.
+  Lock acquisition registers the validated root dirfd + dev/ino in an active-root binding tied to lock lifetime
+  (refcounted across locks, never evicted); later root opens revalidate the no-symlink walk and dev/ino identity and use
+  a dup of the pinned fd (fork children revalidate/compare identity). Replacing an ancestor with a symlink or another
+  real directory makes storage operations fail with I/O errors rather than redirecting; startup through a symlinked
+  ancestor fails without touching the target. Lock files (`lock`, `report.lock`) are opened relative to the validated
+  root with `O_NOFOLLOW`, must be regular files without hard-link aliases before PID truncation/write.
+- Event JSONL lines: `{"ts":<epoch integer>,"time":"<local ISO-8601 with numeric offset, e.g. 2026-12-22T12:00:00+08:00>","type":"...","level":"info|warn|error","message":"..."}`
+  plus optional `rule`,
+  `alert_level`, `value`, `threshold`, `duration_seconds`, `gap_seconds`, `delta_seconds`, `reason`, `report_date`,
+  and cleanup counts. Types include `daemon_start`, `daemon_stop`, `alert_triggered`, `alert_escalated`,
+  `alert_recovered`, `alert_sent`, `alert_send_failed`, `report_sent`, `report_failed`, `report_skipped`,
+  `sampling_gap`, `clock_jump`, `storage_error`, `cleanup`. `report_sent` carries explicit `report_date` (report local
+  date) while `ts`/`time` are delivery completion time, so a report started before midnight stays reconciled to its
+  starting date. Invalid UTF-8/truncated multibyte strings are replaced with U+FFFD. Event log appends serialize on
+  `flock(LOCK_EX)`, repair a partial trailing line to the last newline before appending, flush/fsync, and readers skip
+  an unterminated trailing fragment. `report_sent` reconciliation requires a complete top-level JSON object with strict
+  token/value parsing (no trailing garbage or duplicate required keys), string `type`/`time`/`level`/`message`,
+  non-negative integer `ts`, and a calendar-valid `report_date` when present; malformed, embedded-NUL, wrong-type or
+  invalid-date lines are rejected. Readers validate the full `getline()` `nread` byte count before callbacks; lines
+  containing embedded NUL bytes or raw trailing garbage are skipped. Reconciliation continues reading later date files
+  after an unreadable one and returns an incomplete scan explicitly; newer complete proof is still used, a
+  `storage_error` is recorded, and with no proof an incomplete scan conservatively withholds sending (300 s cooldown).
+- Retention compares local calendar dates with the current wall-clock local date: cleanup strictly matches
+  `host-YYYYMMDD.bin`, `disk-<valid-dev>-YYYYMMDD.bin`, `mount-<hash16>-YYYYMMDD.bin`, `svc-<hash16>-YYYYMMDD.bin`,
+  `events-YYYYMMDD.log`, and `report-YYYYMMDD-HHMM.txt` (valid HH/MM) and ignores unrelated dated files. A matched file
+  is deleted when `(today - file_date) > retention_days` and kept when `<= retention_days` (N=7 keeps a 7-day-old file
+  and deletes an 8-day-old one; future-dated files are kept). Defaults: raw history 7 days, events 30 days, reports 30
+  days; configurable 1–3650. Cleanup runs at daemon startup and hourly and writes counts to a `cleanup` event. Meta
+  pruning removes entries no longer referenced by any remaining history file and is skipped with an error if the
+  history reference scan is incomplete or `meta/` is not a real directory. `storage_list_series` enumerates distinct
+  names via compact open-addressing set before sorting.
+- Locks: `<dir>/lock` is opened `O_RDWR|O_CREAT|O_CLOEXEC` (0600) and held with `flock(LOCK_EX|LOCK_NB)` for the
+  daemon lifetime; a second daemon prints a localized lock-held error and exits 1; the lock file is not unlinked on
+  release. `<dir>/report.lock` serializes daemon and `mtrtool report --send`: the async preparation worker opens/writes
+  PID `report.lock` and transfers the locked fd (same open file description) to the daemon main process via
+  `SCM_RIGHTS`, then drops its own copy so the main process alone owns the lock until durable delivery proof/retry
+  state is persisted and shutdown releases it; report helpers ignore terminal signals and are parent-supervised. State
+  is re-read under the lock. `storage.enabled=false` creates no directories/locks/events.
+
+## 6. Daemon behavior and events
+
+- Syntax: `mtrtool daemon [--config <path>] [--lang zh|en]`; `mtrtool watch` runs the same loop (compatibility alias).
+  No TTY/curses required. `SIGINT`/`SIGTERM`/`SIGHUP` stop gracefully (cancel/SIGKILL/reap in-flight curl and collector
+  helpers, write `daemon_stop`, release lock, exit 0); `SIGPIPE` is ignored.
+- Startup: load config → if `storage.enabled`, ensure directories exist/writable (failure: localized error, exit 1) and
+  acquire `flock(LOCK_EX|LOCK_NB)` (held: localized error, exit 1) → create collectors and alert rule states → write
+  `daemon_start` synchronously (failure: localized error, release lock, exit 1) → event loop. Missing/invalid webhook or
+  all rules disabled are not startup preconditions (they warn/record send failures or run collection/history only).
+  Startup stderr line: `mtrtool daemon started: host=... rules=N storage=<dir|disabled> (...)`.
+- Event loop wakes at the earliest of collector due time, history write tick, report check, and at most 0.5 s; it polls
+  async GPU/mount-probe work and the shared single in-flight Feishu job (50 ms wake while async work is active).
+  History writes are scheduled on the **monotonic clock** every `raw_interval_seconds` (first write immediately after
+  the first collection). Only new samples append with their real sample timestamps; stale snapshots are not rewritten
+  when raw ticks are faster than sampling. Each tick writes one host record (including loads and NAN for unavailable
+  fields), every available disk record, every mount record (stale = NAN + stale flag), and every active service record,
+  and upserts mount/service meta. Disappearing mounts/services simply stop producing records; new ones appear in meta;
+  no backfill while the daemon is not running.
+- Runtime events (alert/report/storage/cleanup/clock/sampling) use a bounded in-memory queue (64 entries; oldest
+  dropped and counted when full) drained by a short-lived child worker, so an occupied event-log flock or EINTR retry
+  never blocks sampling or SIGTERM; shutdown attempts a bounded drain, kills/reaps a blocked worker, and records
+  dropped counts on stderr. Storage errors write `storage_error` events rate-limited to once per 60 s and the daemon
+  keeps running.
+- Sampling gap detection: if the monotonic interval since the last **successful healthy** history write/tick exceeds
+  `raw_interval_seconds * 2.5`, write `sampling_gap` with `gap_seconds`. A failed history write does not advance the
+  baseline, so the next successful write reports the full gap; ticks with no new sample due count as healthy. Clock
+  jump detection: wall-clock and monotonic deltas disagree by more than 5 s (or the local date goes backwards) →
+  `clock_jump` with `delta_seconds` when available; append-only per-date files avoid overwriting history.
+
+## 7. Daily report scheduling and report-state state machine
+
+- The daemon runs the daily report at local `daily_time` (default 10:00) once per local date, with catch-up on a
+  later same-day start. Manual `report --send` bypasses only the `daily_time` check, never delivery/unknown/failed
+  record state. `report.enabled=false` skips the daemon schedule; `storage.enabled=false` warns/skips (no 24 h data).
+- Authoritative durable state is **keyed by report date** in `<dir>/report-state/YYYY-MM-DD`. Canonical `version=1`
+  record fields: `date`, `status=intent|unknown|failed|delivered`, `attempt`, `started_ts`, `updated_ts`, `token`, and
+  `prev_attempt`/`prev_started_ts`/`prev_updated_ts` for restoring prior failed metadata on pre-send cancellation.
+  Every write is a full-byte temp-file write + file `fsync` + `renameat` + strict directory `fsync` (errors such as
+  `EINVAL`/`EROFS`/`EBADF` are never ignored); a failed write refuses to start curl and records an error. Parsing is
+  strict: exact canonical field order, no duplicate/unknown fields, final newline required, and truncated/trailing-
+  garbage/embedded-NUL records rejected and treated conservatively as corrupt/unreadable (daemon/manual send refused
+  with a localized manual-repair hint; never overwritten/deleted automatically).
+- Status semantics:
+  - **intent**: pre-send intent written after report archive and before Feishu/curl; carries per-attempt `token` and
+    prior `prev_*` metadata. **unknown** records an ambiguous canceled in-flight send/unknown outcome. Both mean that
+    report date is never auto-resent and never manually resent by `report --send` across restarts, clock rollbacks or
+    day changes.
+  - **failed**: explicit/confirmed not-delivered failures store per-date attempt count and `updated_ts` = failure
+    completion time (not attempt/prep start). Enforces 5-minute (300 s) backoff and max 3 attempts per report date
+    independently; clock rollback still obeys elapsed backoff/remaining attempts.
+  - **delivered**: durable delivery proof independent of the legacy state watermark; old date records are retained and
+    never overwritten/deleted by another date's send/failure, so D+1 writes only D+1 and a clock rollback to D still
+    sees D's record. Reconciliation backfills the state watermark from delivered records.
+- Delivery flow: report text is archived to `reports/report-YYYYMMDD-HHMM.txt` (0600, fsynced atomic rename) before the
+  intent record and before contacting Feishu. Success finalization writes the strict delivered record first, then
+  best-effort legacy `report.receipt`/state watermark (`state` fields `last_report_date`, `pending_report_date`,
+  `report_fail_count`, `report_last_attempt_epoch`), reports the durable stage to the parent, and then attempts the
+  possibly blocking `report_sent` event append; failure finalization writes the strict failed record with completion
+  timestamp before `report_failed`/state cache. If the date-record store is unavailable until the bounded shutdown retry
+  budget expires, shutdown exits 1 leaving the durable intent/unknown record rather than relying on memory; recovery
+  restart/manual refuses resend with localized hints. Delivery succeeded but legacy watermark save failed: report
+  printed as delivered-state-failed and exit 1; later reconciliation repairs state and still refuses resend.
+- Cancellation: preparation-phase cancel before curl (phase PREP receives SIGTERM/SIGINT) kills/reaps the prep child
+  under the main-held lock, removes only this attempt's matching-token intent (or restores the previous failed
+  record/backoff metadata without consuming an attempt), releases the lock and does not block same-day restart/manual
+  catch-up. In-flight send cancellation with no captured response records `unknown` (never `failed`, never removed), so
+  it cannot be auto-retried. Synchronous shutdown fallback when the finalizer cannot launch/dies performs the same
+  `delivered`/`failed`/`unknown` transitions before legacy state/receipt updates.
+- Scheduling is a cheap local cache/time check in the sampling loop: before `daily_time`/while cached state says not
+  due, `report_async_begin()` performs no storage I/O (no `report.lock` open/PID write, no state load/merge, no
+  receipt/event/date-record scan). Once locally due, it launches an async preparation child that opens/writes PID
+  `report.lock`, transfers the locked fd to the main daemon via `SCM_RIGHTS` and drops its own copy, loads/merges
+  state, reconciles receipt/events and date records, decides due-ness under the lock, generates/archives the report,
+  and writes the strict intent record; the parent then sends. Startup reconciliation and background state repair also
+  run in children. Preparation/background children close inherited locks/unneeded fds and bind to the parent via
+  `PR_SET_PDEATHSIG` + parent-PID check. The single in-flight Feishu curl job is owned by its starter: an alert curl may
+  run while report preparation waits for Feishu availability; transient `busy` never consumes an attempt. The send
+  phase is asynchronous; all completion outcomes transition the date record in the async finalize worker (or sync
+  fallback at shutdown) while the parent retains `report.lock` and polls non-blocking read/`waitpid(WNOHANG)`. The
+  shutdown/cancel path polls an already-completed-but-unpolled send first and uses current wall time as completion
+  timestamp (keeping `report_date` as the scheduled date for cross-midnight placement); `daemon_stop` is written by a
+  bounded child. No-data 24 h skips write `report_skipped`, leave record/state untouched, and report exit 1.
+- Manual `report --send`: takes `report.lock`, re-reads state fresh, reconciles receipt/events and date records,
+  refuses same-date resend/intent/unknown/failed backoff/cap with localized errors (exit 1), archives then sends via
+  Feishu, records durable proof, and prints localized success (exit 0) or redacted failure (exit 1). Manual send
+  ignores `report.enabled` (explicit user request), and a failure records retry state for the daemon. The daemon daily
+  report and `report` share `report_generate()`.
+- **Manual operator handling (daemon and `report --send` hints):** verify Feishu first. If the report was
+  **delivered**, do NOT delete `<dir>/report-state/YYYY-MM-DD` — keep the record; only with the daemon stopped and no
+  concurrent send may the delivered watermark be persisted. If confirmed **not delivered**, ensure no concurrent send
+  and then manually remove that date record to allow a retry. Corrupt/unreadable records use the same conservative
+  branch with inspect/repair instructions. Legacy `state` fields, `report.receipt`, and `report_sent` events remain for
+  compatibility and are reconciled/backfilled from date records. An earlier intermediate `report.pending` single-slot
+  format (development round 8) was superseded by date-keyed records before merge; if such a file is found from an older
+  run, treat it as an unconfirmed send and reconcile manually.
+- Mount comparison requires full current/previous 24 h windows and internally checks coverage against the **effective
+  persisted mount cadence** `max(raw_interval_seconds, disk_usage_seconds)`: probes may run every `disk_usage_seconds`,
+  but history persists at most one mount row per raw tick. Expected samples (~90% of expected), bounded max gaps (≤3×
+  cadence), and coverage near both window edges are required for both windows; sparse/large-gap windows produce "no
+  comparison".
+- Known remaining edge cases in this state machine (for example ambiguous curl timeout treated as retryable, prep-child
+  failure overwrite races, lock-fd transfer races, legacy `report.pending` reuse) are listed in
+  [`known-issues.md`](known-issues.md); they are not fixed in v0.4a.
+
+## 8. `mtrtool export` semantics
+
+```text
+mtrtool export [--config <path>] [--lang zh|en] --range 1h|24h|7d \
+  [--from <epoch|'YYYY-MM-DD HH:MM:SS'>] [--to <epoch|'YYYY-MM-DD HH:MM:SS'>] \
+  --type host|disk|mount|service [--name <dev|mount_key|hash|cgroup_path>] --out <file.csv>
+```
+
+- Ranges: `--range` alone uses current time as end and `end - range` as start; `--from`/`--to` override bounds and
+  accept non-negative epoch seconds or local `YYYY-MM-DD HH:MM:SS`/`YYYY-MM-DDTHH:MM:SS`. Providing one bound without
+  `--range`, an invalid bound, or `start >= end` is a usage error. Export writes **raw stored records** in
+  `[start, end]` (not aggregated rows).
+- Types and CSV headers (ASCII; local `time` column `YYYY-MM-DD HH:MM:SS`; non-finite numbers `--`):
+  - `host`: `epoch,time,cpu_pct,mem_used_mb,mem_total_mb,mem_util_pct,swap_used_mb,swap_total_mb,swap_util_pct,`
+    `net_public_tx_mbps,net_internal_tx_mbps,disk_read_kbps,disk_write_kbps,io_await_ms,io_svctm_ms,io_busy_pct,`
+    `load1,load5,load15`
+  - `disk`: `epoch,time,disk,read_kbps,write_kbps,await_ms,svctm_ms,busy_pct`
+  - `mount`: `epoch,time,hash,key,mount,used_bytes,total_bytes,avail_bytes,use_pct,stale` (`stale` is `1`/`0`)
+  - `service`: `epoch,time,hash,path,name,tasks,cpu_pct,memory_bytes,input_bps,output_bps`
+- `--name`: disk device name (e.g. `vda`); mount `mount_key` (FNV-1a 64 hashed) or 16-hex hash; service full cgroup
+  relative path (up to 4095 bytes, matching persistence/meta) or 16-hex hash; `--name` with `host` is rejected. With no
+  `--name`, all series of the type are exported into the single `--out` CSV in ascending series-name order, with the
+  identifying columns on every row. Missing meta falls back to the supplied hash/key.
+- CSV quoting doubles quotes when fields contain comma, double quote, CR or LF (mount keys/names and service paths/
+  names included); numeric formatting is locale-independent (`.` even under comma-decimal locales). Export opens and
+  holds the actual output parent dirfd before alias validation and checks aliases without converting that fd back to a
+  path string: it compares the held parent's `fstat` dev/ino against the storage root and a dirfd traversal
+  (`openat(..., O_NOFOLLOW)`) of every directory in the storage tree, validates the destination entry via
+  `fstatat(pfd, basename, ..., AT_SYMLINK_NOFOLLOW)` (and its dereferenced target via `O_PATH`+`fstat`) against regular
+  files/directories/storage symlink targets/inodes, creates a private `0600` temp file relative to the held dirfd with
+  `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` (respecting umask, never widening permissions), commits with `renameat` relative
+  to the same dirfd, and cleans up with `unlinkat`. Read/write/open failure preserves any existing output file, and
+  directory-identity swaps or parent-path changes after open/check cannot redirect temp/rename into storage or replace
+  internal entries. An `--out` path aliasing a history storage entry is rejected with exit 1 without touching it:
+  direct/relative paths, symlinks/realpath targets, hard links, a history entry that is itself a symlink (entry
+  protected) and the dereferenced target of such a symlink.
+- Missing series/data performs no rename and creates/touches no output file (existing CSV preserved); it prints a
+  localized notice to stderr and exits **1** (`HISTORY_EXPORT_NO_DATA`, distinct from I/O error). Exit codes: `0`
+  success with at least one data row (corrupt files skipped and reported on stderr); `1` runtime error (config load,
+  output alias/open/write failure, read I/O) or no data; `2` usage error (bad range/time/type/name, missing `--out`,
+  option used with wrong command). Errors are localized on stderr.
+- History library API (`storage.c/.h`, `history.c/.h`): streaming range reads only open local-date files intersecting
+  `[start,end]` (no out-of-range files); aggregation uses epoch-aligned buckets `bucket_start = floor(epoch / B) * B`
+  for `1h→10s`, `24h→60s` (1m), `7d→300s` (5m), or custom `start/end/B`, emitting per-bucket `record_count` and
+  per-metric `avg/min/max/count`; missing buckets stay gaps (`record_count=0`, `avg/min/max=NAN`, `count=0`) and never
+  fabricate zeros.
+
+## 9. `mtrtool report` generation and Feishu output
+
+- `mtrtool report [--config <path>] [--lang zh|en]` computes the past 24 h report from storage and prints it to stdout
+  only: no archive, no state change, no event; missing data or disabled storage prints a localized error and exits 1.
+  `mtrtool report --send` archives and sends it via the state machine in §7.
+- Window: `[now - 24 h, now]` inclusive. If the earliest host record in the window is more than 2 effective host
+  sampling intervals after the requested start, the report uses the actual range and prints a "less than 24 h of data"
+  note. Effective host sampling interval = `max(raw_interval_seconds, interval_seconds)` (fast samples are persisted at
+  most once per fast collector interval); expected records = `floor((now - effective_start) / effective_interval) + 1`.
+  Sampling coverage = actual/expected; sampling gap count comes from `sampling_gap` events in the window.
+- Report sections (plain text, zh/en per language, `--`/"no data" for unavailable/empty items): title, host, local
+  timestamp, window, load/uptime (`/proc/loadavg` values stored in host records; uptime from `/proc/uptime`), CPU
+  avg/peak, memory avg/peak (MB/% with total), Swap avg/peak, per-mount current use% (used/total bytes), 24 h peak
+  use%, and change vs the previous 24 h peak in percentage points ("no comparison" when the current window is less
+  than 24 h or current/previous windows lack sufficient coverage near both boundaries; a single previous sample or
+  partial window never produces a comparison; stale marker shown), disk IO read/write avg/peak, await peak, busy peak,
+  public/internal TX avg/peak Mbps, top 5 services by 24 h memory peak (name, memory peak, CPU peak; generated by
+  streaming series directly into a bounded top-5 + total count, resolving meta names for only the selected top ≤5 via
+  streaming `services.tsv` lookup), alert summary counts from event logs (triggered/escalated/recovered/send failed),
+  and sampling integrity (records/expected/coverage/gaps).
+- Missing webhook or invalid URL produces a localized redacted error/event (daemon keeps running with bounded retries;
+  CLI exits 1). Archive text is written before sending (`reports/report-YYYYMMDD-HHMM.txt`, 0600, fsynced).
+- `report --send` reconciles receipt/event proof and date records before sending, refuses intent/unknown and failed
+  backoff/cap with localized errors (exit 1), and reports delivered-but-watermark-save-failed with exit 1 while still
+  preventing duplicate sends.
+
+## 10. Measured resources and constraints
+
+Measured on the development host (2 vCPU / 3.6 GiB Ubuntu 24.04), 20 s daemon run with 1 s sampling, 5 s raw history
+interval, fake curl, 38-service cgroup fixture, and one memory alert fired/sent:
+
+- RSS 8,932 kB (VmHWM 8,932 kB); CPU 4 jiffies = 0.04 s over the 18.03 s measurement window (~0.22% of one core;
+  ~0.20% over the full 20 s run); release binary 305,432 bytes (~298 KiB, `-Os` + stripped `-Wl,-s`); no residual curl
+  child after exit. Targets: RSS < 15 MB, CPU < 0.5% single core, binary < 350 KB.
+- The 20 s run wrote 13,813 bytes under `storage/`: history 10,316 bytes (host 740 B = 5 records at 5 s, one disk 260 B,
+  one mount 196 B, 38 service files × 240 B), meta 2,696 bytes (1 mount row 36 B + 38 service rows 2,660 B), events 797
+  bytes (5 valid JSONL lines), reports 0 (report disabled), plus the small `lock` and `report.lock` files. Normal/
+  report-disabled paths leave no `report-state/` directory; it appears only after a report attempt.
+- Real systemd installation, real Feishu webhook delivery, a real 7-day retention run, and real host clock
+  jump/midnight rollover were not verified by the development host; details and follow-ups are in
+  [`known-issues.md`](known-issues.md) and [`testing.md`](testing.md).
