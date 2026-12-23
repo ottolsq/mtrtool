@@ -31,6 +31,7 @@ typedef struct {
     char proc_meminfo[COLLECTORS_PATH_MAX];
     char proc_net_dev[COLLECTORS_PATH_MAX];
     char proc_diskstats[COLLECTORS_PATH_MAX];
+    char proc_loadavg[COLLECTORS_PATH_MAX];
     char proc_mounts[COLLECTORS_PATH_MAX];
     char sys_block_root[COLLECTORS_PATH_MAX];
     char cgroup_root[COLLECTORS_PATH_MAX];
@@ -109,6 +110,65 @@ int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
  * interval_seconds ticks.
  */
 double collectors_ctx_next_due(const collectors_ctx_t *ctx);
+
+/*
+ * Look up the full cgroup v2 relative path (e.g. "system.slice/x.service")
+ * for a service path_hash observed by ctx. Returns 0 and writes a
+ * NUL-terminated path on success, -1 when unknown or when out/outsz cannot
+ * hold the complete path (never returns a truncated path).
+ */
+int collectors_ctx_service_path(const collectors_ctx_t *ctx, uint64_t path_hash,
+                                char *out, size_t outsz);
+
+/*
+ * Complete active-service sample for independent persistence (not capped by
+ * the TUI top-K snapshot union): includes the latest published values and the
+ * monotonic collection timestamp for each active cgroup service tracked by
+ * ctx, plus its full relative cgroup path (never truncated).
+ */
+typedef struct {
+    metrics_service_t svc;
+    double sample_time;
+    int64_t wall_epoch;
+} collectors_service_sample_t;
+
+typedef int (*collectors_service_iter_fn)(const collectors_service_sample_t *sample,
+                                          const char *path, void *user);
+
+/*
+ * Iterate all active services currently tracked (seen in the latest services
+ * generation), in stored slot order. Stops and returns a non-zero callback
+ * result; returns MTRTOOL_OK otherwise (or MTRTOOL_ERR_INVALID_ARG).
+ */
+int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
+                                    collectors_service_iter_fn cb, void *user);
+
+typedef struct {
+    metrics_disk_io_t disk;
+    double sample_time;
+    int64_t wall_epoch;
+} collectors_disk_sample_t;
+
+typedef int (*collectors_disk_iter_fn)(const collectors_disk_sample_t *sample,
+                                       void *user);
+
+/*
+ * Iterate every active physical disk tracked by the collector (not capped by
+ * the TUI snapshot's METRICS_MAX_DISKS display limit). Callback stops on a
+ * non-zero return; returns MTRTOOL_OK or that callback result.
+ */
+int collectors_ctx_for_each_disk(const collectors_ctx_t *ctx,
+                                 collectors_disk_iter_fn cb, void *user);
+
+/*
+ * Configure the wall-clock epoch used for sample publication timestamps.
+ * injected=0 uses time(NULL) at the exact collection/publication moment;
+ * injected=1 maps monotonic timestamps as base_epoch + (mono - base_mono)
+ * (truncated to whole seconds) for deterministic tests and daemon clock
+ * injection. Must be called before the first collection.
+ */
+void collectors_ctx_set_wall_clock(collectors_ctx_t *ctx, int injected,
+                                   int64_t base_epoch, double base_mono);
 
 /* Current CLOCK_MONOTONIC time in seconds. */
 double collectors_monotonic_now(void);

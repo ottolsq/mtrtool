@@ -7,7 +7,7 @@
  * Architecture reference: docs/architecture.md (section 5 module layout).
  */
 
-#define MTRTOOL_VERSION "0.3.0"
+#define MTRTOOL_VERSION "0.4.0"
 
 /* Shared status codes. Negative values indicate errors. */
 typedef enum {

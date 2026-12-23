@@ -31,7 +31,7 @@
  * localized and scrubbed of the webhook/secret.
  */
 
-#define FEISHU_PAYLOAD_MAX 8192
+#define FEISHU_PAYLOAD_MAX 32768
 #define FEISHU_RESPONSE_MAX 4096
 #define FEISHU_STDERR_MAX 2048
 #define FEISHU_MSG_MAX 512
@@ -536,6 +536,19 @@ int feishu_build_test_payload(const config_t *cfg, char *out, size_t outsz) {
     append_kv(&sb, lang, "alert.msg.host", host);
     append_time_line(&sb, lang, (double)time(NULL));
     if (sb.overflow) return MTRTOOL_ERR_BUFFER;
+    if (cfg->feishu_secret[0] != '\0') {
+        char ts[32];
+        snprintf(ts, sizeof(ts), "%lld", (long long)time(NULL));
+        return serialize_payload_text(text, ts, cfg->feishu_secret, out, outsz);
+    }
+    return serialize_payload_text(text, NULL, NULL, out, outsz);
+}
+
+int feishu_build_text_payload(const config_t *cfg, const char *text, char *out,
+                              size_t outsz) {
+    if (!cfg || !text || !out || outsz == 0) {
+        return MTRTOOL_ERR_INVALID_ARG;
+    }
     if (cfg->feishu_secret[0] != '\0') {
         char ts[32];
         snprintf(ts, sizeof(ts), "%lld", (long long)time(NULL));
@@ -1500,6 +1513,56 @@ int feishu_send_test(const config_t *cfg, char *errbuf, size_t errbuf_sz) {
         fflush(stdout);
         return MTRTOOL_OK;
     }
+    if (errbuf && errbuf_sz > 0) {
+        if (g_job.message[0] != '\0') {
+            copy_str_n(errbuf, errbuf_sz, g_job.message);
+        } else {
+            i18n_format_for(lang, errbuf, errbuf_sz, "feishu.err.timeout",
+                            cfg->feishu_timeout_seconds);
+        }
+    }
+    return MTRTOOL_ERR_IO;
+}
+
+int feishu_send_text_async(const config_t *cfg, const char *text,
+                           char *errbuf, size_t errbuf_sz) {
+    if (errbuf && errbuf_sz > 0) errbuf[0] = '\0';
+    i18n_lang_t lang;
+    int vrc = validate_send_config(cfg, &lang, errbuf, errbuf_sz);
+    if (vrc != MTRTOOL_OK) return vrc;
+    if (!text) {
+        set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.payload_buffer");
+        return MTRTOOL_ERR_INVALID_ARG;
+    }
+    if (g_job.active) {
+        set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.busy");
+        return MTRTOOL_ERR_BUSY;
+    }
+    char *payload = malloc(FEISHU_PAYLOAD_MAX);
+    if (!payload) {
+        set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.payload_buffer");
+        return MTRTOOL_ERR_NOMEM;
+    }
+    int prc = feishu_build_text_payload(cfg, text, payload, FEISHU_PAYLOAD_MAX);
+    if (prc != MTRTOOL_OK) {
+        free(payload);
+        set_err_lang(lang, errbuf, errbuf_sz,
+                     prc == MTRTOOL_ERR_BUFFER ? "feishu.err.payload_buffer"
+                                               : "feishu.err.sign");
+        return prc;
+    }
+    int src = job_start(cfg, lang, payload, strlen(payload), errbuf, errbuf_sz);
+    free(payload);
+    return src;
+}
+
+int feishu_send_text(const config_t *cfg, const char *text, char *errbuf,
+                     size_t errbuf_sz) {
+    i18n_lang_t lang = cfg_lang(cfg);
+    int src = feishu_send_text_async(cfg, text, errbuf, errbuf_sz);
+    if (src != MTRTOOL_OK) return src;
+    wait_until_job_completes((double)cfg->feishu_timeout_seconds + 3.0);
+    if (g_state == FEISHU_ASYNC_SUCCESS) return MTRTOOL_OK;
     if (errbuf && errbuf_sz > 0) {
         if (g_job.message[0] != '\0') {
             copy_str_n(errbuf, errbuf_sz, g_job.message);

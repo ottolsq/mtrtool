@@ -38,6 +38,7 @@ typedef struct {
     int stale; /* 1: probe failed/timed out/rejected; numeric fields are NAN */
     int updated; /* 1: this mount has a new/changed observation to append */
     double timestamp; /* monotonic completion/sample time for this mount */
+    int64_t wall_epoch; /* real wall epoch captured at the same completion time */
     double total_bytes;
     double used_bytes;
     double avail_bytes;
@@ -85,8 +86,10 @@ typedef struct {
     double timestamp; /* CLOCK_MONOTONIC seconds */
     unsigned int updated; /* METRICS_UPDATE_* bitmask for this snapshot */
     double fast_timestamp;
+    int64_t fast_wall_epoch; /* real wall epoch at fast sample publication */
     double disk_usage_timestamp;
     double services_timestamp;
+    int64_t services_wall_epoch; /* real wall epoch at services sample publication */
     double gpu_timestamp;
 
     double cpu_util_pct;
@@ -96,6 +99,9 @@ typedef struct {
     double swap_used_mb;
     double swap_total_mb;
     double swap_util_pct;
+    double load1;
+    double load5;
+    double load15;
 
     int gpu_present;
     double gpu_util_pct;

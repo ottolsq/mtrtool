@@ -5,6 +5,7 @@
 
 #include "common.h"
 #include "config.h"
+#include "metrics.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -96,11 +97,19 @@ int alerts_evaluate(const config_rule_t *cfg, alert_rule_state_t *state,
                     double value, double now, alert_event_t *event);
 
 /*
- * Background watch loop: sample with the existing collectors, evaluate
- * enabled rules, and dispatch Feishu alerts asynchronously (single in-flight
- * curl with a one-slot latest-pending queue). Prints localized diagnostics to
- * stderr (including precondition failures) and returns MTRTOOL_OK after a
- * graceful SIGINT/SIGTERM/SIGHUP stop, or a negative status on setup failure.
+ * Extract the value watched by a rule from a snapshot (v0.4a daemon reuse of
+ * the v0.3 watch mapping). Returns 1 and writes *out when a finite value is
+ * available, 0 when unavailable/skipped.
+ */
+int alerts_rule_value(int rule_index, const metrics_snapshot_t *snap,
+                      double *out);
+
+/*
+ * Background watch entry point (v0.3 name kept for compatibility). Since
+ * v0.4a it is a compatibility alias for daemon_run(): sample, persist
+ * history, evaluate enabled alerts and dispatch Feishu alerts asynchronously,
+ * run the daily report, and exit 0 after a graceful SIGINT/SIGTERM/SIGHUP.
+ * Returns MTRTOOL_OK on graceful stop or a negative status on setup failure.
  */
 int alerts_watch_run(const config_t *cfg);
 
