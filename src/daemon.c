@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -128,13 +129,235 @@ static void stderr_fmt(i18n_lang_t lang, const char *key, ...) {
 
 /* ---------------- event / throttle helpers ---------------- */
 
+static int daemon_event_sync(const config_t *cfg, i18n_lang_t lang, int64_t ts,
+                             const char *type, const char *level,
+                             const char *message_key,
+                             const storage_event_extra_t *extra) {
+    if (!cfg->storage_enabled) return STORAGE_OK;
+    return storage_event_append(cfg->storage_dir, ts, type, level,
+                                i18n_get_for(lang, message_key), extra);
+}
+
+/* Bounded in-memory queue for runtime events. The sampling thread never
+ * performs a blocking event-log flock/fsync: a short-lived drain child owns
+ * the append and may block on the lock while the parent keeps sampling. */
+#define DAEMON_EVENT_QUEUE_CAP 64
+#define DAEMON_EVENT_MSG_MAX 256
+#define DAEMON_EVENT_REASON_MAX 256
+#define DAEMON_EVENT_RULE_MAX 64
+
+typedef struct {
+    int64_t ts;
+    char type[32];
+    char level[16];
+    char message[DAEMON_EVENT_MSG_MAX];
+    storage_event_extra_t extra;
+    char rule[DAEMON_EVENT_RULE_MAX];
+    char alert_level[16];
+    char report_date[16];
+    char reason[DAEMON_EVENT_REASON_MAX];
+} daemon_event_item_t;
+
+typedef struct {
+    daemon_event_item_t items[DAEMON_EVENT_QUEUE_CAP];
+    size_t head;
+    size_t count;
+    pid_t worker_pid;
+    size_t inflight_count;
+    unsigned long dropped_total;
+    unsigned long dropped_reported;
+    time_t last_drop_warn;
+    int initialized;
+    i18n_lang_t lang;
+} daemon_event_queue_t;
+
+static daemon_event_queue_t g_event_queue;
+
+static void daemon_event_queue_init(i18n_lang_t lang) {
+    memset(&g_event_queue, 0, sizeof(g_event_queue));
+    g_event_queue.initialized = 1;
+    g_event_queue.lang = lang;
+}
+
+static void daemon_event_report_drops(i18n_lang_t lang, int force) {
+    if (g_event_queue.dropped_total <= g_event_queue.dropped_reported) return;
+    time_t now = time(NULL);
+    if (!force && g_event_queue.last_drop_warn != 0 &&
+        now - g_event_queue.last_drop_warn < 60) {
+        return;
+    }
+    unsigned long delta =
+        g_event_queue.dropped_total - g_event_queue.dropped_reported;
+    g_event_queue.dropped_reported = g_event_queue.dropped_total;
+    g_event_queue.last_drop_warn = now;
+    stderr_fmt(lang, "daemon.warn.events_dropped", delta);
+}
+
+static void daemon_event_item_copy(daemon_event_item_t *it,
+                                   i18n_lang_t lang, int64_t ts,
+                                   const char *type, const char *level,
+                                   const char *message_key,
+                                   const storage_event_extra_t *extra) {
+    memset(it, 0, sizeof(*it));
+    it->ts = ts;
+    copy_str_n(it->type, sizeof(it->type), type ? type : "event");
+    copy_str_n(it->level, sizeof(it->level), level ? level : "info");
+    copy_str_n(it->message, sizeof(it->message),
+               i18n_get_for(lang, message_key));
+    if (extra) {
+        it->extra = *extra;
+        it->extra.rule = NULL;
+        it->extra.alert_level = NULL;
+        it->extra.report_date = NULL;
+        it->extra.reason = NULL;
+        if (extra->rule) {
+            copy_str_n(it->rule, sizeof(it->rule), extra->rule);
+            it->extra.rule = it->rule;
+        }
+        if (extra->alert_level) {
+            copy_str_n(it->alert_level, sizeof(it->alert_level),
+                       extra->alert_level);
+            it->extra.alert_level = it->alert_level;
+        }
+        if (extra->report_date) {
+            copy_str_n(it->report_date, sizeof(it->report_date),
+                       extra->report_date);
+            it->extra.report_date = it->report_date;
+        }
+        if (extra->reason) {
+            copy_str_n(it->reason, sizeof(it->reason), extra->reason);
+            it->extra.reason = it->reason;
+        }
+    }
+}
+
 static int daemon_event(const config_t *cfg, i18n_lang_t lang, int64_t ts,
                         const char *type, const char *level,
                         const char *message_key,
                         const storage_event_extra_t *extra) {
-    if (!cfg->storage_enabled) return STORAGE_OK;
-    return storage_event_append(cfg->storage_dir, ts, type, level,
-                                i18n_get_for(lang, message_key), extra);
+    if (!cfg || !cfg->storage_enabled) return STORAGE_OK;
+    if (!g_event_queue.initialized) daemon_event_queue_init(lang);
+    if (g_event_queue.count >= DAEMON_EVENT_QUEUE_CAP) {
+        /* Drop the oldest pending runtime event to keep memory bounded and
+           preserve the most recent events; record the drop. */
+        g_event_queue.head =
+            (g_event_queue.head + 1) % DAEMON_EVENT_QUEUE_CAP;
+        g_event_queue.count--;
+        g_event_queue.dropped_total++;
+        daemon_event_report_drops(lang, 0);
+    }
+    size_t slot =
+        (g_event_queue.head + g_event_queue.count) % DAEMON_EVENT_QUEUE_CAP;
+    daemon_event_item_copy(&g_event_queue.items[slot], lang, ts, type, level,
+                           message_key, extra);
+    g_event_queue.count++;
+    return STORAGE_OK;
+}
+
+static void daemon_event_drain_child(const config_t *cfg, pid_t parent_pid,
+                                     size_t start, size_t n) {
+#ifdef PR_SET_PDEATHSIG
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+#endif
+    if (getppid() != parent_pid) _exit(1);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    close(0);
+    close(1);
+    close(2);
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
+#endif
+    {
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
+    }
+    int failed = 0;
+    for (size_t i = 0; i < n; i++) {
+        const daemon_event_item_t *it =
+            &g_event_queue.items[(start + i) % DAEMON_EVENT_QUEUE_CAP];
+        if (storage_event_append(cfg->storage_dir, it->ts, it->type,
+                                 it->level, it->message, &it->extra) !=
+            STORAGE_OK) {
+            failed = 1;
+            break;
+        }
+    }
+    _exit(failed ? 1 : 0);
+}
+
+static void daemon_event_queue_poll(const config_t *cfg, i18n_lang_t lang) {
+    if (!cfg || !g_event_queue.initialized) return;
+    if (g_event_queue.worker_pid > 0) {
+        int st = 0;
+        pid_t r = waitpid(g_event_queue.worker_pid, &st, WNOHANG);
+        if (r == g_event_queue.worker_pid || (r < 0 && errno == ECHILD)) {
+            int ok = (r == g_event_queue.worker_pid && WIFEXITED(st) &&
+                      WEXITSTATUS(st) == 0);
+            if (!ok) {
+                g_event_queue.dropped_total +=
+                    g_event_queue.inflight_count;
+                daemon_event_report_drops(lang, 0);
+            }
+            g_event_queue.worker_pid = 0;
+            g_event_queue.inflight_count = 0;
+        }
+    }
+    if (g_event_queue.worker_pid <= 0 && g_event_queue.count > 0) {
+        size_t n = g_event_queue.count;
+        size_t start = g_event_queue.head;
+        pid_t parent_pid = getpid();
+        pid_t pid = fork();
+        if (pid < 0) {
+            return; /* keep bounded queue; retried next loop */
+        }
+        if (pid == 0) {
+            daemon_event_drain_child(cfg, parent_pid, start, n);
+            _exit(1);
+        }
+        g_event_queue.worker_pid = pid;
+        g_event_queue.inflight_count = n;
+        g_event_queue.head = (start + n) % DAEMON_EVENT_QUEUE_CAP;
+        g_event_queue.count = 0;
+    }
+}
+
+static int daemon_event_queue_busy(void) {
+    return g_event_queue.initialized &&
+           (g_event_queue.worker_pid > 0 || g_event_queue.count > 0);
+}
+
+static void daemon_event_queue_shutdown(const config_t *cfg,
+                                        i18n_lang_t lang, int timeout_ms) {
+    if (!cfg || !g_event_queue.initialized) return;
+    int waited = 0;
+    while (waited < timeout_ms) {
+        daemon_event_queue_poll(cfg, lang);
+        if (g_event_queue.worker_pid <= 0 && g_event_queue.count == 0) break;
+        usleep(5000);
+        waited += 5;
+    }
+    if (g_event_queue.worker_pid > 0) {
+        int st = 0;
+        kill(g_event_queue.worker_pid, SIGKILL);
+        pid_t r;
+        do {
+            r = waitpid(g_event_queue.worker_pid, &st, 0);
+        } while (r < 0 && errno == EINTR);
+        g_event_queue.worker_pid = 0;
+        g_event_queue.dropped_total += g_event_queue.inflight_count;
+        g_event_queue.inflight_count = 0;
+    }
+    if (g_event_queue.count > 0) {
+        g_event_queue.dropped_total += g_event_queue.count;
+        g_event_queue.head = 0;
+        g_event_queue.count = 0;
+    }
+    daemon_event_report_drops(lang, 1);
+    g_event_queue.initialized = 0;
 }
 
 typedef struct {
@@ -958,7 +1181,7 @@ static void daemon_event_on_stop(const config_t *cfg, i18n_lang_t lang,
         long max_fd = sysconf(_SC_OPEN_MAX);
         if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
         for (int fd = 3; fd < (int)max_fd; fd++) close(fd);
-        daemon_event(cfg, lang, ts, type, level, message_key, extra);
+        daemon_event_sync(cfg, lang, ts, type, level, message_key, extra);
         _exit(0);
     }
     int st = 0;
@@ -977,7 +1200,8 @@ static void daemon_event_on_stop(const config_t *cfg, i18n_lang_t lang,
 }
 
 static void daemon_run_cleanup(const config_t *cfg, i18n_lang_t lang,
-                               int64_t wall, double mono, throttle_t *th) {
+                               int64_t wall, double mono, throttle_t *th,
+                               int synchronous_event) {
     storage_cleanup_result_t res;
     memset(&res, 0, sizeof(res));
     int rc = storage_cleanup(cfg->storage_dir, cfg->raw_retention_days,
@@ -995,7 +1219,13 @@ static void daemon_run_cleanup(const config_t *cfg, i18n_lang_t lang,
     extra.events_removed = res.events_removed;
     extra.reports_removed = res.reports_removed;
     extra.meta_removed = res.mount_meta_removed + res.service_meta_removed;
-    daemon_event(cfg, lang, wall, "cleanup", "info", "event.cleanup", &extra);
+    if (synchronous_event) {
+        (void)daemon_event_sync(cfg, lang, wall, "cleanup", "info",
+                                "event.cleanup", &extra);
+    } else {
+        daemon_event(cfg, lang, wall, "cleanup", "info", "event.cleanup",
+                     &extra);
+    }
 }
 
 /* ---------------- daemon main loop ---------------- */
@@ -1100,18 +1330,19 @@ int daemon_run(const config_t *cfg) {
 
     /* 5. Event + startup cleanup (report state is re-read fresh under
        report.lock whenever a report is due). */
+    daemon_event_queue_init(lang);
     throttle_t throttle;
     memset(&throttle, 0, sizeof(throttle));
     if (storage_enabled) {
-        int evrc = daemon_event(cfg, lang, start_wall, "daemon_start", "info",
-                                "event.daemon_start", NULL);
+        int evrc = daemon_event_sync(cfg, lang, start_wall, "daemon_start",
+                                     "info", "event.daemon_start", NULL);
         if (evrc != STORAGE_OK) {
             stderr_fmt(lang, "daemon.err.event", storage_strerror(evrc));
             collectors_ctx_destroy(ctx);
             storage_lock_release(&lock);
             return MTRTOOL_ERR_IO;
         }
-        daemon_run_cleanup(cfg, lang, start_wall, mono_start, &throttle);
+        daemon_run_cleanup(cfg, lang, start_wall, mono_start, &throttle, 1);
     }
     const char *storage_desc =
         storage_enabled ? cfg->storage_dir
@@ -1164,6 +1395,7 @@ int daemon_run(const config_t *cfg) {
         }
         if (storage_enabled) {
             report_async_maintenance(cfg, lang, wall, &report_ctx);
+            daemon_event_queue_poll(cfg, lang);
         }
         /* The single Feishu curl job belongs to whoever started it: while a
            report is only preparing, an alert curl may be in flight and must
@@ -1195,6 +1427,12 @@ int daemon_run(const config_t *cfg) {
                                rres.today_date);
                     report_no_data_until_wall =
                         wall + REPORT_RETRY_INTERVAL_SECONDS;
+                } else if (!rres.attempted) {
+                    if (rres.error_code != STORAGE_OK) {
+                        daemon_storage_error(cfg, lang, wall, mono,
+                                             &throttle, "report",
+                                             rres.error_code);
+                    }
                 } else if (rres.state_save_failed) {
                     stderr_fmt(lang, "daemon.report.failed_state",
                                rres.error, rres.state_error);
@@ -1297,7 +1535,7 @@ int daemon_run(const config_t *cfg) {
 
         /* Hourly retention cleanup. */
         if (storage_enabled && mono >= next_cleanup) {
-            daemon_run_cleanup(cfg, lang, wall, mono, &throttle);
+            daemon_run_cleanup(cfg, lang, wall, mono, &throttle, 0);
             /* Meta may have been pruned; resubmit active identities once. */
             svc_meta_clear(&hist.meta_cache);
             next_cleanup = mono + 3600.0;
@@ -1396,9 +1634,11 @@ int daemon_run(const config_t *cfg) {
         /* Wake at the earliest of collector due, history tick, report/cleanup
          * check, capped at 0.5 s so signals/report checks stay responsive. */
         double sleep_s = 0.5;
+        if (storage_enabled) daemon_event_queue_poll(cfg, lang);
         if (feishu_has_async() || collectors_ctx_has_async_work(ctx) ||
             dc.pending.valid || report_ctx.in_flight ||
-            report_ctx.bg_reconcile || report_ctx.save_pid > 0) {
+            report_ctx.bg_reconcile || report_ctx.save_pid > 0 ||
+            daemon_event_queue_busy()) {
             sleep_s = 0.05;
         }
         double now2 = collectors_monotonic_now();
@@ -1430,10 +1670,14 @@ int daemon_run(const config_t *cfg) {
                                   (int64_t)(collectors_monotonic_now() -
                                             mono_start)
                             : (int64_t)time(NULL);
-    report_async_cancel_at(cfg, lang, stop_wall, &report_ctx);
+    if (report_async_cancel_at(cfg, lang, stop_wall, &report_ctx) !=
+        STORAGE_OK) {
+        /* report_async_cancel_at already printed the localized reason */
+    }
     feishu_cancel_async();
     collectors_ctx_destroy(ctx);
     if (storage_enabled) {
+        daemon_event_queue_shutdown(cfg, lang, 250);
         daemon_event_on_stop(cfg, lang, stop_wall, "daemon_stop", "info",
                              "event.daemon_stop", NULL);
     }

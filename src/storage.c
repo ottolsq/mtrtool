@@ -1390,6 +1390,67 @@ int storage_list_dates(const char *storage_dir, storage_kind_t kind,
     return STORAGE_OK;
 }
 
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+    size_t *slots; /* stores index+1, 0 = empty */
+    size_t slot_cap;
+} unique_strlist_t;
+
+static void unique_strlist_free(unique_strlist_t *list) {
+    for (size_t i = 0; i < list->count; i++) free(list->items[i]);
+    free(list->items);
+    free(list->slots);
+    memset(list, 0, sizeof(*list));
+}
+
+/* Grow/open-addressing table sized by actual distinct names (not files). */
+static int unique_strlist_rehash(unique_strlist_t *list, size_t ncap) {
+    size_t *slots = calloc(ncap, sizeof(*slots));
+    if (!slots) return -1;
+    for (size_t i = 0; i < list->count; i++) {
+        size_t slot = (size_t)storage_hash_fnv1a64(list->items[i]) &
+                      (ncap - 1);
+        while (slots[slot]) slot = (slot + 1) & (ncap - 1);
+        slots[slot] = i + 1;
+    }
+    free(list->slots);
+    list->slots = slots;
+    list->slot_cap = ncap;
+    return 0;
+}
+
+static int unique_strlist_add(unique_strlist_t *list, const char *name) {
+    if (list->slot_cap == 0 ||
+        (list->count + 1) * 10 >= list->slot_cap * 7) {
+        size_t ncap = list->slot_cap ? list->slot_cap * 2 : 64;
+        while (ncap < (list->count + 1) * 2) ncap *= 2;
+        if (unique_strlist_rehash(list, ncap) != 0) return -1;
+    }
+    size_t slot = (size_t)storage_hash_fnv1a64(name) &
+                  (list->slot_cap - 1);
+    while (list->slots[slot]) {
+        if (strcmp(list->items[list->slots[slot] - 1], name) == 0) {
+            return 0;
+        }
+        slot = (slot + 1) & (list->slot_cap - 1);
+    }
+    if (list->count == list->cap) {
+        size_t ncap = list->cap ? list->cap * 2 : 16;
+        char **nitems = realloc(list->items, ncap * sizeof(char *));
+        if (!nitems) return -1;
+        list->items = nitems;
+        list->cap = ncap;
+    }
+    char *copy = strdup(name);
+    if (!copy) return -1;
+    list->items[list->count] = copy;
+    list->slots[slot] = list->count + 1;
+    list->count++;
+    return 0;
+}
+
 int storage_list_series(const char *storage_dir, storage_kind_t kind,
                         storage_series_cb_t cb, void *user) {
     if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
@@ -1411,7 +1472,7 @@ int storage_list_series(const char *storage_dir, storage_kind_t kind,
     }
     const char *prefix = storage_kind_filename_prefix(kind);
     size_t plen = strlen(prefix);
-    strlist_t names;
+    unique_strlist_t names;
     memset(&names, 0, sizeof(names));
     struct dirent *ent;
     int rc = STORAGE_OK;
@@ -1442,14 +1503,15 @@ int storage_list_series(const char *storage_dir, storage_kind_t kind,
         } else if (!storage_is_hash_hex(name)) {
             continue;
         }
-        if (strlist_contains(&names, name)) continue;
-        rc = strlist_add(&names, name);
-        if (rc != STORAGE_OK) break;
+        if (unique_strlist_add(&names, name) != 0) {
+            rc = STORAGE_ERR_NOMEM;
+            break;
+        }
     }
     closedir(dir);
     if (read_err) rc = STORAGE_ERR_IO;
     if (rc != STORAGE_OK) {
-        strlist_free(&names);
+        unique_strlist_free(&names);
         return rc;
     }
     if (names.count > 1) {
@@ -1458,11 +1520,11 @@ int storage_list_series(const char *storage_dir, storage_kind_t kind,
     for (size_t i = 0; i < names.count; i++) {
         int crc = cb(names.items[i], user);
         if (crc != 0) {
-            strlist_free(&names);
+            unique_strlist_free(&names);
             return crc;
         }
     }
-    strlist_free(&names);
+    unique_strlist_free(&names);
     return STORAGE_OK;
 }
 
@@ -2642,6 +2704,13 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                     int complete =
                         (nread > 0 && line[nread - 1] == '\n');
                     if (!complete) break;
+                    /* Validate the full getline buffer before passing a C
+                       string to callbacks: embedded NUL bytes could truncate
+                       a binary/corrupt line into an apparently valid JSON
+                       prefix (e.g. object + NUL + garbage). */
+                    if (memchr(line, '\0', (size_t)nread) != NULL) {
+                        continue;
+                    }
                     while (nread > 0 &&
                            (line[nread - 1] == '\n' ||
                             line[nread - 1] == '\r')) {
@@ -2690,6 +2759,17 @@ static void trim_eol(char *s) {
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = '\0';
 }
 
+/* State dates are persisted as YYYY-MM-DD; invalid/corrupt values must be
+ * ignored (treated as unsent) so receipt/event reconciliation can recover. */
+static int state_dash_date_valid(const char *s) {
+    if (!s || strlen(s) != 10 || s[4] != '-' || s[7] != '-') return 0;
+    char d8[9];
+    d8[0] = s[0]; d8[1] = s[1]; d8[2] = s[2]; d8[3] = s[3];
+    d8[4] = s[5]; d8[5] = s[6]; d8[6] = s[8]; d8[7] = s[9];
+    d8[8] = '\0';
+    return util_date_valid(d8);
+}
+
 int storage_state_load(const char *storage_dir, storage_state_t *st) {
     if (!storage_dir || !st) return STORAGE_ERR_INVALID;
     storage_state_init(st);
@@ -2704,6 +2784,24 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
         close(fd);
         return STORAGE_ERR_IO;
     }
+    /* Test-only slow-state injection (and optional barrier marker). */
+    {
+        const char *dms = getenv("MTRTOOL_TEST_STATE_LOAD_DELAY_MS");
+        const char *bdir = getenv("MTRTOOL_TEST_STATE_LOAD_BARRIER");
+        long ms = dms && *dms ? strtol(dms, NULL, 10) : 0;
+        if (ms < 0) ms = 0;
+        if (ms > 30000) ms = 30000;
+        if (bdir && *bdir) {
+            char ready[STORAGE_PATH_MAX];
+            int rn = snprintf(ready, sizeof(ready), "%s/started", bdir);
+            if (rn > 0 && (size_t)rn < sizeof(ready)) {
+                int bfd = open(ready, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                               0600);
+                if (bfd >= 0) close(bfd);
+            }
+        }
+        if (ms > 0) usleep((useconds_t)ms * 1000u);
+    }
     char *line = NULL;
     size_t cap = 0;
     ssize_t nread;
@@ -2717,10 +2815,15 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
         const char *key = line;
         const char *val = eq + 1;
         if (strcmp(key, "last_report_date") == 0) {
-            copy_field(st->last_report_date, sizeof(st->last_report_date), val);
+            if (val[0] == '\0' || state_dash_date_valid(val)) {
+                copy_field(st->last_report_date,
+                           sizeof(st->last_report_date), val);
+            }
         } else if (strcmp(key, "pending_report_date") == 0) {
-            copy_field(st->pending_report_date,
-                       sizeof(st->pending_report_date), val);
+            if (val[0] == '\0' || state_dash_date_valid(val)) {
+                copy_field(st->pending_report_date,
+                           sizeof(st->pending_report_date), val);
+            }
         } else if (strcmp(key, "report_fail_count") == 0) {
             errno = 0;
             char *end = NULL;

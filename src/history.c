@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "history.h"
 
 #include <ctype.h>
@@ -635,177 +636,129 @@ static int collect_series_cb(const char *name, void *user) {
     return 0;
 }
 
-static int resolve_path_for_compare(const char *path, char *out,
-                                    size_t outsz) {
-    char tmp[PATH_MAX];
-    if (realpath(path, tmp) != NULL) {
-        int n = snprintf(out, outsz, "%s", tmp);
-        return n > 0 && (size_t)n < outsz ? 0 : -1;
-    }
-    char buf[STORAGE_PATH_MAX];
-    size_t len = strlen(path);
-    if (len == 0 || len >= sizeof(buf)) return -1;
-    memcpy(buf, path, len + 1);
-    char dir[STORAGE_PATH_MAX];
-    char base[STORAGE_PATH_MAX];
-    char *slash = strrchr(buf, '/');
-    if (!slash) {
-        snprintf(dir, sizeof(dir), ".");
-        snprintf(base, sizeof(base), "%s", buf);
-    } else if (slash == buf) {
-        snprintf(dir, sizeof(dir), "/");
-        snprintf(base, sizeof(base), "%s", slash + 1);
-    } else {
-        *slash = '\0';
-        snprintf(dir, sizeof(dir), "%s", buf);
-        snprintf(base, sizeof(base), "%s", slash + 1);
-    }
-    if (base[0] == '\0') return -1;
-    char pdir[PATH_MAX];
-    if (realpath(dir, pdir) == NULL) {
-        char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof(cwd)) == NULL) return -1;
-        if (dir[0] == '/') {
-            snprintf(pdir, sizeof(pdir), "%.4090s", dir);
-        } else {
-            snprintf(pdir, sizeof(pdir), "%.2000s/%.2000s", cwd, dir);
-        }
-    }
-    int n = snprintf(out, outsz, "%.2040s/%.2040s", pdir, base);
-    return n > 0 && (size_t)n < outsz ? 0 : -1;
+static int export_ident_same(const struct stat *st, dev_t dev, ino_t ino) {
+    return st && st->st_dev == dev && st->st_ino == ino;
 }
 
-/* Resolve only the parent directory (never the final directory entry), so a
- * symlink entry itself can be compared without following it. */
-static int resolve_entry_for_compare(const char *path, char *out,
-                                     size_t outsz) {
-    char buf[STORAGE_PATH_MAX];
-    size_t len = strlen(path);
-    if (len == 0 || len >= sizeof(buf)) return -1;
-    memcpy(buf, path, len + 1);
-    while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
-    char dir[STORAGE_PATH_MAX];
-    char base[STORAGE_PATH_MAX];
-    char *slash = strrchr(buf, '/');
-    if (!slash) {
-        snprintf(dir, sizeof(dir), ".");
-        snprintf(base, sizeof(base), "%.4090s", buf);
-    } else if (slash == buf) {
-        snprintf(dir, sizeof(dir), "/");
-        snprintf(base, sizeof(base), "%.4090s", slash + 1);
-    } else {
-        *slash = '\0';
-        snprintf(dir, sizeof(dir), "%.4090s", buf);
-        snprintf(base, sizeof(base), "%.4090s", slash + 1);
-    }
-    if (base[0] == '\0') return -1;
-    char pdir[PATH_MAX];
-    if (realpath(dir, pdir) == NULL) {
-        char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof(cwd)) == NULL) return -1;
-        if (dir[0] == '/') {
-            snprintf(pdir, sizeof(pdir), "%.4090s", dir);
-        } else {
-            snprintf(pdir, sizeof(pdir), "%.2000s/%.2000s", cwd, dir);
-        }
-    }
-    int n = snprintf(out, outsz, "%.2040s/%.2040s", pdir, base);
-    return n > 0 && (size_t)n < outsz ? 0 : -1;
-}
-
-static int path_same_or_under(const char *path, const char *dir) {
-    size_t dlen = strlen(dir);
-    while (dlen > 1 && dir[dlen - 1] == '/') dlen--;
-    if (strlen(path) < dlen) return 0;
-    if (strncmp(path, dir, dlen) != 0) return 0;
-    return path[dlen] == '\0' || path[dlen] == '/';
-}
-
-/* Recursively compare an existing output path/target/inode with every entry
- * under the storage root (covers hard-link aliases and storage symlink
- * entries pointing at an external output target). */
-static int export_out_matches_storage_tree(const char *root,
-                                           const char *ores, int have_target,
-                                           const char *oentry,
-                                           int have_entry,
-                                           const struct stat *ost,
-                                           int depth) {
+/* Match the held output-parent dirfd and the destination entry/target against
+ * every directory, regular file, and symlink target under the storage root.
+ * All traversal uses dirfds (`openat(..., O_NOFOLLOW)` and
+ * `fstatat(..., AT_SYMLINK_NOFOLLOW)`) so directory identity changes between
+ * path resolution and checking cannot bypass the alias check. */
+static int export_fd_tree_matches(int dirfd, int depth,
+                                  const struct stat *parent_st,
+                                  int have_target, dev_t tdev, ino_t tino,
+                                  int have_entry, dev_t edev, ino_t eino) {
     if (depth > 6) return 0;
-    DIR *dir = opendir(root);
-    if (!dir) return 0;
+    struct stat dst;
+    if (fstat(dirfd, &dst) != 0 || !S_ISDIR(dst.st_mode)) return 1;
+    if ((parent_st && export_ident_same(&dst, parent_st->st_dev,
+                                        parent_st->st_ino)) ||
+        (have_target && export_ident_same(&dst, tdev, tino)) ||
+        (have_entry && export_ident_same(&dst, edev, eino))) {
+        return 1;
+    }
+    int dupfd = dup(dirfd);
+    if (dupfd < 0) return 1;
+    DIR *dir = fdopendir(dupfd);
+    if (!dir) {
+        close(dupfd);
+        return 1;
+    }
     int found = 0;
     struct dirent *ent;
-    while (!found && (ent = readdir(dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) found = 1;
+            break;
+        }
         if (strcmp(ent->d_name, ".") == 0 ||
             strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        char p[STORAGE_PATH_MAX];
-        int pn = snprintf(p, sizeof(p), "%s/%s", root, ent->d_name);
-        if (pn <= 0 || (size_t)pn >= sizeof(p)) continue;
         struct stat st;
-        if (lstat(p, &st) != 0) continue;
-        if (have_target || have_entry) {
-            char eres[PATH_MAX];
-            if (realpath(p, eres) != NULL) {
-                if ((have_target && strcmp(eres, ores) == 0) ||
-                    (have_entry && strcmp(eres, oentry) == 0)) {
-                    found = 1;
-                    break;
-                }
-            }
+        if (fstatat(dirfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
         }
-        if (ost && S_ISREG(st.st_mode) && st.st_dev == ost->st_dev &&
-            st.st_ino == ost->st_ino) {
+        if ((have_target && export_ident_same(&st, tdev, tino)) ||
+            (have_entry && export_ident_same(&st, edev, eino))) {
             found = 1;
             break;
         }
+        if (S_ISLNK(st.st_mode)) {
+            int tf = openat(dirfd, ent->d_name, O_PATH | O_CLOEXEC);
+            if (tf >= 0) {
+                struct stat tst;
+                if (fstat(tf, &tst) == 0 &&
+                    ((have_target &&
+                      export_ident_same(&tst, tdev, tino)) ||
+                     (have_entry &&
+                      export_ident_same(&tst, edev, eino)))) {
+                    found = 1;
+                }
+                close(tf);
+                if (found) break;
+            }
+            continue;
+        }
         if (S_ISDIR(st.st_mode)) {
-            if (export_out_matches_storage_tree(p, ores, have_target, oentry,
-                                                have_entry, ost, depth + 1)) {
+            int sub = openat(dirfd, ent->d_name,
+                             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            if (sub < 0) {
+                found = 1; /* cannot prove safe: refuse */
+                break;
+            }
+            struct stat sub_st;
+            if (fstat(sub, &sub_st) != 0 ||
+                sub_st.st_dev != st.st_dev || sub_st.st_ino != st.st_ino) {
+                close(sub);
+                found = 1;
+                break;
+            }
+            if (export_fd_tree_matches(sub, depth + 1, parent_st,
+                                       have_target, tdev, tino,
+                                       have_entry, edev, eino)) {
                 found = 1;
             }
+            close(sub);
+            if (found) break;
         }
     }
     closedir(dir);
     return found;
 }
 
-/*
- * Return 1 when out_path aliases any storage-internal file/directory (lock,
- * report.lock, state, report.receipt, history/, events/, meta/, reports/,
- * etc.) directly, via relative/lexical paths, directory-entry symlinks, or
- * dereferenced targets, or via an existing hard link. Both the resolved
- * target and parent+basename entry are compared, and existing hard links are
- * matched against every regular file under the storage root.
- */
-static int export_out_aliases_storage(const char *storage_dir,
-                                      const char *out_path) {
-    char rooted[PATH_MAX];
-    if (realpath(storage_dir, rooted) == NULL) {
-        if (snprintf(rooted, sizeof(rooted), "%s", storage_dir) >=
-            (int)sizeof(rooted)) {
-            return 0;
+/* Return 1 when the held output parent dirfd itself is the storage root or a
+ * directory inside it, or when the destination entry (or its dereferenced
+ * symlink target) matches an inode/symlink-target under storage. */
+static int export_out_aliases_storage_fd(const char *storage_dir, int pfd,
+                                         const char *out_base) {
+    int sroot = open(storage_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sroot < 0) return 0;
+    struct stat pst;
+    if (fstat(pfd, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+        close(sroot);
+        return 1;
+    }
+    struct stat est;
+    int have_entry =
+        fstatat(pfd, out_base, &est, AT_SYMLINK_NOFOLLOW) == 0;
+    struct stat tst;
+    int have_target = 0;
+    if (have_entry) {
+        int tfd = openat(pfd, out_base, O_PATH | O_CLOEXEC);
+        if (tfd >= 0) {
+            if (fstat(tfd, &tst) == 0) have_target = 1;
+            close(tfd);
         }
     }
-    char ores[PATH_MAX];
-    int have_target = resolve_path_for_compare(out_path, ores,
-                                               sizeof(ores)) == 0;
-    char oentry[PATH_MAX];
-    int have_entry = resolve_entry_for_compare(out_path, oentry,
-                                               sizeof(oentry)) == 0;
-    if ((have_target && path_same_or_under(ores, rooted)) ||
-        (have_entry && path_same_or_under(oentry, rooted))) {
-        return 1;
-    }
-    struct stat ost;
-    int have_ost = (stat(out_path, &ost) == 0 && S_ISREG(ost.st_mode));
-    if (export_out_matches_storage_tree(rooted, ores, have_target, oentry,
-                                        have_entry,
-                                        have_ost ? &ost : NULL, 0)) {
-        return 1;
-    }
-    return 0;
+    int found = export_fd_tree_matches(
+        sroot, 0, &pst, have_target, tst.st_dev, tst.st_ino, have_entry,
+        est.st_dev, est.st_ino);
+    close(sroot);
+    return found;
 }
 
 static int export_host(csv_ctx_t *csv, const char *storage_dir, int64_t start,
@@ -1032,6 +985,26 @@ static int export_service(csv_ctx_t *csv, const char *storage_dir,
     return rc;
 }
 
+/* Test-only synchronization point after export opens the output parent dirfd
+ * and before the fd-based alias check. */
+static void export_before_alias_test_barrier(void) {
+    const char *dir = getenv("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER");
+    if (!dir || dir[0] == '\0') return;
+    char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
+    int rn = snprintf(ready, sizeof(ready), "%s/ready", dir);
+    int gn = snprintf(go, sizeof(go), "%s/go", dir);
+    if (rn <= 0 || (size_t)rn >= sizeof(ready) || gn <= 0 ||
+        (size_t)gn >= sizeof(go)) {
+        return;
+    }
+    int fd = open(ready, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 1000; i++) {
+        if (access(go, F_OK) == 0) break;
+        usleep(10000);
+    }
+}
+
 /* Test-only synchronization point after export holds+validates the output
  * parent dirfd and before creating/committing temp files. */
 static void export_parent_test_barrier(void) {
@@ -1145,31 +1118,8 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
                         strerror(saved));
         return -1;
     }
-    char parent_real[PATH_MAX];
-    char fdl[64];
-    snprintf(fdl, sizeof(fdl), "/proc/self/fd/%d", pfd);
-    if (realpath(fdl, parent_real) == NULL) {
-        int saved = errno;
-        close(pfd);
-        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
-                        strerror(saved));
-        return -1;
-    }
-    char actual_path[PATH_MAX];
-    int apn;
-    if (strcmp(parent_real, "/") == 0) {
-        apn = snprintf(actual_path, sizeof(actual_path), "/%s", out_base);
-    } else {
-        apn = snprintf(actual_path, sizeof(actual_path), "%s/%s", parent_real,
-                       out_base);
-    }
-    if (apn <= 0 || (size_t)apn >= sizeof(actual_path)) {
-        close(pfd);
-        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
-                        strerror(ENAMETOOLONG));
-        return -1;
-    }
-    if (export_out_aliases_storage(cfg->storage_dir, actual_path)) {
+    export_before_alias_test_barrier();
+    if (export_out_aliases_storage_fd(cfg->storage_dir, pfd, out_base)) {
         close(pfd);
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
         return -1;

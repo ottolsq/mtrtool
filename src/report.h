@@ -98,6 +98,7 @@ typedef struct {
     int64_t now_epoch;
     int64_t window_start;
     int64_t window_end;
+    int error_code;       /* scheduling/attempt storage error when attempted==0 */
     char today_date[16];
     char archive_path[STORAGE_PATH_MAX];
     char error[CONFIG_STR_MAX];
@@ -114,7 +115,10 @@ typedef struct {
 typedef struct {
     int in_flight;
     int state_retry;
-    int lock_held;
+    int lock_held;       /* report.lock is held by the async preparation child */
+    int lock_holder_pid; /* child holding report.lock until explicitly released */
+    int lock_holder_fd;  /* control pipe write end: close to release holder */
+    int64_t next_begin_epoch; /* cheap backoff after lock busy/error */
     storage_lock_t lock;
     storage_state_t state;
     int state_dirty;
@@ -170,15 +174,19 @@ int report_async_retry_state(const config_t *cfg, i18n_lang_t lang,
                              report_attempt_result_t *res);
 
 /* Cancel (SIGKILL/reap) any in-flight report send and release the report
- * lock; best-effort state update/retry on shutdown. */
-void report_async_cancel(const config_t *cfg, i18n_lang_t lang,
-                         report_async_t *ctx);
+ * lock. Durable delivery/failure state is persisted (waiting for the async
+ * finalizer's proof stage or using a bounded synchronous fallback) before any
+ * pending diagnostic event append is abandoned; returns STORAGE_OK when no
+ * durable delivery/retry record was lost, or STORAGE_ERR_IO on persistence
+ * failure. */
+int report_async_cancel(const config_t *cfg, i18n_lang_t lang,
+                        report_async_t *ctx);
 
 /* Like report_async_cancel(), but uses now_epoch as the current wall time for
  * any delivery/failure timestamp persisted during shutdown finalization
  * (daemon passes its current injected/real wall clock). */
-void report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
-                            int64_t now_epoch, report_async_t *ctx);
+int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
+                           int64_t now_epoch, report_async_t *ctx);
 
 /*
  * Daemon loop maintenance (non-blocking, bounded per call): advances the

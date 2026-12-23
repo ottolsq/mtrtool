@@ -463,7 +463,13 @@ static const i18n_entry_t k_entries[] = {
      "today's report was already sent; refusing duplicate send.\n"},
     {"daemon.report.state_failed",
      "mtrtool daemon: 每日报告已送达，但状态保存失败（将重试）：%s\n",
-     "mtrtool daemon: daily report delivered but state save failed (will retry): %s\n"}
+     "mtrtool daemon: daily report delivered but state save failed (will retry): %s\n"},
+    {"daemon.warn.events_dropped",
+     "mtrtool daemon: 警告：运行期事件队列丢弃了 %lu 条事件\n",
+     "mtrtool daemon: warning: dropped %lu queued runtime event(s)\n"},
+    {"report.err.cancel_state",
+     "mtrtool report: 关闭时未能持久化报告发送/重试状态：%s\n",
+     "mtrtool report: failed to persist report delivery/retry state during shutdown: %s\n"}
 };
 
 static i18n_lang_t g_lang = I18N_LANG_ZH;
