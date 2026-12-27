@@ -8,8 +8,8 @@
 ## 当前状态
 - **版本 0.5.1：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
   服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警。
-- **已验证与待验证：** 测试使用 fake curl、注入时钟与 fixtures，不访问真实网络；真实 systemd 安装、7 天留存、真实飞书投递、
-  真实 GPU 硬件与长时间 7d 历史仍需维护者验证。详见 [docs/known-issues.md](docs/known-issues.md)。
+- **已验证与待验证：** 测试使用 fake curl、注入时钟与 fixtures；systemd 服务与每日飞书投递已真实验证（2026-12-23 起）；
+  7 天留存、真实告警/GPU/TTY 与 7d 历史仍待验证，12-26 限频重试成功。详见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 依赖与快速开始
 - Ubuntu 24.04；构建工具 `gcc`（本机 13.3 验证）+ `make`；头文件/库 `libncurses-dev`、`libssl-dev`。
@@ -133,9 +133,9 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 记录取代）表示未确认发送，请人工核对处理。详见 [docs/implementation.md](docs/implementation.md)。
 
 ## 已知限制
-- 维护者尚未真实验证：systemd 安装/启停与 journalctl、真实 7 天留存运行、真实飞书 webhook 投递、真实 GPU 硬件、真实 7d 历史数据量、
-  真实主机时钟回退/跨午夜（测试使用注入时钟、fixtures、fake curl 与合成 PTY 历史文件）。
-- GPU 历史未落盘（仅实时）；daemon 停止期间不补采；v0.4a 合并时接受的已知审查限制（4 P1 + 16 P2 + 5 P3）记录在
+- 已真实验证（2026-12-23 起）：systemd 服务与每日飞书报告投递（12-26 限频重试成功）；待验证：真实 7 天留存、
+  真实 WARN/CRIT 告警、真实 GPU 硬件、真实 7d 历史数据量、真实物理终端 TUI 观感与主机时钟回退/跨午夜。
+- GPU 历史仅实时不落盘；停止期间不补采；已知问题与技术债（含 4 P1 + 16 P2 + 5 P3、运行观察与 backlog）见
   [docs/known-issues.md](docs/known-issues.md)。
 
 ## 路线图与文档
@@ -144,8 +144,8 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 
 文档索引：[architecture.md](docs/architecture.md)（v0.2/v0.3，未改动）、[architecture-v0.4.md](docs/architecture-v0.4.md)
 （已确认 v0.4 设计原文）、[implementation.md](docs/implementation.md)（存储、daemon、日报状态机、export/report、TUI、环境变量与测试
-hook）、[testing.md](docs/testing.md)（测试运行、集成/PTY、测试专用 env）、[known-issues.md](docs/known-issues.md)（v0.4a 合并时
-已知限制）、[CHANGELOG.md](CHANGELOG.md)、[`config.example.ini`](config.example.ini)、
+hook）、[testing.md](docs/testing.md)（测试运行、集成/PTY、测试专用 env）、[known-issues.md](docs/known-issues.md)（已知问题与
+技术债）、[CHANGELOG.md](CHANGELOG.md)、[`config.example.ini`](config.example.ini)、
 [`systemd/mtrtool.service`](systemd/mtrtool.service)。
 
 ## 许可证

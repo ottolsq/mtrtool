@@ -9,8 +9,8 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 ## Current status
 - **Version 0.5.1:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
   merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts.
-- **Validated vs pending:** tests use fake curl, injected clocks and fixtures with no real network calls; real systemd install, 7-day retention,
-  real Feishu delivery, real GPU hardware and long-running 7d history still need maintainer verification. See [docs/known-issues.md](docs/known-issues.md).
+- **Validated vs pending:** tests use fake curl, injected clocks and fixtures; systemd service (since 2026-12-23) and daily Feishu reports
+  (12-26 rate-limit retry) are verified; 7-day retention, alerts, GPU/TTY and long 7d history remain pending. See [docs/known-issues.md](docs/known-issues.md).
 
 ## Requirements and quick start
 - Ubuntu 24.04; build with `gcc` (13.3 tested) + `make`; headers `libncurses-dev` and `libssl-dev`.
@@ -129,10 +129,10 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 (intermediate dev format, superseded before merge) means an unconfirmed send; reconcile manually. See [docs/implementation.md](docs/implementation.md).
 
 ## Known limitations
-- Not yet validated by the maintainer: real systemd install/enable/stop/journalctl, a real 7-day retention run, real Feishu webhook delivery, real GPU
-  hardware, real 7d history volume, and real host clock rollback/midnight rollover (tests use injected clocks, fixtures, fake curl and synthetic PTY files).
-- GPU history is not persisted (live-only); no sampling backfill while the daemon is stopped; known review limitations accepted at v0.4a merge
-  (4 P1 + 16 P2 + 5 P3) are documented in [docs/known-issues.md](docs/known-issues.md).
+- Verified on the host since 2026-12-23: systemd service and daily Feishu report delivery (12-26 rate-limited, retry succeeded). Not yet validated: a
+  real 7-day retention run, real alerts, real GPU hardware, 7d history volume, real TTY look, and host clock rollback/midnight rollover.
+- GPU history is live-only; no backfill while stopped; known issues and technical debt (v0.4a review 4 P1 + 16 P2 + 5 P3, runtime notes,
+  verification status, backlog) are in [docs/known-issues.md](docs/known-issues.md).
 
 ## Roadmap and documentation
 - **Next:** event-log enhancements, Docker container-name mapping, nftables/cloud-monitoring bandwidth definitions, multi-host support, Web UI (separate
@@ -141,7 +141,7 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 
 Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (approved v0.4 design, verbatim),
 [implementation.md](docs/implementation.md) (storage, daemon, report state machine, export/report, TUI, env hooks), [testing.md](docs/testing.md) (tests,
-integration/PTY, test-only env), [known-issues.md](docs/known-issues.md) (v0.4a merge-time limitations), [CHANGELOG.md](CHANGELOG.md),
+integration/PTY, test-only env), [known-issues.md](docs/known-issues.md) (known issues and technical debt), [CHANGELOG.md](CHANGELOG.md),
 [`config.example.ini`](config.example.ini), [`systemd/mtrtool.service`](systemd/mtrtool.service).
 
 ## License
