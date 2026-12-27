@@ -179,10 +179,10 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
 - **TUI v0.4b (version 0.5.1):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
-  monochrome fallback without colors; no theme switching). Startup splash shows the static ANSI Shadow logo (69×6 cells, U+2588 main
-  green mass + box-drawing shadow in gray), version and dismiss hint without any tagline/slogan; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.1` mark; help/about text keeps the version/v0.4b
-  redesign note (no tagline); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
+  monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
+  green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.1` mark; help/about shows only `mtrtool 0.5.1`
+  (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
   buffers and repaints.

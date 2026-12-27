@@ -1655,10 +1655,8 @@ static void draw_splash(ui_state_t *st) {
     erase();
     if (LINES <= 0 || COLS <= 0) return;
     const logo_t *logo = logo_get();
-    const char *hint = i18n_get("splash.hint");
-    int hint_w = (int)utf8_display_width(hint);
     int logo_rows = logo->rows;
-    int content_h = logo_rows + 3;
+    int content_h = logo_rows + 2;
     int top = (LINES - content_h) / 2;
     if (top < 0) top = 0;
     if (COLS >= logo->width + 2 && LINES >= content_h + 2) {
@@ -1674,23 +1672,13 @@ static void draw_splash(ui_state_t *st) {
         if (vc < 0) vc = 0;
         draw_text_screen(ver_row, vc, COLS - vc, ver,
                          cp_attr(st, UI_COLOR_WHITE, 0));
-        int hc = (COLS - hint_w) / 2;
-        if (hc < 0) hc = 0;
-        draw_text_screen(ver_row + 1, hc, COLS - hc, hint,
-                         cp_attr(st, UI_COLOR_GRAY, A_DIM));
     } else {
         int row = LINES / 2;
         int title_w = (int)utf8_display_width("mtrtool");
         int tc = (COLS - title_w) / 2;
         if (tc < 0) tc = 0;
-        draw_text_screen(row - 1, tc, COLS - tc, "mtrtool",
+        draw_text_screen(row, tc, COLS - tc, "mtrtool",
                          cp_attr(st, UI_COLOR_GREEN, A_BOLD));
-        if (row < LINES) {
-            int hc = (COLS - hint_w) / 2;
-            if (hc < 0) hc = 0;
-            draw_text_screen(row, hc, COLS - hc, hint,
-                             cp_attr(st, UI_COLOR_GRAY, A_DIM));
-        }
     }
 }
 

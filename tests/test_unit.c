@@ -17199,15 +17199,23 @@ static void test_logo_and_ui_model(void) {
         CHECK(count_substr_test(rendered, "\n") == LOGO_ROWS - 1);
         CHECK(logo_render_plain(rendered, 10) == 0);
     }
-    /* The retired tagline must not creep back into help/about. */
+    /* Help/about shows only the version: no retired tagline or version slogan. */
     i18n_set_lang(I18N_LANG_EN);
     const char *about_en = i18n_get("help.about");
-    CHECK(strstr(about_en, "mtrtool 0.5.1") != NULL);
+    CHECK(strcmp(about_en, "mtrtool 0.5.1") == 0);
+    CHECK(strstr(about_en, "v0.4b") == NULL);
+    CHECK(strstr(about_en, "five-page") == NULL);
+    CHECK(strstr(about_en, "TUI") == NULL);
     CHECK(strstr(about_en, "Lightweight") == NULL);
     CHECK(strstr(about_en, "lightweight") == NULL);
     i18n_set_lang(I18N_LANG_ZH);
     const char *about_zh = i18n_get("help.about");
-    CHECK(strstr(about_zh, "mtrtool 0.5.1") != NULL);
+    CHECK(strcmp(about_zh, "mtrtool 0.5.1") == 0);
+    CHECK(strstr(about_zh, "v0.4b") == NULL);
+    CHECK(strstr(about_zh,
+                 "\xE4\xBA\x94\xE9\xA1\xB5") == NULL); /* 五页 */
+    CHECK(strstr(about_zh,
+                 "\xE6\x94\xB9\xE7\x89\x88") == NULL); /* 改版 */
     CHECK(strstr(about_zh,
                  "\xE8\xBD\xBB\xE9\x87\x8F\xE5\x8D\x95\xE6\x9C\xBA") == NULL);
 
@@ -17488,7 +17496,7 @@ static void test_logo_and_ui_model(void) {
         "table.pid", "label.gpu.util", "label.gpu.mem", "label.gpu.temp",
         "history.disabled", "history.none", "history.unavailable",
         "history.insufficient", "history.stale", "msg.refresh_mounts",
-        "msg.reset_live", "splash.hint", "help.service_sort", "help.key.range",
+        "msg.reset_live", "help.service_sort", "help.key.range",
         "help.key.refresh", "help.key.disk", "help.windows", "help.history",
         "help.legend", "help.gpu.note", "diskio.legend", "services.detail_title"
     };
@@ -17499,6 +17507,11 @@ static void test_logo_and_ui_model(void) {
             CHECK(s && strcmp(s, new_keys[i]) != 0 && s[0] != '\0');
         }
     }
+    /* The splash dismiss hint key was removed entirely. */
+    i18n_set_lang(I18N_LANG_EN);
+    CHECK(strcmp(i18n_get("splash.hint"), "splash.hint") == 0);
+    i18n_set_lang(I18N_LANG_ZH);
+    CHECK(strcmp(i18n_get("splash.hint"), "splash.hint") == 0);
     i18n_set_lang(I18N_LANG_ZH);
 }
 
@@ -18607,13 +18620,21 @@ static void test_ui_pty(void) {
     const char *argv_a[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
     CHECK(pty_spawn(&t, argv_a, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "Press any key to continue", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
     {
         char splash[32768];
         pty_drain(&t, 100);
         pty_grid_text(&t, splash, sizeof(splash));
-        CHECK(strstr(splash, "Press any key to continue") != NULL);
+        CHECK(strstr(splash, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
         CHECK(strstr(splash, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(splash, "Press any key to continue") == NULL);
+        CHECK(strstr(splash, "entering dashboard") == NULL);
+        CHECK(strstr(splash,
+                     "\xE6\x8C\x89\xE4\xBB\xBB\xE6\x84\x8F\xE9\x94\xAE\xE7\xBB\xA7"
+                     "\xE7\xBB\xAD") == NULL);
+        CHECK(strstr(splash,
+                     "\xE5\x8D\xB3\xE5\xB0\x86\xE8\xBF\x9B\xE5\x85\xA5\xE4\xBB\xAA"
+                     "\xE8\xA1\xA8\xE7\x9B\x98") == NULL);
         CHECK(strstr(splash, "Lightweight host monitor") == NULL);
         CHECK(strstr(splash,
                      "\xE8\xBD\xBB\xE9\x87\x8F\xE5\x8D\x95\xE6\x9C\xBA\xE7\xBB\x88"
@@ -18766,6 +18787,9 @@ static void test_ui_pty(void) {
         CHECK(strstr(screen, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
         CHECK(strstr(screen, "Pages:") != NULL);
         CHECK(strstr(screen, "any other key closes") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(screen, "v0.4b") == NULL);
+        CHECK(strstr(screen, "five-page") == NULL);
         CHECK(strstr(screen, "Lightweight host monitor") == NULL);
         CHECK(strstr(screen, "Daemon not running or no history") != NULL);
     }
@@ -18876,6 +18900,36 @@ static void test_ui_pty(void) {
     CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?25h") != NULL);
     pty_free(&t);
 
+    /* ============ Scenario A1: zh splash hides hint and auto-dismisses === */
+    {
+        const char *argv_a1[] = {"./mtrtool", "tui", "--lang", "zh",
+                                 "--config", cfg_a, NULL};
+        CHECK(pty_spawn(&t, argv_a1, "xterm-256color", 24, 80) == 0);
+        CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+        {
+            char splash[32768];
+            pty_drain(&t, 100);
+            pty_grid_text(&t, splash, sizeof(splash));
+            CHECK(strstr(splash, "mtrtool 0.5.1") != NULL);
+            CHECK(strstr(splash, "Press any key to continue") == NULL);
+            CHECK(strstr(splash, "entering dashboard") == NULL);
+            CHECK(strstr(splash,
+                         "\xE6\x8C\x89\xE4\xBB\xBB\xE6\x84\x8F\xE9\x94\xAE\xE7\xBB\xA7"
+                         "\xE7\xBB\xAD") == NULL);
+            CHECK(strstr(splash,
+                         "\xE5\x8D\xB3\xE5\xB0\x86\xE8\xBF\x9B\xE5\x85\xA5\xE4\xBB\xAA"
+                         "\xE8\xA1\xA8\xE7\x9B\x98") == NULL);
+        }
+        /* No key sent: splash dismisses after ~2 s and enters the zh TUI. */
+        CHECK(pty_wait_text(&t, "CPU \xE5\x88\xA9\xE7\x94\xA8\xE7\x8E\x87",
+                            3500));
+        pty_send_str(&t, "q");
+        CHECK(pty_finish(&t, 2500, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        pty_free(&t);
+    }
+
     /* ================= Scenario A2: stale history notice placement ======= */
     {
         storage_host_record_t hr =
@@ -18896,7 +18950,8 @@ static void test_ui_pty(void) {
     {
         const char *argv_s2[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s2, "xterm-256color", 24, 80) == 0);
-        CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
+        CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         CHECK(pty_wait_text(&t, "Daemon not running or history stale", 2000));
@@ -18953,7 +19008,22 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
     const char *argv_b[] = {"./mtrtool", "tui", "--config", cfg_b, NULL};
     CHECK(pty_spawn(&t, argv_b, "xterm-256color", 30, 120) == 0);
-    CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
+    CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+    {
+        char splash[32768];
+        pty_drain(&t, 100);
+        pty_grid_text(&t, splash, sizeof(splash));
+        CHECK(strstr(splash, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(splash, "Press any key to continue") == NULL);
+        CHECK(strstr(splash, "entering dashboard") == NULL);
+        CHECK(strstr(splash,
+                     "\xE6\x8C\x89\xE4\xBB\xBB\xE6\x84\x8F\xE9\x94\xAE\xE7\xBB\xA7"
+                     "\xE7\xBB\xAD") == NULL);
+        CHECK(strstr(splash,
+                     "\xE5\x8D\xB3\xE5\xB0\x86\xE8\xBF\x9B\xE5\x85\xA5\xE4\xBB\xAA"
+                     "\xE8\xA1\xA8\xE7\x9B\x98") == NULL);
+    }
     pty_send_str(&t, " "); /* dismiss splash */
     CHECK(pty_wait_text(&t, "System", 2500));
     CHECK(pty_wait_text(&t, "7d (300s)", 1500));
@@ -19057,7 +19127,8 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
     const char *argv_c[] = {"./mtrtool", "tui", "--config", cfg_c, NULL};
     CHECK(pty_spawn(&t, argv_c, "xterm-256color", 24, 80) == 0);
-    CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
+    CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 2500));
     CHECK(pty_wait_text(&t, "History shorter than 1h", 2000));
@@ -19186,7 +19257,8 @@ static void test_ui_pty(void) {
     for (int si = 0; si < 2; si++) {
         const char *argv_s[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s, "xterm-256color", 24, 80) == 0);
-        CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
+        CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         int sigsent = si == 0 ? SIGINT : SIGTERM;
@@ -19223,7 +19295,8 @@ static void test_ui_pty(void) {
         /* Monochrome vt100 terminal: no colors, must render and exit cleanly. */
         const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_e, "vt100", 24, 80) == 0);
-        CHECK(pty_wait_text(&t, "Press any key to continue", 2500));
+        CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 3000));
         CHECK(t.raw != NULL && strstr(t.raw, "\x1b[31m") == NULL);

@@ -7,20 +7,10 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 `/proc`, `/sys`, cgroup v2 and filesystem stats, and never kills processes or changes services.
 
 ## Current status
-- **v0.4b / version 0.5.1 (this release):** five-page TUI redesign — ANSI Shadow splash/logo (fixed theme: black background, white/green
-  accents, semantic warn yellow / crit red / gray axes), System, Network & GPU, Disks (per-mount Braille donuts + `f` refresh), Disk IO
-  (aggregate or per-disk via `d`) and Services (PID, all columns sortable asc/desc, ellipsis truncation + full name/cgroup detail).
-  Charts show X time ticks, nice Y ticks with units, fixed resource bounds (CPU/mem%/swap%/disk busy/IO busy 0–100%, memory/swap used
-  0–total), threshold lines/annotations, current/min/max/avg summaries, and 1h/24h/7d history (10s/1m/5m buckets) merged with live data;
-  gaps stay blank. Help overlay (`?`) includes logo, keys, windows and system info; live `l` language switch. TUI polish in 0.5.1
-  removes the splash/help tagline, stops repainting the help overlay at scroll boundaries, and shows the history status notice only
-  on history-backed pages (1/2/4) so pages 3 and 5 keep their own status hints.
-- **v0.4a (merged, PR #5, 2026-12-23):** `mtrtool daemon` (`watch` alias), fixed-size binary history + meta, JSONL events, local-date retention
-  cleanup, single-instance/report locks, `export` CSV, `report`, daily 24 h report (10:00 local default, Feishu delivery + 30-day archive),
-  systemd unit example, `[storage]`/`[report]`/`[ui]` config sections.
-- **Validated vs pending:** tests use fake curl, injected clocks, fixtures and workspace temporary directories with no real Feishu or network
-  calls; real systemd installation, a 7-day retention run, real Feishu delivery, real GPU hardware and long-running real 7d history still need
-  maintainer verification. See [docs/known-issues.md](docs/known-issues.md).
+- **Version 0.5.1:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
+  merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts.
+- **Validated vs pending:** tests use fake curl, injected clocks and fixtures with no real network calls; real systemd install, 7-day retention,
+  real Feishu delivery, real GPU hardware and long-running 7d history still need maintainer verification. See [docs/known-issues.md](docs/known-issues.md).
 
 ## Requirements and quick start
 - Ubuntu 24.04; build with `gcc` (13.3 tested) + `make`; headers `libncurses-dev` and `libssl-dev`.
@@ -42,13 +32,10 @@ Notes: `make test` runs from the repo root (fixtures `tests/fixtures/`, temp `bu
 (`mtrtool 0.5.1`) need no TTY. Default `storage.dir=/var/lib/mtrtool` needs write access (use a temp `[storage] dir` or `enabled=false` for one-off
 runs). Exit codes and `report.err.cancel_state`: see [docs/implementation.md](docs/implementation.md).
 
-TUI keys (v0.4b): `1`–`5` pages System / Network & GPU / Disks / Disk IO / Services; `←/→` time range 1h / 24h / 7d; `↑/↓`
-select/scroll; `l` toggle zh/en live; `p` pause/resume (freezes display/sampling); `r` reset live baselines/rings (history stays visible;
-storage files are not modified); `f` refresh mount usage immediately (plus 5 s auto); `d` Disk IO page cycles aggregate / each physical disk;
-Services page `t/c/m/i/o/n/P` sort Tasks / %CPU / Memory / Input / Output / Name / PID (press the same key again to toggle asc/desc; `p` remains
-pause); `?` scrollable help overlay (`↑/↓`/`PgUp/PgDn`/`j/k`, `l` toggles language inside help, any other key closes; scroll keys at the
-top/bottom boundary do not repaint); `q` quit and restore terminal/cursor (also SIGINT/SIGTERM). A splash screen with the ANSI Shadow
-logo appears at startup and is dismissed by any key or after ~2 s.
+TUI keys: `1`–`5` pages (System / Network & GPU / Disks / Disk IO / Services), `←/→` range 1h/24h/7d, `↑/↓` select/scroll, `l` language,
+`p` pause, `r` reset live rings, `f` refresh mounts, `d` Disk IO aggregate/disk, `?` scrollable help, `q` quit; Services sort keys
+`t/c/m/i/o/n/P` (Tasks/%CPU/Memory/Input/Output/Name/PID, same key toggles asc/desc; `p` stays pause). The startup splash shows only the
+ANSI Shadow logo and version line and is dismissed by any key or after ~2 s.
 
 ## Configuration
 - User path: `~/.config/mtrtool/config.ini` (or `--config <path>`); the systemd service uses `/etc/mtrtool/config.ini`. Precedence: CLI >
@@ -108,19 +95,15 @@ The daemon sends a daily 24 h text report at `daily_time` (10:00 local default, 
 `reports/report-YYYYMMDD-HHMM.txt` before sending. `mtrtool report` prints it with no side effects; `report --send` archives and sends it. Delivery uses
 per-date records in `report-state/YYYY-MM-DD`; see [docs/implementation.md](docs/implementation.md) for the state machine/recovery.
 
-## History storage (v0.4a) and TUI history views (v0.4b)
+## History storage and TUI history views
 - Root defaults to `/var/lib/mtrtool` (absolute; `MTRTOOL_STORAGE_DIR` overrides; dirs `0700`, files `0600`); `[storage] enabled=false` disables storage while
   the daemon still collects/alerts. `daemon`/`watch` hold a single-instance lock; `report --send` uses `report.lock`.
 - Persisted: 5 s raw samples in `history/*.bin` (7 days default), JSONL events in `events/events-YYYYMMDD.log` and report archives in
   `reports/report-YYYYMMDD-HHMM.txt` (30 days each). Cleanup runs at daemon startup + hourly (`(today - file_date) > retention_days` deletes).
-- Only raw samples are written. The TUI aggregates on read through the existing history API: 1h→10 s, 24h→60 s, 7d→300 s buckets
-  (avg/min/max; empty buckets stay gaps, never zeros), loads the selected window at startup/range change and refreshes the window every 5 s
-  while a chart page is visible, merging the live 1 s ring for the newest tail. `[ui] default_range` selects the initial window.
-- If the daemon is not running, storage is disabled/unavailable, or history is shorter than the selected window, the history-backed
-  pages (1 System, 2 Network & GPU, 4 Disk IO) show a localized status notice and keep rendering live charts (no fabricated data;
-  unavailable values show `--`). Pages 3 Disks and 5 Services are real-time only and always keep their own hints (mounts hint, sort
-  keys); the help overlay still shows the history notice. GPU history is not persisted (v0.4a record format has no GPU fields), so GPU
-  charts are live-only for the current TUI run.
+- Only raw samples are written; the TUI aggregates on read (1h→10 s, 24h→60 s, 7d→300 s buckets, avg/min/max; empty buckets stay gaps), refreshes
+  the selected window every 5 s while a chart page is visible and merges the live 1 s ring; `[ui] default_range` selects the initial window.
+- History-backed pages (1 System, 2 Network & GPU, 4 Disk IO) show a localized notice when the daemon is not running, storage is disabled/unavailable or
+  history is shorter than the window, and keep rendering live charts (no fabricated data). GPU history is not persisted, so GPU charts are live-only.
 - Layout, formats, events, export/report and safety rules: [docs/implementation.md](docs/implementation.md); design:
   [docs/architecture-v0.4.md](docs/architecture-v0.4.md).
 
@@ -147,18 +130,13 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 
 ## Known limitations
 - Not yet validated by the maintainer: real systemd install/enable/stop/journalctl, a real 7-day retention run, real Feishu webhook delivery, real GPU
-  hardware, real 7d history volume, and real host clock rollback/midnight rollover (tests use injected clocks, fixtures, fake curl and synthetic PTY
-  history files).
-- GPU history is not persisted by the v0.4a storage format (GPU charts are live-only); no sampling backfill while the daemon is stopped (by design);
-  the TUI's 5 s history refresh scans the selected window through the existing aggregation API (bounded by raw retention).
-- Known review limitations accepted at v0.4a merge (4 P1 + 16 P2 + 5 P3) remain documented in [docs/known-issues.md](docs/known-issues.md); v0.4b did not
-  touch the daemon/storage/report/export state machines.
+  hardware, real 7d history volume, and real host clock rollback/midnight rollover (tests use injected clocks, fixtures, fake curl and synthetic PTY files).
+- GPU history is not persisted (live-only); no sampling backfill while the daemon is stopped; known review limitations accepted at v0.4a merge
+  (4 P1 + 16 P2 + 5 P3) are documented in [docs/known-issues.md](docs/known-issues.md).
 
 ## Roadmap and documentation
-- **v0.4b (implemented as version 0.5.0; TUI polish 0.5.1):** five-page TUI redesign, ANSI Shadow splash/logo, fixed black/white/green theme, axes/units/ticks,
-  1h/24h/7d history merge with gaps, Services PID/column sorting/detail, mount donuts + `f` refresh, help/keys.
-- **Later:** event-log enhancements, Docker container-name mapping, nftables/cloud-monitoring bandwidth definitions, multi-host support, Web UI
-  (separate design). Past releases: v0.1 skeleton, v0.2 collectors + 3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI;
+- **Next:** event-log enhancements, Docker container-name mapping, nftables/cloud-monitoring bandwidth definitions, multi-host support, Web UI (separate
+  design). Past releases: v0.1 skeleton, v0.2 collectors + 3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0/0.5.1);
   see [CHANGELOG.md](CHANGELOG.md).
 
 Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (approved v0.4 design, verbatim),
