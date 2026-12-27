@@ -98,6 +98,7 @@ typedef struct {
     double w_last_value;
     /* Latest published sample values (for independent persistence iteration). */
     unsigned int tasks;
+    unsigned int pid;
     double cpu_pct;
     double memory_bytes;
     double input_bps;
@@ -1848,6 +1849,67 @@ static int read_at_file(int dirfd, const char *name, char *buf, size_t bufsz) {
     return rc;
 }
 
+/*
+ * cgroup v2 leader PID: read cgroup.procs (bounded first 8 KiB) and take the
+ * smallest valid positive PID found. Missing/unreadable/malformed files yield
+ * 0 (rendered as "--"). The service itself is still kept when pids.current>0;
+ * PID availability never changes identity or top-K selection.
+ */
+static unsigned int read_cgroup_leader_pid(int dirfd) {
+    char buf[8192];
+    int fd = openat(dirfd, "cgroup.procs", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int n = read_fd_all(fd, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0) return 0;
+    size_t len = (size_t)n;
+    int truncated = (len + 1 >= sizeof(buf)) && buf[len - 1] != '\n';
+    unsigned int best = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && buf[i] != '\n') i++;
+        size_t end = i;
+        int complete = 1;
+        if (i < len) {
+            i++;
+        } else if (truncated) {
+            complete = 0;
+        }
+        if (!complete) break;
+        while (start < end &&
+               (buf[start] == ' ' || buf[start] == '\t' || buf[start] == '\r')) {
+            start++;
+        }
+        while (end > start &&
+               (buf[end - 1] == ' ' || buf[end - 1] == '\t' ||
+                buf[end - 1] == '\r')) {
+            end--;
+        }
+        if (end == start || end - start >= 20) continue;
+        char tok[24];
+        memcpy(tok, buf + start, end - start);
+        tok[end - start] = '\0';
+        int all_digits = 1;
+        for (size_t k = 0; k < end - start; k++) {
+            if (!isdigit((unsigned char)tok[k])) {
+                all_digits = 0;
+                break;
+            }
+        }
+        if (!all_digits) continue;
+        char *ep = NULL;
+        errno = 0;
+        unsigned long v = strtoul(tok, &ep, 10);
+        if (errno != 0 || ep == tok || *ep != '\0' || v == 0 ||
+            v > (unsigned long)INT_MAX) {
+            continue;
+        }
+        if (best == 0 || v < best) best = (unsigned int)v;
+    }
+    return best;
+}
+
 /* Parse one non-empty io.stat line; returns 0 entry, 1 blank, -2 malformed. */
 static int parse_io_stat_line(const char *line, int *have_r, double *sum_r,
                               int *have_w, double *sum_w) {
@@ -2165,6 +2227,7 @@ int collectors_ctx_for_each_service(const collectors_ctx_t *ctx,
         memset(&sample, 0, sizeof(sample));
         copy_str(sample.svc.name, sizeof(sample.svc.name), ss->display);
         sample.svc.tasks = ss->tasks;
+        sample.svc.pid = ss->pid;
         sample.svc.cpu_pct = ss->cpu_pct;
         sample.svc.memory_bytes = ss->memory_bytes;
         sample.svc.input_bps = ss->input_bps;
@@ -2327,6 +2390,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
             unsigned long long pids = 0;
             if (read_at_file(cfd, "pids.current", pbuf, sizeof(pbuf)) >= 0 &&
                 parse_u64_field(pbuf, "", &pids) == 0 && pids > 0) {
+                unsigned int leader_pid = read_cgroup_leader_pid(cfd);
                 int slot = service_index_find(ctx, h);
                 int added = 0;
                 if (slot >= 0) {
@@ -2403,6 +2467,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                         have_w, sum_w, now, 1.0);
 
                     ss->tasks = (unsigned int)pids;
+                    ss->pid = leader_pid;
                     ss->cpu_pct = cpu_pct;
                     ss->memory_bytes = mem_bytes;
                     ss->input_bps = in_bps;
@@ -2414,6 +2479,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                     memset(&svc, 0, sizeof(svc));
                     copy_str(svc.name, sizeof(svc.name), display);
                     svc.tasks = (unsigned int)pids;
+                    svc.pid = leader_pid;
                     svc.cpu_pct = cpu_pct;
                     svc.memory_bytes = mem_bytes;
                     svc.input_bps = in_bps;
@@ -3040,6 +3106,13 @@ double collectors_ctx_next_due(const collectors_ctx_t *ctx) {
         }
     }
     return any ? best : 0.0;
+}
+
+void collectors_ctx_request_disk_usage_refresh(collectors_ctx_t *ctx) {
+    if (!ctx) return;
+    /* Next collect_at() sees the disk-usage group as due and starts/parses
+     * mount probe helpers asynchronously; in-flight slots are not duplicated. */
+    ctx->has_disk_usage_time = 0;
 }
 
 int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,

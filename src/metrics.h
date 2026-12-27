@@ -57,6 +57,7 @@ typedef struct {
 typedef struct {
     char name[128];      /* systemd unit, Docker cgroup scope, or 12-char ID */
     unsigned int tasks;  /* cgroup v2 pids.current */
+    unsigned int pid;    /* cgroup v2 leader PID (min of cgroup.procs); 0 = -- */
     double cpu_pct;      /* delta usage_usec / (delta t * 1e6) * 100 */
     double memory_bytes; /* cgroup v2 memory.current */
     double input_bps;    /* delta io.stat rbytes / delta t */
@@ -282,6 +283,29 @@ int metrics_service_less(const metrics_service_t *a, const metrics_service_t *b,
                          metrics_sort_mode_t mode);
 void metrics_sort_services(metrics_service_t *services, size_t count,
                            metrics_sort_mode_t mode);
+
+/*
+ * v0.4b Services table sorting: every displayed column can be sorted in
+ * either direction. Missing values (pid == 0 or non-finite numeric fields)
+ * always sort last; ties break deterministically by display name and cgroup
+ * identity (ascending). Name sorting uses strcmp.
+ */
+typedef enum {
+    METRICS_SVC_SORT_PID = 0,
+    METRICS_SVC_SORT_NAME,
+    METRICS_SVC_SORT_TASKS,
+    METRICS_SVC_SORT_CPU,
+    METRICS_SVC_SORT_MEMORY,
+    METRICS_SVC_SORT_INPUT,
+    METRICS_SVC_SORT_OUTPUT,
+    METRICS_SVC_SORT_COLUMN_COUNT
+} metrics_svc_column_t;
+
+int metrics_service_column_less(const metrics_service_t *a,
+                                const metrics_service_t *b,
+                                metrics_svc_column_t column, int descending);
+void metrics_sort_services_by(metrics_service_t *services, size_t count,
+                              metrics_svc_column_t column, int descending);
 
 #ifdef __cplusplus
 }

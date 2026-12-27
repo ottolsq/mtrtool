@@ -493,3 +493,144 @@ int braille_chart_render_timed_thresholds(const double *timestamps,
                              max_gap, has_warn, warn, has_crit, crit,
                              width_chars, height_chars, out, outsz, cell_flags);
 }
+
+int braille_chart_render_scaled(const double *timestamps, const double *values,
+                                size_t n, double start_time, double end_time,
+                                double max_gap, double y_min, double y_max,
+                                int has_warn, double warn, int has_crit,
+                                double crit, int width_chars, int height_chars,
+                                char *out, size_t outsz,
+                                unsigned char *cell_flags) {
+    if (!out || width_chars < 1 || height_chars < 1 ||
+        width_chars > BRAILLE_CANVAS_MAX_WIDTH ||
+        height_chars > BRAILLE_CANVAS_MAX_HEIGHT) {
+        return -1;
+    }
+    if (n > 0 && (!timestamps || !values)) return -1;
+    if (!isfinite(start_time) || !isfinite(end_time) ||
+        end_time <= start_time || !isfinite(max_gap) || max_gap < 0.0 ||
+        !isfinite(y_min) || !isfinite(y_max) || !(y_max > y_min)) {
+        return -1;
+    }
+    size_t required = braille_canvas_render_size(width_chars, height_chars);
+    if (required == 0 || outsz < required) return -1;
+
+    braille_canvas_t canvas;
+    if (braille_canvas_init(&canvas, width_chars, height_chars) != 0) return -1;
+    if (cell_flags) {
+        memset(cell_flags, 0, (size_t)width_chars * (size_t)height_chars);
+    }
+    int use_warn = has_warn && isfinite(warn) && warn >= y_min && warn <= y_max;
+    int use_crit = has_crit && isfinite(crit) && crit >= y_min && crit <= y_max;
+    int pixel_w = canvas.pixel_width;
+    int pixel_h = canvas.pixel_height;
+
+    if (use_warn) {
+        int wy = map_value_to_y(warn, y_min, y_max, 0, pixel_h);
+        draw_dashed_threshold(&canvas, wy, BRAILLE_CELL_WARN_LINE, cell_flags);
+    }
+    if (use_crit) {
+        int cy = map_value_to_y(crit, y_min, y_max, 0, pixel_h);
+        draw_dashed_threshold(&canvas, cy, BRAILLE_CELL_CRIT_LINE, cell_flags);
+    }
+
+    if (n > 0) {
+        int prev_valid = 0;
+        int prev_x = 0, prev_y = 0;
+        double prev_t = 0.0, prev_v = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            double t = timestamps[i];
+            double v = values[i];
+            if (!isfinite(t) || t < start_time || t > end_time ||
+                !isfinite(v)) {
+                prev_valid = 0;
+                continue;
+            }
+            double frac = (t - start_time) / (end_time - start_time);
+            if (frac < 0.0) frac = 0.0;
+            if (frac > 1.0) frac = 1.0;
+            long lx = lround(frac * (double)(pixel_w - 1));
+            if (lx < 0) lx = 0;
+            if (lx > pixel_w - 1) lx = pixel_w - 1;
+            int x = (int)lx;
+            double vc = v;
+            if (vc < y_min) vc = y_min;
+            if (vc > y_max) vc = y_max;
+            int y = map_value_to_y(vc, y_min, y_max, 0, pixel_h);
+            unsigned char breach =
+                breach_bits_for(v, use_warn, warn, use_crit, crit);
+            int connect = 0;
+            if (prev_valid) {
+                double gap = t - prev_t;
+                if (gap >= 0.0 && (max_gap <= 0.0 || gap <= max_gap)) {
+                    connect = 1;
+                }
+            }
+            if (connect) {
+                draw_segment_split(&canvas, prev_x, prev_y, prev_v, x, y, v,
+                                   use_warn, warn, use_crit, crit, y_min,
+                                   y_max, 0, cell_flags);
+            }
+            braille_canvas_set(&canvas, x, y, 1);
+            flags_set_cell(cell_flags, width_chars, x, y,
+                           (unsigned char)(BRAILLE_CELL_DATA | breach));
+            prev_x = x;
+            prev_y = y;
+            prev_t = t;
+            prev_v = v;
+            prev_valid = 1;
+        }
+    }
+
+    int rc = braille_canvas_render(&canvas, out, outsz);
+    braille_canvas_free(&canvas);
+    return rc;
+}
+
+int braille_donut_render(double fraction, int width_chars, int height_chars,
+                         char *out, size_t outsz) {
+    if (!out || width_chars < 1 || height_chars < 1 ||
+        width_chars > BRAILLE_CANVAS_MAX_WIDTH ||
+        height_chars > BRAILLE_CANVAS_MAX_HEIGHT) {
+        return -1;
+    }
+    size_t required = braille_canvas_render_size(width_chars, height_chars);
+    if (required == 0 || outsz < required) return -1;
+    braille_canvas_t canvas;
+    if (braille_canvas_init(&canvas, width_chars, height_chars) != 0) return -1;
+
+    if (isfinite(fraction)) {
+        if (fraction < 0.0) fraction = 0.0;
+        if (fraction > 1.0) fraction = 1.0;
+        const double pi = 3.14159265358979323846;
+        int pixel_w = canvas.pixel_width;
+        int pixel_h = canvas.pixel_height;
+        double cx = ((double)pixel_w - 1.0) * 0.5;
+        double cy = ((double)pixel_h - 1.0) * 0.5;
+        double outer = (cx < cy ? cx : cy) - 0.25;
+        if (outer < 0.75) outer = 0.75;
+        double inner = outer * 0.56;
+        if (outer - inner < 1.0) inner = outer - 1.0;
+        if (inner < 0.0) inner = 0.0;
+        for (int py = 0; py < pixel_h; py++) {
+            for (int px = 0; px < pixel_w; px++) {
+                double dx = (double)px - cx;
+                double dy = (double)py - cy;
+                double dist = sqrt(dx * dx + dy * dy);
+                if (dist > outer || dist < inner) continue;
+                double ang = atan2(dx, -dy);
+                if (ang < 0.0) ang += 2.0 * pi;
+                double pos = ang / (2.0 * pi);
+                int used = (fraction >= 1.0) || (pos < fraction);
+                if (used) {
+                    braille_canvas_set(&canvas, px, py, 1);
+                } else if (dist >= outer - 1.05) {
+                    braille_canvas_set(&canvas, px, py, 1);
+                }
+            }
+        }
+    }
+    int rc = braille_canvas_render(&canvas, out, outsz);
+    braille_canvas_free(&canvas);
+    return rc;
+}

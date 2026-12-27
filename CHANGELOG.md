@@ -4,6 +4,37 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.0 (v0.4b) — 2026-12-27
+
+Five-page TUI redesign with history views, ANSI Shadow logo, axes, mount donuts and Services PID/sorting.
+中文简述：v0.4b 五页 TUI 改版——ANSI Shadow 启动页/logo、经典黑白绿固定主题、坐标轴与阈值线、1h/24h/7d 历史 + 实时拼接、
+挂载 donut + `f` 刷新、Services PID/全列升降序/长名截断与详情、双语帮助/按键更新。
+
+- Added ANSI Shadow style static `mtrtool` logo (green main mass + gray shadow edges) with splash screen (any key or ~2 s)
+  and bilingual tagline; help/about shows the logo and system info; header keeps the compact `◇ mtrtool 0.5.0` mark.
+- Reworked the TUI into five pages (`1` System, `2` Network & GPU, `3` Disks, `4` Disk IO, `5` Services) with a fixed
+  classic black/white/green theme (semantic warn yellow / crit red / gray axes and threshold lines / cyan info; monochrome
+  fallback; no theme switching), framed layout, two status rows and page key hints, usable at 80×24 and 120×30.
+- Added chart X time ticks (1h/24h HH:MM, 7d MM-DD), nice Y ticks with units, fixed resource bounds (CPU/mem%/swap%/disk
+  busy/IO busy 0–100%, memory/swap used 0–total, GPU memory 0–total), auto nice-scale with headroom/threshold inclusion for
+  bandwidth/IO/await/temp, dashed neutral threshold lines with `W/C` annotations, current/min/max/avg summaries, and
+  breach-only yellow/red coloring via new `braille_chart_render_scaled`.
+- Added 1h (10 s) / 24h (1 m) / 7d (5 m) history views loaded from v0.4a storage through the existing history aggregation
+  API, merged with the live ring (explicit NaN gaps, no fabricated data), refreshed every 5 s on chart pages, initial range
+  from `[ui] default_range`, with localized notices for disabled/unavailable/no-history/insufficient/stale history.
+- Added per-mount Braille donuts (`braille_donut_render`) with legend, >90% red / >85% yellow highlighting, stale
+  `-- [陈旧]`, scrolling, 5 s auto refresh and manual `f` refresh through `collectors_ctx_request_disk_usage_refresh`
+  (paused `f` shows a resume-first status message).
+- Added Services PID from cgroup v2 `cgroup.procs` leader (bounded min positive PID; `--` when unavailable; on-disk record
+  format unchanged), sortable columns Tasks/%CPU/Memory/Input/Output/Name/PID with asc/desc toggle (`t/c/m/i/o/n/P`, `p` stays
+  pause; headers show `▼/▲`), `…` truncation and selected full name/cgroup path detail; Disk IO page `d` cycles aggregate/disk.
+- Added scrollable help overlay (`?`) with logo, pages, keys, windows/history sources, legend and system info; `l` live zh/en
+  switching (also inside help); `p` pause freezes display/sampling; `r` resets live baselines/rings while keeping history and
+  storage files untouched; `q`/SIGINT/SIGTERM restore terminal/cursor.
+- Added pure UI/logo/axis/donut/history tests, all-column service sort tests, collector PID/refresh tests and automated
+  PTY integration tests at 80×24 and 120×30 (including stale mount and >90% red SGR checks); updated README.md/
+  README.zh-CN.md, implementation/testing docs, `--help` TUI key summary and version to 0.5.0.
+
 ## v0.4a — 2026-12-23 (PR #5)
 
 Data foundation: persistent history, daemon, export/report and daily Feishu report.
