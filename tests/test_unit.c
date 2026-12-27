@@ -17,13 +17,17 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <poll.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
+#include <wchar.h>
 
 #include "alerts.h"
 #include "charts.h"
@@ -34,15 +38,19 @@
 #include "feishu.h"
 #include "history.h"
 #include "i18n.h"
+#include "logo.h"
 #include "metrics.h"
 #include "report.h"
 #include "storage.h"
 #include "ui.h"
+#include "ui_data.h"
+#include "ui_model.h"
 #include "util.h"
 
 static int g_tests = 0;
 static int g_checks = 0;
 static int g_failures = 0;
+static const char *g_test_only = NULL;
 
 static volatile sig_atomic_t g_test_alarm = 0;
 
@@ -61,6 +69,7 @@ static void test_alarm_handler(int sig) {
     } while (0)
 
 static void run_test(const char *name, void (*fn)(void)) {
+    if (g_test_only && strstr(name, g_test_only) == NULL) return;
     int failures_before = g_failures;
     int checks_before = g_checks;
     fn();
@@ -2352,6 +2361,7 @@ typedef struct {
     int found_want;
     uint64_t found_hash;
     unsigned int found_tasks;
+    unsigned int found_pid;
     double found_cpu;
     double found_input;
 } svc_iter_test_t;
@@ -2364,6 +2374,7 @@ static int svc_iter_test_cb(const collectors_service_sample_t *sample,
         it->found_want = 1;
         it->found_hash = sample->svc.path_hash;
         it->found_tasks = sample->svc.tasks;
+        it->found_pid = sample->svc.pid;
         it->found_cpu = sample->svc.cpu_pct;
         it->found_input = sample->svc.input_bps;
     }
@@ -2390,6 +2401,14 @@ static void write_cgroup_files(const char *root, const char *rel,
         snprintf(path, sizeof(path), "%.700s/%.3300s/io.stat", root, rel);
         write_nested_file(path, io_stat);
     }
+}
+
+static void write_cgroup_procs(const char *root, const char *rel,
+                               const char *procs) {
+    char path[4096];
+    if (!procs) return;
+    snprintf(path, sizeof(path), "%.700s/%.3300s/cgroup.procs", root, rel);
+    write_nested_file(path, procs);
 }
 
 static int recreate_cgroup_with_new_inode(const char *root, const char *rel,
@@ -2458,6 +2477,8 @@ static void test_collectors_services(void) {
     write_cgroup_files(root, "system.slice/zero.service", "0\n", NULL, NULL, NULL);
     write_cgroup_files(root, "system.slice/init.scope", "1\n", NULL, NULL, NULL);
     write_cgroup_files(root, "YunJing", "5\n", NULL, "usage_usec 100\n", NULL);
+    write_cgroup_procs(root, serve_rel, "1111\n4321\n2222\n");
+    write_cgroup_procs(root, docker_rel, "5555\n");
 
     config_t cfg;
     config_set_defaults(&cfg);
@@ -2482,6 +2503,7 @@ static void test_collectors_services(void) {
     CHECK(s != NULL);
     if (s) {
         CHECK(s->tasks == 4);
+        CHECK(s->pid == 1111);
         CHECK(near(s->memory_bytes, 104857600.0));
         CHECK(isnan(s->cpu_pct));
         CHECK(isnan(s->input_bps));
@@ -2491,6 +2513,7 @@ static void test_collectors_services(void) {
     CHECK(d != NULL);
     if (d) {
         CHECK(d->tasks == 2);
+        CHECK(d->pid == 5555);
         CHECK(near(d->memory_bytes, 52428800.0));
         CHECK(isnan(d->cpu_pct));
         CHECK(isnan(d->input_bps));
@@ -2500,6 +2523,7 @@ static void test_collectors_services(void) {
     CHECK(e != NULL);
     if (e) {
         CHECK(e->tasks == 1);
+        CHECK(e->pid == 0);
         CHECK(near(e->memory_bytes, 1048576.0));
         CHECK(isnan(e->cpu_pct));
         CHECK(isnan(e->input_bps));
@@ -4586,35 +4610,181 @@ static void test_metrics_sort_services(void) {
     src[3].input_bps = 10.0;
     src[3].output_bps = 100.0;
 
-    metrics_service_t arr[4];
-    memcpy(arr, src, sizeof(arr));
+    metrics_service_t arr[5];
+    memcpy(arr, src, sizeof(src));
     metrics_sort_services(arr, 4, METRICS_SORT_CPU);
     CHECK(strcmp(arr[0].name, "a") == 0);
     CHECK(strcmp(arr[1].name, "d") == 0);
     CHECK(strcmp(arr[2].name, "c") == 0);
     CHECK(strcmp(arr[3].name, "b") == 0);
 
-    memcpy(arr, src, sizeof(arr));
+    memcpy(arr, src, sizeof(src));
     metrics_sort_services(arr, 4, METRICS_SORT_MEMORY);
     CHECK(strcmp(arr[0].name, "b") == 0);
     CHECK(strcmp(arr[1].name, "c") == 0);
     CHECK(strcmp(arr[2].name, "a") == 0);
     CHECK(strcmp(arr[3].name, "d") == 0);
 
-    memcpy(arr, src, sizeof(arr));
+    memcpy(arr, src, sizeof(src));
     metrics_sort_services(arr, 4, METRICS_SORT_IO);
     CHECK(strcmp(arr[0].name, "d") == 0);
     CHECK(strcmp(arr[1].name, "a") == 0);
     CHECK(strcmp(arr[2].name, "c") == 0);
     CHECK(strcmp(arr[3].name, "b") == 0);
 
-    memcpy(arr, src, sizeof(arr));
+    memcpy(arr, src, sizeof(src));
     metrics_sort_services(arr, 4, METRICS_SORT_NAME);
     CHECK(strcmp(arr[0].name, "a") == 0);
     CHECK(strcmp(arr[1].name, "b") == 0);
     CHECK(strcmp(arr[2].name, "c") == 0);
     CHECK(strcmp(arr[3].name, "d") == 0);
     metrics_sort_services(NULL, 4, METRICS_SORT_CPU);
+
+    /* v0.4b: every column sortable ascending/descending; missing values
+     * (pid == 0 or non-finite numerics) always last; ties deterministic. */
+    metrics_service_t col_src[5];
+    memset(col_src, 0, sizeof(col_src));
+    snprintf(col_src[0].name, sizeof(col_src[0].name), "zeta");
+    col_src[0].pid = 300; col_src[0].tasks = 5; col_src[0].cpu_pct = 20.0;
+    col_src[0].memory_bytes = 300.0; col_src[0].input_bps = 30.0;
+    col_src[0].output_bps = 300.0; col_src[0].path_hash = 10;
+    snprintf(col_src[1].name, sizeof(col_src[1].name), "alpha");
+    col_src[1].pid = 0; col_src[1].tasks = 3; col_src[1].cpu_pct = NAN;
+    col_src[1].memory_bytes = 100.0; col_src[1].input_bps = 100.0;
+    col_src[1].output_bps = 50.0; col_src[1].path_hash = 1;
+    snprintf(col_src[2].name, sizeof(col_src[2].name), "beta");
+    col_src[2].pid = 100; col_src[2].tasks = 5; col_src[2].cpu_pct = 20.0;
+    col_src[2].memory_bytes = 100.0; col_src[2].input_bps = 50.0;
+    col_src[2].output_bps = 300.0; col_src[2].path_hash = 2;
+    snprintf(col_src[3].name, sizeof(col_src[3].name), "gamma");
+    col_src[3].pid = 200; col_src[3].tasks = 1; col_src[3].cpu_pct = 90.0;
+    col_src[3].memory_bytes = NAN; col_src[3].input_bps = 10.0;
+    col_src[3].output_bps = 10.0; col_src[3].path_hash = 3;
+    snprintf(col_src[4].name, sizeof(col_src[4].name), "alpha");
+    col_src[4].pid = 50; col_src[4].tasks = 3; col_src[4].cpu_pct = 20.0;
+    col_src[4].memory_bytes = 100.0; col_src[4].input_bps = 100.0;
+    col_src[4].output_bps = 50.0; col_src[4].path_hash = 4;
+
+    /* CPU desc/asc: 20.0 ties break by name (alpha < beta < zeta) then hash;
+     * the NaN CPU row sorts last in both directions. */
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_CPU, 1);
+    /* gamma (90) first, then 20.0 ties alpha/beta/zeta, NaN last. */
+    CHECK(arr[0].path_hash == 3 && arr[1].path_hash == 4 &&
+          arr[2].path_hash == 2 && arr[3].path_hash == 10);
+    CHECK(!isfinite(arr[4].cpu_pct));
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_CPU, 0);
+    CHECK(arr[0].path_hash == 4 && arr[1].path_hash == 2 &&
+          arr[2].path_hash == 10 && arr[3].path_hash == 3);
+    CHECK(!isfinite(arr[4].cpu_pct));
+
+    /* PID asc/desc: PID 0 (missing) is last in both directions. */
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_PID, 0);
+    CHECK(arr[0].pid == 50 && arr[1].pid == 100 && arr[2].pid == 200 &&
+          arr[3].pid == 300 && arr[4].pid == 0);
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_PID, 1);
+    CHECK(arr[0].pid == 300 && arr[1].pid == 200 && arr[2].pid == 100 &&
+          arr[3].pid == 50 && arr[4].pid == 0);
+
+    /* Tasks desc/asc: ties by name then cgroup identity. */
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_TASKS, 1);
+    CHECK(arr[0].path_hash == 2 && arr[1].path_hash == 10 &&
+          arr[2].path_hash == 1 && arr[3].path_hash == 4 &&
+          arr[4].path_hash == 3);
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_TASKS, 0);
+    CHECK(arr[0].path_hash == 3 && arr[1].path_hash == 1 &&
+          arr[2].path_hash == 4 && arr[3].path_hash == 2 &&
+          arr[4].path_hash == 10);
+
+    /* Memory desc: NaN (gamma) last; input/output/name both directions. */
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_MEMORY, 1);
+    CHECK(arr[0].path_hash == 10 && arr[1].path_hash == 1 &&
+          arr[2].path_hash == 4 && arr[3].path_hash == 2);
+    CHECK(!isfinite(arr[4].memory_bytes));
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_INPUT, 1);
+    CHECK(arr[0].path_hash == 1 && arr[1].path_hash == 4 &&
+          arr[2].path_hash == 2 && arr[3].path_hash == 10 &&
+          arr[4].path_hash == 3);
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_INPUT, 0);
+    CHECK(arr[0].path_hash == 3 && arr[1].path_hash == 10 &&
+          arr[2].path_hash == 2 && arr[3].path_hash == 1 &&
+          arr[4].path_hash == 4);
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_OUTPUT, 1);
+    CHECK(arr[0].path_hash == 2 && arr[1].path_hash == 10 &&
+          arr[2].path_hash == 1 && arr[3].path_hash == 4 &&
+          arr[4].path_hash == 3);
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_OUTPUT, 0);
+    CHECK(arr[0].path_hash == 3 && arr[1].path_hash == 1 &&
+          arr[2].path_hash == 4 && arr[3].path_hash == 2 &&
+          arr[4].path_hash == 10);
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_NAME, 0);
+    CHECK(arr[0].path_hash == 1 && arr[1].path_hash == 4 &&
+          arr[2].path_hash == 2 && arr[3].path_hash == 3 &&
+          arr[4].path_hash == 10);
+    memcpy(arr, col_src, sizeof(arr));
+    metrics_sort_services_by(arr, 5, METRICS_SVC_SORT_NAME, 1);
+    CHECK(arr[0].path_hash == 10 && arr[1].path_hash == 3 &&
+          arr[2].path_hash == 2 && arr[3].path_hash == 1 &&
+          arr[4].path_hash == 4);
+
+    /* Strict weak ordering helper and large-input sanity (O(n log n)). */
+    CHECK(metrics_service_column_less(&col_src[0], &col_src[2],
+                                      METRICS_SVC_SORT_CPU, 1) == 0);
+    CHECK(metrics_service_column_less(&col_src[3], &col_src[0],
+                                      METRICS_SVC_SORT_CPU, 1) == 1);
+    CHECK(metrics_service_column_less(&col_src[1], &col_src[3],
+                                      METRICS_SVC_SORT_MEMORY, 0) == 1);
+    CHECK(metrics_service_column_less(&col_src[3], &col_src[1],
+                                      METRICS_SVC_SORT_MEMORY, 0) == 0);
+    enum { BIG_N = 2000 };
+    metrics_service_t *big = (metrics_service_t *)calloc(BIG_N, sizeof(*big));
+    CHECK(big != NULL);
+    if (big) {
+        for (int i = 0; i < BIG_N; i++) {
+            snprintf(big[i].name, sizeof(big[i].name), "svc-%04d",
+                     (i * 7919) % BIG_N);
+            big[i].pid = (unsigned int)((i * 37) % 5000);
+            big[i].tasks = (unsigned int)(i % 17);
+            big[i].cpu_pct = (double)((i * 53) % 1000) / 10.0;
+            big[i].memory_bytes = (double)((i * 29) % 4096) * 1024.0;
+            big[i].input_bps = (i % 13 == 0) ? NAN : (double)i;
+            big[i].output_bps = (double)((i * 11) % 200);
+            big[i].path_hash = (uint64_t)(i + 1);
+        }
+        metrics_sort_services_by(big, BIG_N, METRICS_SVC_SORT_CPU, 1);
+        int monotone = 1;
+        for (int i = 1; i < BIG_N; i++) {
+            if (big[i].cpu_pct > big[i - 1].cpu_pct) monotone = 0;
+        }
+        CHECK(monotone == 1);
+        metrics_sort_services_by(big, BIG_N, METRICS_SVC_SORT_OUTPUT, 0);
+        monotone = 1;
+        for (int i = 1; i < BIG_N; i++) {
+            if (big[i].output_bps < big[i - 1].output_bps) monotone = 0;
+        }
+        CHECK(monotone == 1);
+        /* Non-finite input values sort last in ascending order too. */
+        metrics_sort_services_by(big, BIG_N, METRICS_SVC_SORT_INPUT, 0);
+        int saw_missing = 0, finite_after_missing = 0;
+        for (int i = 0; i < BIG_N; i++) {
+            if (!isfinite(big[i].input_bps)) saw_missing = 1;
+            else if (saw_missing) finite_after_missing = 1;
+        }
+        CHECK(saw_missing == 1 && finite_after_missing == 0);
+        free(big);
+    }
+    metrics_sort_services_by(NULL, 4, METRICS_SVC_SORT_PID, 1);
 }
 
 /* ---------------- i18n / width / chart extras ---------------- */
@@ -6171,7 +6341,7 @@ static void test_cli_help_version(void) {
     CHECK(run_mtrtool_capture_helper(v_argv, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, buf, sizeof(buf)) > 0);
-    CHECK(strstr(buf, "mtrtool 0.4.0") != NULL);
+    CHECK(strstr(buf, "mtrtool 0.5.0") != NULL);
 
     const char *h_en[] = {"./mtrtool", "--help", "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(h_en, 5000, out, err, &code, &sig));
@@ -16998,6 +17168,1906 @@ static void test_daemon_integration(void) {
     remove_tree(root);
 }
 
+/* ---------------- v0.4b logo / ui model tests ---------------- */
+
+static int dir_count_braille_nonblank(const char *s);
+
+static void test_logo_and_ui_model(void) {
+    const logo_t *logo = logo_get();
+    CHECK(logo != NULL);
+    if (logo) {
+        CHECK(logo->rows == LOGO_ROWS);
+        CHECK(logo->width == LOGO_WIDTH);
+        CHECK(LOGO_WIDTH == 69);
+        for (int r = 0; r < logo->rows; r++) {
+            CHECK((int)utf8_display_width(logo->lines[r]) == LOGO_WIDTH);
+            CHECK((int)strlen(logo->mask[r]) == LOGO_WIDTH);
+        }
+        int main_cells = 0, shadow_cells = 0, space_cells = 0;
+        logo_count_cells(logo, &main_cells, &shadow_cells, &space_cells);
+        CHECK(main_cells > 100);
+        CHECK(shadow_cells > 50);
+        CHECK(space_cells > 0);
+        CHECK(main_cells + shadow_cells + space_cells ==
+              LOGO_ROWS * LOGO_WIDTH);
+        char rendered[2048];
+        size_t n = logo_render_plain(rendered, sizeof(rendered));
+        CHECK(n > 0);
+        CHECK(strstr(rendered, "\xE2\x96\x88") != NULL);
+        CHECK(strstr(rendered, "\xE2\x95\x9A") != NULL); /* ╚ shadow edge */
+        CHECK(strstr(rendered, "\xE2\x95\x97") != NULL); /* ╗ */
+        CHECK(count_substr_test(rendered, "\n") == LOGO_ROWS - 1);
+        CHECK(logo_render_plain(rendered, 10) == 0);
+    }
+    char tag_en[256], tag_zh[256];
+    snprintf(tag_en, sizeof(tag_en), "%s", logo_tagline(I18N_LANG_EN));
+    snprintf(tag_zh, sizeof(tag_zh), "%s", logo_tagline(I18N_LANG_ZH));
+    CHECK(strlen(tag_en) > 5 && strlen(tag_zh) > 5);
+    CHECK(strcmp(tag_en, tag_zh) != 0);
+    CHECK(is_valid_utf8_test((const unsigned char *)tag_en));
+    CHECK(is_valid_utf8_test((const unsigned char *)tag_zh));
+    CHECK(strstr(tag_en, "history") != NULL);
+    CHECK(strstr(tag_zh, "\xE5\x8E\x86\xE5\x8F\xB2") != NULL);
+
+    /* Pages and bilingual titles */
+    CHECK(UI_PAGE_COUNT == 5);
+    static const char *const page_keys[UI_PAGE_COUNT] = {
+        "page.system", "page.network", "page.disks", "page.diskio",
+        "page.services"};
+    i18n_set_lang(I18N_LANG_EN);
+    for (int i = 0; i < UI_PAGE_COUNT; i++) {
+        CHECK(strcmp(ui_page_title_key(i), page_keys[i]) == 0);
+        const char *en = i18n_get(ui_page_title_key(i));
+        CHECK(en && strcmp(en, page_keys[i]) != 0 && en[0] != '\0');
+    }
+    CHECK(strcmp(i18n_get("page.system"), "System") == 0);
+    CHECK(strcmp(i18n_get("page.network"), "Network & GPU") == 0);
+    CHECK(strcmp(i18n_get("page.disks"), "Disks") == 0);
+    CHECK(strcmp(i18n_get("page.diskio"), "Disk IO") == 0);
+    CHECK(strcmp(i18n_get("page.services"), "Services") == 0);
+    i18n_set_lang(I18N_LANG_ZH);
+    CHECK(strcmp(i18n_get("page.system"), "\xE7\xB3\xBB\xE7\xBB\x9F") == 0);
+
+    /* Ranges and buckets */
+    CHECK(ui_range_from_config(CONFIG_RANGE_1H) == 0);
+    CHECK(ui_range_from_config(CONFIG_RANGE_24H) == 1);
+    CHECK(ui_range_from_config(CONFIG_RANGE_7D) == 2);
+    CHECK(ui_range_from_config((config_range_t)99) == 0);
+    CHECK(ui_range_cycle(0, 1) == 1);
+    CHECK(ui_range_cycle(1, 1) == 2);
+    CHECK(ui_range_cycle(2, 1) == 0);
+    CHECK(ui_range_cycle(0, -1) == 2);
+    CHECK(ui_range_cycle(2, -1) == 1);
+    for (int i = 0; i < 3; i++) {
+        CHECK(ui_range_seconds(i) == config_range_seconds((config_range_t)i));
+        CHECK(ui_range_bucket(i) ==
+              history_bucket_seconds_for_range(ui_range_seconds(i)));
+    }
+    CHECK(strcmp(ui_range_name(0), "1h") == 0);
+    CHECK(strcmp(ui_range_name(1), "24h") == 0);
+    CHECK(strcmp(ui_range_name(2), "7d") == 0);
+    CHECK(strcmp(ui_unit_suffix(UI_UNIT_PCT), "%") == 0);
+    CHECK(strcmp(ui_unit_suffix(UI_UNIT_MBPS), "Mbps") == 0);
+    CHECK(strcmp(ui_unit_suffix(UI_UNIT_KBPS), "KB/s") == 0);
+    CHECK(strcmp(ui_unit_suffix(UI_UNIT_MS), "ms") == 0);
+
+    /* Axis nice-scale, fixed bounds, ticks and unit labels */
+    CHECK(near(ui_nice_step(1.0), 1.0));
+    CHECK(near(ui_nice_step(2.0), 2.0));
+    CHECK(near(ui_nice_step(2.5), 2.5));
+    CHECK(near(ui_nice_step(3.0), 5.0));
+    CHECK(near(ui_nice_step(7.0), 10.0));
+    CHECK(near(ui_nice_step(0.03), 0.05));
+    CHECK(near(ui_nice_ceil(37.0), 50.0));
+    CHECK(near(ui_nice_ceil(0.0), 0.0));
+
+    char vbuf[32];
+    ui_axis_format_value(UI_UNIT_PCT, 25.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "25%") == 0);
+    ui_axis_format_value(UI_UNIT_PCT, 0.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "0%") == 0);
+    ui_axis_format_value(UI_UNIT_MB, 1024.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "1G") == 0);
+    ui_axis_format_value(UI_UNIT_MB, 1536.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "1.5G") == 0);
+    ui_axis_format_value(UI_UNIT_MB, 512.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "512M") == 0);
+    ui_axis_format_value(UI_UNIT_MBPS, 0.05, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "0.05M") == 0);
+    ui_axis_format_value(UI_UNIT_KBPS, 2048.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "2M") == 0);
+    ui_axis_format_value(UI_UNIT_MS, 100.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "100ms") == 0);
+    ui_axis_format_value(UI_UNIT_MS, 1.5, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "1.50ms") == 0);
+    ui_axis_format_value(UI_UNIT_C, 60.0, vbuf, sizeof(vbuf));
+    CHECK(strstr(vbuf, "\xC2\xB0\x43") != NULL);
+    ui_format_summary_value(UI_UNIT_PCT, 12.34, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "12.3%") == 0);
+    ui_format_summary_value(UI_UNIT_MB, 1536.0, vbuf, sizeof(vbuf));
+    CHECK(strcmp(vbuf, "1.50G") == 0);
+
+    ui_axis_t axis;
+    CHECK(ui_axis_build(1, 100.0, 42.0, NAN, UI_UNIT_PCT, 5, &axis) == 0);
+    CHECK(near(axis.min, 0.0) && near(axis.max, 100.0));
+    CHECK(axis.tick_count == 5);
+    if (axis.tick_count == 5) {
+        static const double want[5] = {0.0, 25.0, 50.0, 75.0, 100.0};
+        for (int i = 0; i < 5; i++) {
+            CHECK(near(axis.ticks[i].value, want[i]));
+            CHECK(strstr(axis.ticks[i].label, "%") != NULL);
+        }
+        CHECK(strcmp(axis.ticks[0].label, "0%") == 0);
+        CHECK(strcmp(axis.ticks[4].label, "100%") == 0);
+    }
+    CHECK(ui_axis_build(1, 100.0, 10.0, NAN, UI_UNIT_PCT, 3, &axis) == 0);
+    CHECK(axis.tick_count == 3);
+    if (axis.tick_count == 3) {
+        CHECK(near(axis.ticks[1].value, 50.0));
+        CHECK(near(axis.ticks[2].value, 100.0));
+    }
+    /* Memory used: fixed 0-total in MB with G/M tick labels */
+    CHECK(ui_axis_build(1, 3864.0, 1900.0, NAN, UI_UNIT_MB, 5, &axis) == 0);
+    CHECK(near(axis.min, 0.0) && near(axis.max, 3864.0));
+    CHECK(axis.tick_count == 5);
+    if (axis.tick_count == 5) {
+        CHECK(strstr(axis.ticks[0].label, "0") != NULL);
+        CHECK(strstr(axis.ticks[1].label, "G") != NULL);
+        CHECK(strstr(axis.ticks[4].label, "G") != NULL);
+        CHECK(near(axis.ticks[4].value, 3864.0));
+    }
+    /* Auto bandwidth scale: lower 0, covers peak with headroom */
+    CHECK(ui_axis_build(0, NAN, 37.0, NAN, UI_UNIT_MBPS, 5, &axis) == 0);
+    CHECK(near(axis.min, 0.0));
+    CHECK(axis.max >= 37.0 * 1.1 - 1e-9);
+    CHECK(axis.tick_count >= 2 && axis.tick_count <= 5);
+    CHECK(near(axis.ticks[0].value, 0.0));
+    CHECK(near(axis.ticks[axis.tick_count - 1].value, axis.max));
+    CHECK(strstr(axis.ticks[axis.tick_count - 1].label, "M") != NULL);
+    /* Auto await scale includes enabled thresholds and ms labels */
+    CHECK(ui_axis_build(0, NAN, 2.0, 500.0, UI_UNIT_MS, 5, &axis) == 0);
+    CHECK(axis.max >= 500.0);
+    CHECK(strstr(axis.ticks[axis.tick_count - 1].label, "ms") != NULL);
+    /* Empty/zero data still produces a usable axis */
+    CHECK(ui_axis_build(0, NAN, NAN, NAN, UI_UNIT_PCT, 4, &axis) == 0);
+    CHECK(axis.max > axis.min);
+    CHECK(axis.tick_count >= 2);
+
+    /* Time axis labels per range */
+    int64_t ep = local_epoch(2026, 12, 22, 12, 34, 0);
+    ui_time_axis_label(0, ep, vbuf, sizeof(vbuf));
+    CHECK(strlen(vbuf) == 5 && vbuf[2] == ':');
+    char lab1h[32], lab24h[32], lab7d[32];
+    snprintf(lab1h, sizeof(lab1h), "%s", vbuf);
+    ui_time_axis_label(1, ep, lab24h, sizeof(lab24h));
+    ui_time_axis_label(2, ep, lab7d, sizeof(lab7d));
+    CHECK(strcmp(lab1h, lab24h) == 0);
+    CHECK(strlen(lab7d) == 5 && lab7d[2] == '-');
+    ui_time_tick_t ticks[5];
+    int tc = ui_time_ticks_build(0, ep, ep + 3600, 5, ticks, 5);
+    CHECK(tc == 5);
+    CHECK(ticks[0].epoch == ep);
+    CHECK(ticks[4].epoch == ep + 3600);
+    for (int i = 1; i < tc; i++) {
+        CHECK(ticks[i].epoch > ticks[i - 1].epoch);
+        CHECK(strlen(ticks[i].label) == 5);
+    }
+    CHECK(ui_time_ticks_build(2, ep, ep + 604800, 3, ticks, 5) == 3);
+    CHECK(strlen(ticks[2].label) == 5 && ticks[2].label[2] == '-');
+    CHECK(ui_time_ticks_build(0, ep, ep + 3600, 99, ticks, 2) == 2);
+    char clk[32];
+    ui_format_clock(ep, clk, sizeof(clk));
+    CHECK(strlen(clk) == 19 && clk[4] == '-' && clk[10] == ' ' && clk[13] == ':');
+
+    /* Ellipsis truncation (UTF-8/CJK safe) */
+    char tr[64];
+    ui_truncate_ellipsis("abcdefghij", 5, tr, sizeof(tr));
+    CHECK(strcmp(tr, "abcd\xE2\x80\xA6") == 0);
+    CHECK((int)utf8_display_width(tr) == 5);
+    ui_truncate_ellipsis("abcde", 5, tr, sizeof(tr));
+    CHECK(strcmp(tr, "abcde") == 0);
+    ui_truncate_ellipsis("abc", 1, tr, sizeof(tr));
+    CHECK(strcmp(tr, "\xE2\x80\xA6") == 0);
+    ui_truncate_ellipsis("abc", 0, tr, sizeof(tr));
+    CHECK(tr[0] == '\0');
+    ui_truncate_ellipsis(NULL, 5, tr, sizeof(tr));
+    CHECK(tr[0] == '\0');
+    const char *cjk = "\xE4\xB8\xAD\xE6\x96\x87\xE6\xB5\x8B\xE8\xAF\x95\xE5\x90\x8D\xE7\xA7\xB0";
+    ui_truncate_ellipsis(cjk, 7, tr, sizeof(tr));
+    CHECK((int)utf8_display_width(tr) <= 7);
+    CHECK(strstr(tr, "\xE2\x80\xA6") != NULL);
+    CHECK(is_valid_utf8_test((const unsigned char *)tr));
+
+    /* Donut classification */
+    CHECK(ui_donut_classify(50.0, 0, 1) == UI_DONUT_OK);
+    CHECK(ui_donut_classify(86.0, 0, 1) == UI_DONUT_WARN);
+    CHECK(ui_donut_classify(90.0, 0, 1) == UI_DONUT_WARN);
+    CHECK(ui_donut_classify(90.1, 0, 1) == UI_DONUT_CRIT);
+    CHECK(ui_donut_classify(100.0, 0, 1) == UI_DONUT_CRIT);
+    CHECK(ui_donut_classify(NAN, 0, 1) == UI_DONUT_UNKNOWN);
+    CHECK(ui_donut_classify(NAN, 1, 0) == UI_DONUT_STALE);
+    CHECK(ui_donut_classify(99.0, 1, 1) == UI_DONUT_STALE);
+
+    /* Donut Braille renderer: 0/50/100 distinct, density increases */
+    char d0[512], d50[512], d100[512], dnan[512];
+    size_t dsz = braille_canvas_render_size(10, 4);
+    CHECK(dsz > 0 && dsz < sizeof(d0));
+    CHECK(braille_donut_render(0.0, 10, 4, d0, sizeof(d0)) == 0);
+    CHECK(braille_donut_render(0.5, 10, 4, d50, sizeof(d50)) == 0);
+    CHECK(braille_donut_render(1.0, 10, 4, d100, sizeof(d100)) == 0);
+    CHECK(braille_donut_render(NAN, 10, 4, dnan, sizeof(dnan)) == 0);
+    CHECK(strcmp(d0, d50) != 0);
+    CHECK(strcmp(d50, d100) != 0);
+    CHECK(strcmp(d0, d100) != 0);
+    CHECK(dir_count_braille_nonblank(d0) < dir_count_braille_nonblank(d50));
+    CHECK(dir_count_braille_nonblank(d50) < dir_count_braille_nonblank(d100));
+    CHECK(dir_count_braille_nonblank(dnan) == 0);
+    CHECK(strstr(d100, "\xE2\xA0") != NULL); /* Braille UTF-8 lead */
+    CHECK(braille_donut_render(0.5, 0, 4, d0, sizeof(d0)) == -1);
+    CHECK(braille_donut_render(0.5, 10, 4, d0, 4) == -1);
+
+    /* Scaled chart renderer: fixed bounds, thresholds, breach flags, gaps */
+    double ts[4] = {100.0, 110.0, 130.0, 140.0};
+    double vals[4] = {50.0, 96.0, NAN, 20.0};
+    char chart[2048];
+    unsigned char flags[10 * 4];
+    size_t csz = braille_chart_render_size(10, 4);
+    CHECK(csz > 0 && csz < sizeof(chart));
+    CHECK(braille_chart_render_scaled(ts, vals, 4, 100.0, 140.0, 0.0, 0.0,
+                                      100.0, 1, 85.0, 1, 95.0, 10, 4, chart,
+                                      sizeof(chart), flags) == 0);
+    int has_crit = 0, has_warn = 0, has_line = 0;
+    for (int i = 0; i < 10 * 4; i++) {
+        if (flags[i] & BRAILLE_CELL_BREACH_CRIT) has_crit = 1;
+        if (flags[i] & BRAILLE_CELL_BREACH_WARN) has_warn = 1;
+        if (flags[i] & (BRAILLE_CELL_WARN_LINE | BRAILLE_CELL_CRIT_LINE)) {
+            has_line = 1;
+        }
+    }
+    CHECK(has_crit == 1);
+    CHECK(has_line == 1);
+    (void)has_warn;
+    /* Threshold-only chart still draws reference-line flags */
+    CHECK(braille_chart_render_scaled(NULL, NULL, 0, 0.0, 10.0, 0.0, 0.0,
+                                      100.0, 1, 75.0, 1, 90.0, 10, 4, chart,
+                                      sizeof(chart), flags) == 0);
+    int line_only = 0;
+    for (int i = 0; i < 10 * 4; i++) {
+        if (flags[i] & (BRAILLE_CELL_WARN_LINE | BRAILLE_CELL_CRIT_LINE)) {
+            line_only = 1;
+        }
+        CHECK((flags[i] & BRAILLE_CELL_DATA) == 0);
+    }
+    CHECK(line_only == 1);
+    CHECK(braille_chart_render_scaled(ts, vals, 4, 100.0, 140.0, 0.0, 100.0,
+                                      100.0, 0, 0.0, 0, 0.0, 10, 4, chart,
+                                      sizeof(chart), flags) == -1);
+
+    /* Service sort key mapping and direction toggles */
+    ui_sort_column_t col = UI_SORT_PID;
+    int def_desc = 1;
+    CHECK(ui_sort_key_to_column('P', &col, &def_desc) == 1);
+    CHECK(col == UI_SORT_PID && def_desc == 0);
+    CHECK(ui_sort_key_to_column('n', &col, &def_desc) == 1);
+    CHECK(col == UI_SORT_NAME && def_desc == 0);
+    CHECK(ui_sort_key_to_column('t', &col, &def_desc) == 1);
+    CHECK(col == UI_SORT_TASKS && def_desc == 1);
+    CHECK(ui_sort_key_to_column('c', &col, &def_desc) == 1);
+    CHECK(col == UI_SORT_CPU && def_desc == 1);
+    CHECK(ui_sort_key_to_column('m', &col, &def_desc) == 1);
+    CHECK(col == UI_SORT_MEMORY && def_desc == 1);
+    CHECK(ui_sort_key_to_column('i', &col, &def_desc) == 1);
+    CHECK(col == UI_SORT_INPUT && def_desc == 1);
+    CHECK(ui_sort_key_to_column('o', &col, &def_desc) == 1);
+    CHECK(col == UI_SORT_OUTPUT && def_desc == 1);
+    CHECK(ui_sort_key_to_column('p', &col, &def_desc) == 0);
+    CHECK(ui_sort_key_to_column('x', &col, &def_desc) == 0);
+    CHECK(ui_sort_key_toggle(UI_SORT_CPU, 1, UI_SORT_CPU, 1) == 0);
+    CHECK(ui_sort_key_toggle(UI_SORT_CPU, 0, UI_SORT_CPU, 1) == 1);
+    CHECK(ui_sort_key_toggle(UI_SORT_CPU, 1, UI_SORT_MEMORY, 1) == 1);
+    CHECK(ui_sort_key_toggle(UI_SORT_CPU, 1, UI_SORT_NAME, 0) == 0);
+    CHECK(strcmp(ui_sort_arrow(1), " \xE2\x96\xBC") == 0);
+    CHECK(strcmp(ui_sort_arrow(0), " \xE2\x96\xB2") == 0);
+    CHECK(strcmp(ui_sort_title_key(UI_SORT_PID), "table.pid") == 0);
+    CHECK(strcmp(ui_sort_title_key(UI_SORT_NAME), "table.service") == 0);
+
+    /* New i18n keys exist in both languages */
+    static const char *const new_keys[] = {
+        "page.system", "page.network", "page.disks", "page.diskio",
+        "table.pid", "label.gpu.util", "label.gpu.mem", "label.gpu.temp",
+        "history.disabled", "history.none", "history.unavailable",
+        "history.insufficient", "history.stale", "msg.refresh_mounts",
+        "msg.reset_live", "splash.hint", "help.service_sort", "help.key.range",
+        "help.key.refresh", "help.key.disk", "help.windows", "help.history",
+        "help.legend", "help.gpu.note", "diskio.legend", "services.detail_title"
+    };
+    for (size_t i = 0; i < sizeof(new_keys) / sizeof(new_keys[0]); i++) {
+        for (int li = 0; li < 2; li++) {
+            i18n_set_lang(li == 0 ? I18N_LANG_ZH : I18N_LANG_EN);
+            const char *s = i18n_get(new_keys[i]);
+            CHECK(s && strcmp(s, new_keys[i]) != 0 && s[0] != '\0');
+        }
+    }
+    i18n_set_lang(I18N_LANG_ZH);
+}
+
+/* Helper: count non-blank Braille cells (U+2800 is the blank Braille cell). */
+static int dir_count_braille_nonblank(const char *s) {
+    int count = 0;
+    if (!s) return 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (p[0] == 0xE2 && p[1] >= 0xA0 && p[1] <= 0xA3) {
+            if (!(p[1] == 0xA0 && p[2] == 0x80)) count++;
+            p += 3;
+        } else {
+            p++;
+        }
+    }
+    return count;
+}
+
+static void test_collectors_service_pid_and_refresh(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char cgroot[512];
+    snprintf(cgroot, sizeof(cgroot), "%.400s/cg", root);
+    CHECK(mkdir(cgroot, 0755) == 0);
+    write_cgroup_files(cgroot, "system.slice/a.service", "2\n", "1024\n",
+                       "usage_usec 100\n", NULL);
+    write_cgroup_procs(cgroot, "system.slice/a.service",
+                       " 77 \nnot-a-pid\n0\n999999\n\n");
+    write_cgroup_files(cgroot, "system.slice/b.service", "1\n", "2048\n",
+                       "usage_usec 100\n", NULL);
+    write_cgroup_procs(cgroot, "system.slice/b.service", "123456\n42\n7\n");
+    write_cgroup_files(cgroot, "system.slice/c.service", "1\n", "4096\n",
+                       "usage_usec 100\n", NULL);
+    write_cgroup_procs(cgroot, "system.slice/c.service", "abc\n-1\n0\n");
+    write_cgroup_files(cgroot, "system.slice/d.service", "1\n", "8192\n",
+                       "usage_usec 100\n", NULL);
+    write_cgroup_files(cgroot, "system.slice/e.service", "1\n", "8192\n",
+                       "usage_usec 100\n", NULL);
+    write_cgroup_procs(cgroot, "system.slice/e.service", "");
+
+    config_t cfg;
+    config_set_defaults(&cfg);
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.cgroup_root, sizeof(paths.cgroup_root), "%s", cgroot);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (!ctx) {
+        remove_tree(root);
+        return;
+    }
+    collectors_ctx_set_paths(ctx, &paths);
+    metrics_snapshot_t snap;
+    char err[128];
+    CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.service_count == 5);
+    const metrics_service_t *a = find_service(&snap, "a.service");
+    const metrics_service_t *b = find_service(&snap, "b.service");
+    const metrics_service_t *c = find_service(&snap, "c.service");
+    const metrics_service_t *d = find_service(&snap, "d.service");
+    const metrics_service_t *e = find_service(&snap, "e.service");
+    CHECK(a && a->pid == 77);
+    CHECK(b && b->pid == 7);
+    CHECK(c && c->pid == 0);
+    CHECK(d && d->pid == 0);
+    CHECK(e && e->pid == 0);
+    svc_iter_test_t sit;
+    memset(&sit, 0, sizeof(sit));
+    CHECK(collectors_ctx_for_each_service(ctx, svc_iter_test_cb, &sit) ==
+          MTRTOOL_OK);
+    CHECK(sit.count == 5);
+    int found_a = 0, found_b = 0;
+    for (size_t i = 0; i < snap.service_count; i++) {
+        if (strcmp(snap.services[i].name, "a.service") == 0) {
+            CHECK(snap.services[i].pid == 77);
+            found_a = 1;
+        } else if (strcmp(snap.services[i].name, "b.service") == 0) {
+            CHECK(snap.services[i].pid == 7);
+            found_b = 1;
+        }
+    }
+    CHECK(found_a && found_b);
+    /* Iterator exposes PID for persistence iteration as well. */
+    {
+        char want[128];
+        snprintf(want, sizeof(want), "system.slice/b.service");
+        memset(&sit, 0, sizeof(sit));
+        snprintf(sit.want_path, sizeof(sit.want_path), "%s", want);
+        CHECK(collectors_ctx_for_each_service(ctx, svc_iter_test_cb, &sit) ==
+              MTRTOOL_OK);
+        CHECK(sit.found_want == 1);
+        CHECK(sit.found_pid == 7);
+    }
+    collectors_ctx_destroy(ctx);
+    remove_tree(root);
+
+    /* Manual mount-usage refresh ('f'): async probe updates on request even
+     * before the 5 s automatic interval elapses. */
+    char tmpdir2[512];
+    char *root2 = make_test_temp_dir(tmpdir2, sizeof(tmpdir2));
+    CHECK(root2 != NULL);
+    if (!root2) return;
+    char helper[512];
+    snprintf(helper, sizeof(helper), "%.400s/probe.sh", root2);
+    write_exec_script(helper,
+                      "#!/bin/sh\nprintf 'OK 424242 1000000 600000 400000 4096\\n'\n");
+    config_t cfg2;
+    config_set_defaults(&cfg2);
+    cfg2.disk_usage_seconds = 5;
+    collectors_paths_t paths2;
+    set_missing_paths(&paths2);
+    fixture_path_into("mounts.txt", paths2.proc_mounts,
+                      sizeof(paths2.proc_mounts));
+    snprintf(paths2.mount_probe_helper, sizeof(paths2.mount_probe_helper),
+             "%s", helper);
+    collectors_ctx_t *ctx2 = test_ctx_create(&cfg2);
+    CHECK(ctx2 != NULL);
+    if (ctx2) {
+        collectors_ctx_set_paths(ctx2, &paths2);
+        metrics_snapshot_t snap2;
+        CHECK(test_collect_at(ctx2, 100.0, &snap2, err, sizeof(err)) == 0);
+        CHECK(wait_disk_usage_update(ctx2, 100.0, &snap2, err, sizeof(err)) ==
+              1);
+        CHECK(snap2.disk_usage_count == 1);
+        if (snap2.disk_usage_count == 1) {
+            CHECK(near(snap2.disk_usages[0].use_pct, 50.0));
+        }
+        /* Change helper reply to 900000/(900000+50000) = 94.7368% */
+        write_exec_script(
+            helper,
+            "#!/bin/sh\nprintf 'OK 424242 1000000 100000 50000 4096\\n'\n");
+        collectors_ctx_request_disk_usage_refresh(ctx2);
+        CHECK(test_collect_at(ctx2, 101.0, &snap2, err, sizeof(err)) == 0);
+        int updated = wait_disk_usage_update(ctx2, 101.0, &snap2, err,
+                                             sizeof(err));
+        CHECK(updated == 1);
+        CHECK(snap2.disk_usage_count == 1);
+        if (snap2.disk_usage_count == 1) {
+            CHECK(near(snap2.disk_usages[0].use_pct,
+                       900000.0 / 950000.0 * 100.0));
+            CHECK(near(snap2.disk_usages[0].timestamp, 101.0));
+        }
+        collectors_ctx_destroy(ctx2);
+    }
+    remove_tree(root2);
+}
+
+static const history_host_bucket_t *find_host_bucket(
+    const ui_history_t *h, int64_t bucket_start) {
+    if (!h || !h->host) return NULL;
+    for (size_t i = 0; i < h->host_count; i++) {
+        if (h->host[i].bucket_start == bucket_start) return &h->host[i];
+    }
+    return NULL;
+}
+
+static void test_ui_history_data(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%.400s/storage", root);
+    char err[256];
+    CHECK(storage_ensure_dirs(dir, err, sizeof(err)) == STORAGE_OK);
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.storage_enabled = 1;
+    snprintf(cfg.storage_dir, sizeof(cfg.storage_dir), "%.500s", dir);
+
+    int64_t t0 = ((local_epoch(2026, 12, 22, 12, 0, 0) + 9) / 10) * 10;
+    int64_t end = t0 + 3600;
+    struct {
+        int64_t off;
+        double cpu;
+        double net_pub;
+    } host_recs[] = {
+        {0, 5.0, 1.0}, {100, 15.0, 2.0}, {3001, 10.0, 3.0},
+        {3005, 30.0, 4.0}, {3009, 20.0, 5.0}, {3501, 50.0, 6.0},
+        {3505, 70.0, 7.0}, {3595, 90.0, 8.0}
+    };
+    for (size_t i = 0; i < sizeof(host_recs) / sizeof(host_recs[0]); i++) {
+        storage_host_record_t r =
+            host_rec_default(t0 + host_recs[i].off, host_recs[i].cpu,
+                             2000.0, host_recs[i].cpu / 100.0);
+        r.net_public_tx_mbps = host_recs[i].net_pub;
+        r.disk_read_kbps = 100.0 + host_recs[i].off / 100.0;
+        CHECK(storage_append_host(dir, &r) == STORAGE_OK);
+    }
+    storage_disk_record_t d;
+    memset(&d, 0, sizeof(d));
+    d.epoch = t0 + 3001;
+    d.read_kbps = 100.0;
+    d.write_kbps = 10.0;
+    d.await_ms = 2.0;
+    d.svctm_ms = 1.0;
+    d.busy_pct = 10.0;
+    CHECK(storage_append_disk(dir, "vda", &d) == STORAGE_OK);
+    d.epoch = t0 + 3005;
+    d.read_kbps = 300.0;
+    d.write_kbps = 30.0;
+    CHECK(storage_append_disk(dir, "vda", &d) == STORAGE_OK);
+    d.epoch = t0 + 3501;
+    d.read_kbps = 600.0;
+    d.write_kbps = 60.0;
+    CHECK(storage_append_disk(dir, "vda", &d) == STORAGE_OK);
+
+    ui_history_t h;
+    ui_history_init(&h);
+    CHECK(ui_history_load(&h, &cfg, 0, end) == 0);
+    CHECK(h.loaded == 1 && h.bucket_seconds == 10);
+    CHECK(h.host_count == 361);
+    CHECK(ui_history_host_records(&h) == 8);
+    CHECK(ui_history_state(&h, end) == UI_HIST_OK);
+    CHECK(ui_history_notice_key(&h, end) == NULL);
+    const history_host_bucket_t *b = find_host_bucket(&h, t0 + 3000);
+    CHECK(b != NULL);
+    if (b) {
+        CHECK(b->record_count == 3);
+        CHECK(near(b->stats[HISTORY_HOST_CPU_PCT].avg, 20.0));
+        CHECK(near(b->stats[HISTORY_HOST_CPU_PCT].min, 10.0));
+        CHECK(near(b->stats[HISTORY_HOST_CPU_PCT].max, 30.0));
+        CHECK(near(b->stats[HISTORY_HOST_NET_PUBLIC_TX_MBPS].avg, 4.0));
+    }
+    const history_host_bucket_t *empty = find_host_bucket(&h, t0 + 1000);
+    CHECK(empty != NULL);
+    if (empty) {
+        CHECK(empty->record_count == 0);
+        CHECK(empty->stats[HISTORY_HOST_CPU_PCT].count == 0);
+        CHECK(isnan(empty->stats[HISTORY_HOST_CPU_PCT].avg));
+    }
+    /* Insufficient history detection: earliest record far after window start */
+    CHECK(ui_history_load(&h, &cfg, 0, t0 + 1500) == 0);
+    CHECK(ui_history_state(&h, t0 + 1500) == UI_HIST_INSUFFICIENT);
+    CHECK(strcmp(ui_history_notice_key(&h, t0 + 1500),
+                 "history.insufficient") == 0);
+    /* Stale history: full coverage of window start but last record old */
+    CHECK(ui_history_load(&h, &cfg, 0, t0 + 3700) == 0);
+    CHECK(ui_history_state(&h, t0 + 3700) == UI_HIST_STALE);
+    CHECK(strcmp(ui_history_notice_key(&h, t0 + 3700), "history.stale") == 0);
+    /* 24h and 7d presets aggregate at 60 s / 300 s buckets */
+    CHECK(ui_history_load(&h, &cfg, 1, end) == 0);
+    CHECK(h.bucket_seconds == 60);
+    CHECK(h.host_count == 1441);
+    CHECK(ui_history_host_records(&h) == 8);
+    CHECK(ui_history_load(&h, &cfg, 2, end) == 0);
+    CHECK(h.bucket_seconds == 300);
+    CHECK(h.host_count == 2017);
+    CHECK(ui_history_host_records(&h) == 8);
+    CHECK(ui_history_state(&h, end) == UI_HIST_INSUFFICIENT);
+
+    /* History + live merging with explicit gap handling */
+    CHECK(ui_history_load(&h, &cfg, 0, end) == 0);
+    metric_ring_t ring;
+    CHECK(metric_ring_init(&ring, 32) == 0);
+    metric_ring_push(&ring, 77.0, 50.0); /* outside the live tail window */
+    metric_ring_push(&ring, 99.0, 100.0);
+    metric_ring_push(&ring, 100.0, 101.0);
+    ui_series_t series;
+    ui_series_init(&series);
+    double wall_now = (double)end + 20.0;
+    double win_start = wall_now - 3600.0;
+    CHECK(ui_series_build_host(&series, &h, HISTORY_HOST_CPU_PCT, &ring, 101.0,
+                               wall_now, win_start, wall_now, 3.0) == 0);
+    CHECK(series.count > 5);
+    int nondecreasing = 1, nan_gaps = 0, saw_99 = 0, saw_100 = 0;
+    for (size_t i = 0; i < series.count; i++) {
+        if (i > 0 && series.ts[i] < series.ts[i - 1]) nondecreasing = 0;
+        if (!isfinite(series.vals[i])) nan_gaps++;
+        if (near(series.vals[i], 99.0)) saw_99 = 1;
+        if (near(series.vals[i], 100.0)) saw_100 = 1;
+    }
+    CHECK(nondecreasing == 1);
+    CHECK(nan_gaps > 0);
+    CHECK(saw_99 == 1 && saw_100 == 1);
+    double mn = 0, mx = 0, av = 0;
+    size_t finite_n = 0;
+    CHECK(ui_series_stats(&series, win_start, wall_now, &mn, &mx, &av,
+                          &finite_n) == 0);
+    CHECK(finite_n == 6);
+    CHECK(near(mn, 15.0));
+    CHECK(near(mx, 100.0));
+    CHECK(near(av, (15.0 + 20.0 + 60.0 + 90.0 + 99.0 + 100.0) / 6.0));
+    ui_series_clear(&series);
+    /* Live-only series (GPU): gaps inserted for >3 s live gaps */
+    metric_ring_clear(&ring);
+    metric_ring_push(&ring, 10.0, 100.0);
+    metric_ring_push(&ring, 20.0, 101.0);
+    metric_ring_push(&ring, 30.0, 110.0);
+    CHECK(ui_series_build_live(&series, &ring, 110.0, end, end - 60.0, end,
+                               3.0) == 0);
+    CHECK(series.count == 4); /* includes one NaN gap marker */
+    int live_nan = 0, live_finite = 0;
+    for (size_t i = 0; i < series.count; i++) {
+        if (isfinite(series.vals[i])) live_finite++;
+        else live_nan++;
+    }
+    CHECK(live_finite == 3 && live_nan == 1);
+
+    /* Per-disk history load (single selected disk) */
+    CHECK(ui_history_load_disk(&h, &cfg, "vda") == 0);
+    CHECK(h.disk.count == 361);
+    CHECK(strcmp(h.disk.name, "vda") == 0);
+    history_disk_bucket_t *db = NULL;
+    for (size_t i = 0; i < h.disk.count; i++) {
+        if (h.disk.buckets[i].bucket_start == t0 + 3000) {
+            db = &h.disk.buckets[i];
+            break;
+        }
+    }
+    CHECK(db != NULL);
+    if (db) {
+        CHECK(db->record_count == 2);
+        CHECK(near(db->stats[HISTORY_DISK_READ_KBPS].avg, 200.0));
+    }
+    metric_ring_clear(&ring);
+    CHECK(ui_series_build_disk(&series, &h, "vda", HISTORY_DISK_READ_KBPS,
+                               &ring, 101.0, wall_now, win_start, wall_now,
+                               3.0) == 0);
+    double dmn = 0, dmx = 0, dav = 0;
+    size_t dn = 0;
+    CHECK(ui_series_stats(&series, win_start, wall_now, &dmn, &dmx, &dav,
+                          &dn) == 0);
+    CHECK(dn >= 2);
+    CHECK(dmx >= 600.0);
+    /* Device with no history yields no fabricated points */
+    CHECK(ui_history_load_disk(&h, &cfg, "vdb") == 0);
+    ui_series_clear(&series);
+    CHECK(ui_series_build_disk(&series, &h, "vdb", HISTORY_DISK_READ_KBPS,
+                               NULL, 101.0, wall_now, win_start, wall_now,
+                               3.0) == 0);
+    CHECK(series.count == 0);
+    metric_ring_free(&ring);
+    ui_series_free(&series);
+    ui_history_free(&h);
+
+    /* Disabled storage -> localized notice, live-only degradation */
+    config_t cfg_off = cfg;
+    cfg_off.storage_enabled = 0;
+    ui_history_init(&h);
+    CHECK(ui_history_load(&h, &cfg_off, 0, end) == 0);
+    CHECK(ui_history_state(&h, end) == UI_HIST_DISABLED);
+    CHECK(strcmp(ui_history_notice_key(&h, end), "history.disabled") == 0);
+    ui_history_free(&h);
+    /* Empty storage (daemon not running / no history) -> none notice */
+    char emptydir[512];
+    snprintf(emptydir, sizeof(emptydir), "%.400s/empty_storage", root);
+    CHECK(storage_ensure_dirs(emptydir, err, sizeof(err)) == STORAGE_OK);
+    config_t cfg_empty = cfg;
+    snprintf(cfg_empty.storage_dir, sizeof(cfg_empty.storage_dir), "%.500s",
+             emptydir);
+    ui_history_init(&h);
+    CHECK(ui_history_load(&h, &cfg_empty, 0, end) == 0);
+    CHECK(ui_history_host_records(&h) == 0);
+    CHECK(ui_history_state(&h, end) == UI_HIST_NONE);
+    CHECK(strcmp(ui_history_notice_key(&h, end), "history.none") == 0);
+    ui_history_free(&h);
+    /* Missing/unreadable storage dir also degrades gracefully */
+    config_t cfg_missing = cfg;
+    snprintf(cfg_missing.storage_dir, sizeof(cfg_missing.storage_dir),
+             "%.400s/no_such_storage_dir", root);
+    ui_history_init(&h);
+    CHECK(ui_history_load(&h, &cfg_missing, 0, end) == 0);
+    ui_hist_state_t mstate = ui_history_state(&h, end);
+    CHECK(mstate == UI_HIST_UNAVAILABLE || mstate == UI_HIST_NONE);
+    CHECK(ui_history_notice_key(&h, end) != NULL);
+    ui_history_free(&h);
+    /* default_range config mapping */
+    cfg.ui_default_range = CONFIG_RANGE_7D;
+    CHECK(ui_range_from_config(cfg.ui_default_range) == 2);
+    remove_tree(root);
+}
+
+/* ---------------- v0.4b PTY integration tests ---------------- */
+
+#define PTY_MAX_ROWS 32
+#define PTY_MAX_COLS 124
+
+typedef struct {
+    int master;
+    pid_t pid;
+    int rows;
+    int cols;
+    uint32_t grid[PTY_MAX_ROWS][PTY_MAX_COLS];
+    int r;
+    int c;
+    int state; /* 0 normal, 1 esc, 2 csi, 3 osc, 4 charset, 5 osc esc */
+    char csi[80];
+    int csi_len;
+    int u_need;
+    uint32_t u_cp;
+    char *raw;
+    size_t raw_len;
+    size_t raw_cap;
+    int eof;
+} pty_session_t;
+
+static size_t pty_encode_cp(uint32_t cp, char out[4]) {
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static void pty_put_cp(pty_session_t *t, uint32_t cp) {
+    if (cp == 0) return;
+    int width = wcwidth((wchar_t)cp);
+    if (width < 0) width = 1;
+    if (width == 0) return;
+    if (t->r >= 0 && t->r < t->rows && t->c >= 0 && t->c < t->cols) {
+        t->grid[t->r][t->c] = cp;
+        if (width == 2 && t->c + 1 < t->cols) t->grid[t->r][t->c + 1] = 0;
+    }
+    t->c += width;
+    if (t->c >= t->cols) t->c = t->cols - 1;
+}
+
+static void pty_csi_handle(pty_session_t *t, const char *p, char final) {
+    int ps[8] = {0};
+    int n = 0;
+    int cur = 0;
+    int have = 0;
+    for (const char *q = p; *q && n < 8; q++) {
+        if (*q >= '0' && *q <= '9') {
+            cur = cur * 10 + (*q - '0');
+            have = 1;
+        } else if (*q == ';') {
+            ps[n++] = have ? cur : 0;
+            cur = 0;
+            have = 0;
+        }
+    }
+    if (have && n < 8) ps[n++] = cur;
+    int p0 = n > 0 && ps[0] ? ps[0] : 1;
+    int p1 = n > 1 && ps[1] ? ps[1] : 1;
+    switch (final) {
+    case 'H':
+    case 'f':
+        t->r = p0 - 1;
+        t->c = p1 - 1;
+        break;
+    case 'A':
+        t->r -= p0;
+        break;
+    case 'B':
+        t->r += p0;
+        break;
+    case 'C':
+        t->c += p0;
+        break;
+    case 'D':
+        t->c -= p0;
+        break;
+    case 'G':
+        t->c = p0 - 1;
+        break;
+    case 'd':
+        t->r = p0 - 1;
+        break;
+    case 'J': {
+        int mode = n > 0 ? ps[0] : 0;
+        if (mode == 2 || mode == 3) {
+            memset(t->grid, 0, sizeof(t->grid));
+        } else if (mode == 0) {
+            for (int cc = t->c; cc < t->cols; cc++) t->grid[t->r][cc] = 0;
+            for (int rr = t->r + 1; rr < t->rows; rr++) {
+                memset(t->grid[rr], 0, sizeof(t->grid[rr]));
+            }
+        } else if (mode == 1) {
+            for (int cc = 0; cc <= t->c && cc < t->cols; cc++) {
+                t->grid[t->r][cc] = 0;
+            }
+            for (int rr = 0; rr < t->r; rr++) {
+                memset(t->grid[rr], 0, sizeof(t->grid[rr]));
+            }
+        }
+        break;
+    }
+    case 'K': {
+        int mode = n > 0 ? ps[0] : 0;
+        if (mode == 0) {
+            for (int cc = t->c; cc < t->cols; cc++) t->grid[t->r][cc] = 0;
+        } else if (mode == 1) {
+            for (int cc = 0; cc <= t->c && cc < t->cols; cc++) {
+                t->grid[t->r][cc] = 0;
+            }
+        } else {
+            memset(t->grid[t->r], 0, sizeof(t->grid[t->r]));
+        }
+        break;
+    }
+    case 'X':
+        for (int cc = t->c; cc < t->cols && cc < t->c + p0; cc++) {
+            t->grid[t->r][cc] = 0;
+        }
+        break;
+    case 'P':
+        for (int cc = t->c; cc < t->cols; cc++) {
+            t->grid[t->r][cc] =
+                (cc + p0 < t->cols) ? t->grid[t->r][cc + p0] : 0;
+        }
+        break;
+    case '@':
+        for (int cc = t->cols - 1; cc >= t->c; cc--) {
+            t->grid[t->r][cc] =
+                (cc - p0 >= t->c) ? t->grid[t->r][cc - p0] : 0;
+        }
+        break;
+    case 'L':
+        for (int k = 0; k < p0; k++) {
+            for (int rr = t->rows - 1; rr > t->r; rr--) {
+                memcpy(t->grid[rr], t->grid[rr - 1], sizeof(t->grid[rr]));
+            }
+            memset(t->grid[t->r], 0, sizeof(t->grid[t->r]));
+        }
+        break;
+    case 'M':
+        for (int k = 0; k < p0; k++) {
+            for (int rr = t->r; rr < t->rows - 1; rr++) {
+                memcpy(t->grid[rr], t->grid[rr + 1], sizeof(t->grid[rr]));
+            }
+            memset(t->grid[t->rows - 1], 0, sizeof(t->grid[t->rows - 1]));
+        }
+        break;
+    case 'S':
+        for (int k = 0; k < p0; k++) {
+            for (int rr = 0; rr < t->rows - 1; rr++) {
+                memcpy(t->grid[rr], t->grid[rr + 1], sizeof(t->grid[rr]));
+            }
+            memset(t->grid[t->rows - 1], 0, sizeof(t->grid[t->rows - 1]));
+        }
+        break;
+    case 'T':
+        for (int k = 0; k < p0; k++) {
+            for (int rr = t->rows - 1; rr > 0; rr--) {
+                memcpy(t->grid[rr], t->grid[rr - 1], sizeof(t->grid[rr]));
+            }
+            memset(t->grid[0], 0, sizeof(t->grid[0]));
+        }
+        break;
+    case 'b': {
+        uint32_t ch = 0;
+        if (t->c > 0) ch = t->grid[t->r][t->c - 1];
+        for (int k = 0; k < p0; k++) {
+            if (t->c >= 0 && t->c < t->cols) t->grid[t->r][t->c] = ch;
+            if (t->c < t->cols - 1) t->c++;
+        }
+        break;
+    }
+    case 'E':
+        t->r += p0;
+        t->c = 0;
+        break;
+    case 'F':
+        t->r -= p0;
+        t->c = 0;
+        break;
+    default:
+        break;
+    }
+    if (t->r < 0) t->r = 0;
+    if (t->r >= t->rows) t->r = t->rows - 1;
+    if (t->c < 0) t->c = 0;
+    if (t->c >= t->cols) t->c = t->cols - 1;
+}
+
+static void pty_feed(pty_session_t *t, const unsigned char *buf, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = buf[i];
+        if (t->state != 0) {
+            if (t->state == 1) {
+                if (b == '[') {
+                    t->state = 2;
+                    t->csi_len = 0;
+                } else if (b == '(' || b == ')' || b == '#' || b == '%') {
+                    t->state = 4;
+                } else if (b == ']') {
+                    t->state = 3;
+                } else {
+                    t->state = 0;
+                }
+            } else if (t->state == 4) {
+                t->state = 0;
+            } else if (t->state == 3) {
+                if (b == 0x07) t->state = 0;
+                else if (b == 0x1b) t->state = 5;
+            } else if (t->state == 5) {
+                if (b == '\\') t->state = 0;
+                else if (b != 0x1b) t->state = 3;
+            } else if (t->state == 2) {
+                if (b >= 0x40 && b <= 0x7E) {
+                    t->csi[t->csi_len] = '\0';
+                    pty_csi_handle(t, t->csi, (char)b);
+                    t->state = 0;
+                } else if (b == 0x1b) {
+                    t->state = 1;
+                } else if (t->csi_len < (int)sizeof(t->csi) - 1) {
+                    t->csi[t->csi_len++] = (char)b;
+                }
+            }
+            continue;
+        }
+        if (t->u_need > 0) {
+            if ((b & 0xC0) == 0x80) {
+                t->u_cp = (t->u_cp << 6) | (uint32_t)(b & 0x3F);
+                t->u_need--;
+                if (t->u_need == 0) pty_put_cp(t, t->u_cp);
+                continue;
+            }
+            t->u_need = 0;
+        }
+        if (b < 0x80) {
+            switch (b) {
+            case '\r':
+                t->c = 0;
+                break;
+            case '\n':
+                if (t->r < t->rows - 1) t->r++;
+                break;
+            case '\b':
+                if (t->c > 0) t->c--;
+                break;
+            case '\t': {
+                int nc = ((t->c / 8) + 1) * 8;
+                t->c = nc < t->cols ? nc : t->cols - 1;
+                break;
+            }
+            case 0x1b:
+                t->state = 1;
+                break;
+            case 0x07:
+                break;
+            default:
+                if (b >= 0x20 && b != 0x7F) pty_put_cp(t, b);
+                break;
+            }
+        } else if ((b & 0xE0) == 0xC0) {
+            t->u_cp = b & 0x1F;
+            t->u_need = 1;
+        } else if ((b & 0xF0) == 0xE0) {
+            t->u_cp = b & 0x0F;
+            t->u_need = 2;
+        } else if ((b & 0xF8) == 0xF0) {
+            t->u_cp = b & 0x07;
+            t->u_need = 3;
+        }
+    }
+}
+
+static void pty_raw_append(pty_session_t *t, const char *buf, size_t n) {
+    if (t->raw_len + n + 1 > t->raw_cap) {
+        size_t cap = t->raw_cap ? t->raw_cap * 2 : 8192;
+        while (cap < t->raw_len + n + 1) cap *= 2;
+        char *nr = (char *)realloc(t->raw, cap);
+        if (!nr) return;
+        t->raw = nr;
+        t->raw_cap = cap;
+    }
+    memcpy(t->raw + t->raw_len, buf, n);
+    t->raw_len += n;
+    t->raw[t->raw_len] = '\0';
+}
+
+static void pty_grid_text(const pty_session_t *t, char *out, size_t outsz) {
+    size_t pos = 0;
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    for (int r = 0; r < t->rows; r++) {
+        for (int c = 0; c < t->cols; c++) {
+            uint32_t cp = t->grid[r][c];
+            if (cp == 0) continue;
+            char enc[4];
+            size_t el = pty_encode_cp(cp, enc);
+            if (pos + el + 2 >= outsz) break;
+            memcpy(out + pos, enc, el);
+            pos += el;
+        }
+        if (pos + 2 >= outsz) break;
+        out[pos++] = '\n';
+    }
+    out[pos] = '\0';
+}
+
+static void pty_line_text(const pty_session_t *t, int row, char *out,
+                          size_t outsz) {
+    if (!out || outsz == 0) return;
+    out[0] = '\0';
+    if (row < 0 || row >= t->rows) return;
+    size_t pos = 0;
+    for (int c = 0; c < t->cols; c++) {
+        uint32_t cp = t->grid[row][c];
+        if (cp == 0) continue;
+        char enc[4];
+        size_t el = pty_encode_cp(cp, enc);
+        if (pos + el + 1 >= outsz) break;
+        memcpy(out + pos, enc, el);
+        pos += el;
+    }
+    while (pos > 0 && out[pos - 1] == ' ') pos--;
+    out[pos] = '\0';
+}
+
+static int pty_pump(pty_session_t *t, int timeout_ms) {
+    if (!t || t->master < 0 || t->eof) return 0;
+    struct pollfd pfd;
+    pfd.fd = t->master;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr <= 0) return 0;
+    if (pfd.revents & (POLLIN | POLLHUP)) {
+        char buf[4096];
+        ssize_t n = read(t->master, buf, sizeof(buf));
+        if (n > 0) {
+            pty_raw_append(t, buf, (size_t)n);
+            pty_feed(t, (const unsigned char *)buf, (size_t)n);
+            return 1;
+        }
+        if (n == 0) {
+            t->eof = 1;
+            return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN) return 0;
+        t->eof = 1;
+    }
+    return 0;
+}
+
+static int pty_wait_text(pty_session_t *t, const char *needle,
+                         int timeout_ms) {
+    char buf[32768];
+    double start = test_mono_s();
+    for (;;) {
+        pty_grid_text(t, buf, sizeof(buf));
+        if (strstr(buf, needle) != NULL) return 1;
+        if ((test_mono_s() - start) * 1000.0 >= (double)timeout_ms) return 0;
+        if (!pty_pump(t, 20) && t->eof) {
+            pty_grid_text(t, buf, sizeof(buf));
+            return strstr(buf, needle) != NULL;
+        }
+    }
+}
+
+static int pty_wait_no_text(pty_session_t *t, const char *needle,
+                            int timeout_ms) {
+    char buf[32768];
+    double start = test_mono_s();
+    for (;;) {
+        pty_grid_text(t, buf, sizeof(buf));
+        if (strstr(buf, needle) == NULL) return 1;
+        if ((test_mono_s() - start) * 1000.0 >= (double)timeout_ms) return 0;
+        if (!pty_pump(t, 20) && t->eof) return 0;
+    }
+}
+
+static void pty_drain(pty_session_t *t, int ms) {
+    double start = test_mono_s();
+    while ((test_mono_s() - start) * 1000.0 < (double)ms) {
+        if (!pty_pump(t, 20) && t->eof) break;
+    }
+}
+
+static void pty_send(pty_session_t *t, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(t->master, data + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static void pty_send_str(pty_session_t *t, const char *s) {
+    pty_send(t, s, strlen(s));
+}
+
+static int pty_spawn(pty_session_t *t, const char *const argv[],
+                     const char *term, int rows, int cols) {
+    memset(t, 0, sizeof(*t));
+    t->master = -1;
+    t->rows = rows;
+    t->cols = cols;
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0) return -1;
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        close(master);
+        return -1;
+    }
+    const char *slave_name = ptsname(master);
+    if (!slave_name) {
+        close(master);
+        return -1;
+    }
+    char slave[256];
+    snprintf(slave, sizeof(slave), "%s", slave_name);
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = (unsigned short)rows;
+    ws.ws_col = (unsigned short)cols;
+    (void)ioctl(master, TIOCSWINSZ, &ws);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(master);
+        return -1;
+    }
+    if (pid == 0) {
+        close(master);
+        (void)setsid();
+        int sfd = open(slave, O_RDWR | O_NOCTTY);
+        if (sfd < 0) _exit(127);
+        (void)ioctl(sfd, TIOCSCTTY, 0);
+        (void)dup2(sfd, STDIN_FILENO);
+        (void)dup2(sfd, STDOUT_FILENO);
+        (void)dup2(sfd, STDERR_FILENO);
+        if (sfd > 2) close(sfd);
+        setenv("TERM", term, 1);
+        setenv("LC_ALL", "C.UTF-8", 1);
+        setenv("LANG", "C.UTF-8", 1);
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    t->master = master;
+    t->pid = pid;
+    return 0;
+}
+
+static int pty_finish(pty_session_t *t, int timeout_ms, int *exit_code,
+                      int *term_sig) {
+    if (exit_code) *exit_code = -1;
+    if (term_sig) *term_sig = 0;
+    if (!t || t->pid <= 0) return 0;
+    double start = test_mono_s();
+    int done = 0;
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(t->pid, &st, WNOHANG);
+        if (r == t->pid) {
+            if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            if (term_sig) *term_sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+            done = 1;
+            break;
+        }
+        if (r < 0 && errno == ECHILD) {
+            done = 1;
+            break;
+        }
+        if ((test_mono_s() - start) * 1000.0 >= (double)timeout_ms) {
+            kill(t->pid, SIGKILL);
+            (void)waitpid(t->pid, &st, 0);
+            t->pid = 0;
+            return 0;
+        }
+        (void)pty_pump(t, 20);
+    }
+    /* Drain any remaining terminal restore output. */
+    for (int i = 0; i < 20; i++) {
+        if (!pty_pump(t, 5)) {
+            if (t->eof) break;
+            if (i > 2) break;
+        }
+    }
+    t->pid = 0;
+    return done;
+}
+
+static void pty_free(pty_session_t *t) {
+    if (!t) return;
+    if (t->pid > 0) {
+        kill(t->pid, SIGKILL);
+        int st = 0;
+        (void)waitpid(t->pid, &st, 0);
+        t->pid = 0;
+    }
+    if (t->master >= 0) {
+        close(t->master);
+        t->master = -1;
+    }
+    free(t->raw);
+    t->raw = NULL;
+    t->raw_len = 0;
+    t->raw_cap = 0;
+}
+
+static int pty_screen_has_braille(pty_session_t *t) {
+    char buf[32768];
+    pty_grid_text(t, buf, sizeof(buf));
+    const unsigned char *p = (const unsigned char *)buf;
+    while (*p) {
+        if (p[0] == 0xE2 && p[1] >= 0xA0 && p[1] <= 0xA3) return 1;
+        p++;
+    }
+    return 0;
+}
+
+/* True when the raw terminal stream contains an SGR foreground color escape
+ * (basic 30-37 or 256-color 38;5;N) equal to color. */
+static int raw_has_sgr_fg(const char *raw, int color) {
+    if (!raw) return 0;
+    const char *p = raw;
+    while ((p = strstr(p, "\x1b[")) != NULL) {
+        p += 2;
+        int params[16];
+        int n = 0;
+        int cur = 0;
+        int have = 0;
+        while (*p && (*p == ';' || (*p >= '0' && *p <= '9'))) {
+            if (*p == ';') {
+                if (n < 16) params[n++] = have ? cur : 0;
+                cur = 0;
+                have = 0;
+            } else {
+                cur = cur * 10 + (*p - '0');
+                have = 1;
+            }
+            p++;
+        }
+        if (have && n < 16) params[n++] = cur;
+        if (*p == 'm') {
+            for (int i = 0; i < n; i++) {
+                if (params[i] == 30 + color) return 1;
+                if (params[i] == 38 && i + 2 < n && params[i + 1] == 5 &&
+                    params[i + 2] == color) {
+                    return 1;
+                }
+            }
+        }
+        if (*p) p++;
+    }
+    return 0;
+}
+
+static int pty_find_line(pty_session_t *t, const char *needle) {
+    char line[1024];
+    for (int r = 0; r < t->rows; r++) {
+        pty_line_text(t, r, line, sizeof(line));
+        if (strstr(line, needle) != NULL) return r;
+    }
+    return -1;
+}
+
+static int pty_first_contains_row(pty_session_t *t, const char *a,
+                                  const char *b) {
+    int ra = pty_find_line(t, a);
+    int rb = pty_find_line(t, b);
+    if (ra < 0 || rb < 0) return -1;
+    return ra < rb ? 1 : 0;
+}
+
+static int pty_wait_order(pty_session_t *t, const char *a, const char *b,
+                          int a_first, int timeout_ms) {
+    double start = test_mono_s();
+    for (;;) {
+        if (pty_first_contains_row(t, a, b) == a_first) return 1;
+        if ((test_mono_s() - start) * 1000.0 >= (double)timeout_ms) return 0;
+        if (!pty_pump(t, 20) && t->eof) {
+            return pty_first_contains_row(t, a, b) == a_first;
+        }
+    }
+}
+
+static void write_atomic_test_file(const char *path, const char *content) {
+    char tmp[1400];
+    snprintf(tmp, sizeof(tmp), "%.1300s.tmp", path);
+    if (write_text_file(tmp, content) == 0) (void)rename(tmp, path);
+}
+
+static void cgroup_progress_write(const char *cgroot, unsigned n) {
+    const char *alpha_rel =
+        "system.slice/alpha-very-long-service-name-0123456789.service";
+    const char *beta_rel = "system.slice/beta.service";
+    char path[2048];
+    char buf[256];
+    snprintf(path, sizeof(path), "%.700s/%.600s/cpu.stat", cgroot, alpha_rel);
+    snprintf(buf, sizeof(buf), "usage_usec %llu\n",
+             1000000ULL + (unsigned long long)n * 2000000ULL);
+    write_atomic_test_file(path, buf);
+    snprintf(path, sizeof(path), "%.700s/%.600s/io.stat", cgroot, alpha_rel);
+    snprintf(buf, sizeof(buf), "8:0 rbytes=%llu wbytes=%llu\n",
+             1000ULL + (unsigned long long)n * 8000ULL,
+             2000ULL + (unsigned long long)n * 16000ULL);
+    write_atomic_test_file(path, buf);
+    snprintf(path, sizeof(path), "%.700s/%.600s/cpu.stat", cgroot, beta_rel);
+    snprintf(buf, sizeof(buf), "usage_usec %llu\n",
+             500000ULL + (unsigned long long)n * 1000000ULL);
+    write_atomic_test_file(path, buf);
+    snprintf(path, sizeof(path), "%.700s/%.600s/io.stat", cgroot, beta_rel);
+    snprintf(buf, sizeof(buf), "8:0 rbytes=%llu wbytes=%llu\n",
+             (unsigned long long)n * 4000ULL,
+             500ULL + (unsigned long long)n * 4000ULL);
+    write_atomic_test_file(path, buf);
+}
+
+static int write_tui_config(const char *path, const char *lang,
+                            const char *storage_dir, int storage_enabled,
+                            const char *range, int interval,
+                            int services_seconds) {
+    char buf[2048];
+    snprintf(buf, sizeof(buf),
+             "[general]\nlanguage = %s\n\n"
+             "[sampling]\ninterval_seconds = %d\nhistory_seconds = 900\n"
+             "disk_usage_seconds = 5\nservices_seconds = %d\n\n"
+             "[storage]\nenabled = %s\ndir = %s\n\n"
+             "[report]\nenabled = false\n\n"
+             "[alerts]\nenabled = false\n\n"
+             "[ui]\ndefault_range = %s\n",
+             lang, interval, services_seconds,
+             storage_enabled ? "true" : "false", storage_dir, range);
+    return write_text_file(path, buf);
+}
+
+static void test_ui_pty(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char root_abs[512];
+    abs_from_cwd(root, root_abs, sizeof(root_abs));
+    static const char *const env_names[] = {
+        "MTRTOOL_TEST_NOW_EPOCH", "MTRTOOL_CGROUP_ROOT",
+        "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
+        "MTRTOOL_DEV_ROOT", "MTRTOOL_SYS_DRM_ROOT",
+        "MTRTOOL_NVIDIA_SMI_PATH", "MTRTOOL_PROC_DISKSTATS",
+        "MTRTOOL_SYS_BLOCK_ROOT"
+    };
+    enum { ENV_COUNT = 9 };
+    saved_env_t saved[ENV_COUNT];
+    for (int i = 0; i < ENV_COUNT; i++) {
+        saved[i] = save_env_var(env_names[i]);
+    }
+    int64_t base = local_epoch(2026, 12, 22, 12, 0, 0);
+    char base_s[32];
+    snprintf(base_s, sizeof(base_s), "%lld", (long long)base);
+
+    char storage_a[512], storage_b[512], storage_c[512];
+    snprintf(storage_a, sizeof(storage_a), "%.400s/storage_a", root_abs);
+    snprintf(storage_b, sizeof(storage_b), "%.400s/storage_b", root_abs);
+    snprintf(storage_c, sizeof(storage_c), "%.400s/storage_c", root_abs);
+    char err[256];
+    CHECK(storage_ensure_dirs(storage_a, err, sizeof(err)) == STORAGE_OK);
+    CHECK(storage_ensure_dirs(storage_b, err, sizeof(err)) == STORAGE_OK);
+    CHECK(storage_ensure_dirs(storage_c, err, sizeof(err)) == STORAGE_OK);
+    char cfg_a[512], cfg_b[512], cfg_c[512];
+    snprintf(cfg_a, sizeof(cfg_a), "%.480s/a.ini", root_abs);
+    snprintf(cfg_b, sizeof(cfg_b), "%.480s/b.ini", root_abs);
+    snprintf(cfg_c, sizeof(cfg_c), "%.480s/c.ini", root_abs);
+    CHECK(write_tui_config(cfg_a, "en", storage_a, 1, "1h", 1, 1) == 0);
+    CHECK(write_tui_config(cfg_b, "en", storage_b, 1, "7d", 1, 1) == 0);
+    CHECK(write_tui_config(cfg_c, "en", storage_c, 1, "1h", 1, 1) == 0);
+
+    char helper[512];
+    snprintf(helper, sizeof(helper), "%.440s/probe.sh", root_abs);
+    write_exec_script(
+        helper,
+        "#!/bin/sh\nprintf 'OK 424242 1000000 600000 400000 4096\\n'\n");
+    char nocg[512], nodev[512], nodrm[512], nosmi[512], nomounts[512];
+    snprintf(nocg, sizeof(nocg), "%.440s/no_cgroup", root_abs);
+    snprintf(nodev, sizeof(nodev), "%.440s/no_dev", root_abs);
+    snprintf(nodrm, sizeof(nodrm), "%.440s/no_drm", root_abs);
+    snprintf(nosmi, sizeof(nosmi), "%.440s/no_smi", root_abs);
+    snprintf(nomounts, sizeof(nomounts), "%.440s/no_mounts", root_abs);
+
+    /* ================= Scenario A: 80x24 empty storage ================= */
+    setenv("MTRTOOL_TEST_NOW_EPOCH", base_s, 1);
+    setenv("MTRTOOL_CGROUP_ROOT", nocg, 1);
+    setenv("MTRTOOL_PROC_MOUNTS", "tests/fixtures/mounts.txt", 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER", helper, 1);
+    setenv("MTRTOOL_DEV_ROOT", nodev, 1);
+    setenv("MTRTOOL_SYS_DRM_ROOT", nodrm, 1);
+    setenv("MTRTOOL_NVIDIA_SMI_PATH", nosmi, 1);
+    setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+    pty_session_t t;
+    const char *argv_a[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+    CHECK(pty_spawn(&t, argv_a, "xterm-256color", 24, 80) == 0);
+    CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
+    CHECK(pty_wait_text(&t, "Lightweight host monitor", 1000));
+    CHECK(pty_wait_text(&t, "Press any key to continue", 1000));
+    pty_send_str(&t, "1"); /* any key dismisses splash */
+    CHECK(pty_wait_text(&t, "CPU Usage", 2500));
+    CHECK(pty_wait_text(&t, "Quit", 1000));
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "mtrtool 0.5.0") != NULL);
+        CHECK(strstr(screen, "1/5") != NULL);
+        CHECK(strstr(screen, "System") != NULL);
+        CHECK(strstr(screen, "Quit") != NULL);
+        CHECK(strstr(screen, "Memory Used") != NULL);
+        CHECK(strstr(screen, "Memory Usage") != NULL);
+        CHECK(strstr(screen, "Swap Used") != NULL);
+        CHECK(strstr(screen, "Swap Usage") != NULL);
+        CHECK(strstr(screen, "min ") != NULL);
+        CHECK(strstr(screen, "max ") != NULL);
+        CHECK(strstr(screen, "avg ") != NULL);
+        CHECK(strstr(screen, "Daemon not running or no history") != NULL);
+        CHECK(strstr(screen, "showing live data only") != NULL);
+        for (int r = 0; r < 24; r++) {
+            char line[1024];
+            pty_line_text(&t, r, line, sizeof(line));
+            CHECK((int)utf8_display_width(line) <= 80);
+        }
+    }
+    CHECK(pty_screen_has_braille(&t));
+    /* Time range switching left/right */
+    pty_send_str(&t, "\x1b[C");
+    CHECK(pty_wait_text(&t, "24h (60s)", 1200));
+    CHECK(pty_wait_text(&t, "Range: 24h", 800));
+    pty_send_str(&t, "\x1b[C");
+    CHECK(pty_wait_text(&t, "7d (300s)", 1200));
+    CHECK(pty_wait_text(&t, "Range: 7d", 800));
+    CHECK(pty_wait_text(&t, "12-22", 800));
+    pty_send_str(&t, "\x1b[D");
+    CHECK(pty_wait_text(&t, "24h (60s)", 1200));
+    pty_send_str(&t, "\x1b[D");
+    CHECK(pty_wait_text(&t, "1h (10s)", 1200));
+    CHECK(pty_wait_text(&t, "Range: 1h", 800));
+    /* Live language switching */
+    pty_send_str(&t, "l");
+    CHECK(pty_wait_text(&t, "\xE7\xB3\xBB\xE7\xBB\x9F", 1200));
+    CHECK(pty_wait_text(&t, "CPU \xE5\x88\xA9\xE7\x94\xA8\xE7\x8E\x87", 800));
+    CHECK(pty_wait_text(&t, "\xE8\x8C\x83\xE5\x9B\xB4: 1h", 800));
+    for (int r = 0; r < 24; r++) {
+        char line[1024];
+        pty_line_text(&t, r, line, sizeof(line));
+        CHECK((int)utf8_display_width(line) <= 80);
+    }
+    pty_send_str(&t, "l");
+    CHECK(pty_wait_text(&t, "CPU Usage", 1200));
+    /* Page 2: network + GPU none notice */
+    pty_send_str(&t, "2");
+    CHECK(pty_wait_text(&t, "Network & GPU", 1200));
+    CHECK(pty_wait_text(&t, "Public TX", 800));
+    CHECK(pty_wait_text(&t, "Internal TX", 800));
+    CHECK(pty_wait_text(&t, "No GPU detected", 800));
+    /* Page 3: mount donut + legend */
+    pty_send_str(&t, "3");
+    CHECK(pty_wait_text(&t, "Disks", 1200));
+    CHECK(pty_wait_text(&t, "50.0%", 2500));
+    CHECK(pty_wait_text(&t, "/dev/vda2", 1200));
+    CHECK(pty_screen_has_braille(&t));
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "/dev/vda2") != NULL);
+        CHECK(strstr(screen, "ext4") != NULL);
+        CHECK(strstr(screen, "GB /") != NULL);
+    }
+    /* Failed mount probe -> stale card shows "-- [stale]" and stays usable. */
+    write_exec_script(helper, "#!/bin/sh\nprintf 'ERR\\n'\n");
+    pty_send_str(&t, "f");
+    CHECK(pty_wait_text(&t, "Mount usage refreshed", 1200));
+    CHECK(pty_wait_text(&t, "-- [stale]", 3000));
+    write_exec_script(
+        helper,
+        "#!/bin/sh\nprintf 'OK 424242 1000000 600000 400000 4096\\n'\n");
+    /* Page 4: disk IO + disk selector */
+    pty_send_str(&t, "4");
+    CHECK(pty_wait_text(&t, "Disk IO", 1200));
+    CHECK(pty_wait_text(&t, "Disk Read", 800));
+    CHECK(pty_wait_text(&t, "Disk Write", 800));
+    CHECK(pty_wait_text(&t, "IO Await", 800));
+    CHECK(pty_wait_text(&t, "IO Svctm", 800));
+    CHECK(pty_wait_text(&t, "IO Busy", 800));
+    CHECK(pty_wait_text(&t, "Aggregate", 800));
+    CHECK(pty_wait_text(&t, "100%", 800));
+    pty_send_str(&t, "d");
+    CHECK(pty_wait_text(&t, "Disk: vda", 1200));
+    pty_send_str(&t, "d");
+    CHECK(pty_wait_text(&t, "Disk: Aggregate (all disks)", 1200));
+    /* Page 5: services headers + sort keys (empty cgroup fixture) */
+    pty_send_str(&t, "5");
+    CHECK(pty_wait_text(&t, "Services", 1200));
+    CHECK(pty_wait_text(&t, "Input/s", 800));
+    CHECK(pty_wait_text(&t, "Output/s", 800));
+    CHECK(pty_wait_text(&t, "No active services", 800));
+    CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xBC", 800));
+    pty_send_str(&t, "c");
+    CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xB2", 1000));
+    struct {
+        const char *key;
+        const char *arrow;
+    } sort_seq[] = {
+        {"t", "Tasks \xE2\x96\xBC"}, {"t", "Tasks \xE2\x96\xB2"},
+        {"m", "Memory \xE2\x96\xBC"}, {"m", "Memory \xE2\x96\xB2"},
+        {"i", "Input/s \xE2\x96\xBC"}, {"i", "Input/s \xE2\x96\xB2"},
+        {"o", "Output/s \xE2\x96\xBC"}, {"o", "Output/s \xE2\x96\xB2"},
+        {"n", "Service \xE2\x96\xB2"}, {"n", "Service \xE2\x96\xBC"},
+        {"P", "PID \xE2\x96\xB2"}, {"P", "PID \xE2\x96\xBC"}
+    };
+    for (size_t i = 0; i < sizeof(sort_seq) / sizeof(sort_seq[0]); i++) {
+        pty_send_str(&t, sort_seq[i].key);
+        CHECK(pty_wait_text(&t, sort_seq[i].arrow, 1000));
+    }
+    /* Help overlay: logo, scrolling, language toggle inside help, close */
+    pty_send_str(&t, "?");
+    CHECK(pty_wait_text(&t, "mtrtool Help", 1200));
+    CHECK(pty_wait_text(&t, "any other key closes", 1000));
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
+        CHECK(strstr(screen, "Pages:") != NULL);
+        CHECK(strstr(screen, "any other key closes") != NULL);
+    }
+    for (int i = 0; i < 48; i++) {
+        pty_send_str(&t, "j");
+        pty_drain(&t, 15);
+    }
+    CHECK(pty_wait_text(&t, "Data sources:", 1200));
+    CHECK(pty_wait_text(&t, "Time windows", 800));
+    pty_send_str(&t, "l");
+    CHECK(pty_wait_text(&t, "\xE5\x88\x87\xE6\x8D\xA2\xE8\xAF\xAD\xE8\xA8\x80",
+                        1200));
+    pty_send_str(&t, "x");
+    CHECK(pty_wait_text(&t, "\xE6\x9A\x82\xE6\x97\xA0\xE6\xB4\xBB\xE8\xB7\x83"
+                            "\xE6\x9C\x8D\xE5\x8A\xA1",
+                        1200));
+    pty_send_str(&t, "l");
+    CHECK(pty_wait_text(&t, "Services", 1200));
+    CHECK(pty_wait_text(&t, "No active services", 800));
+    /* KEY_RESIZE: resize PTY to 120x30 and back to 80x24 */
+    {
+        struct winsize ws;
+        memset(&ws, 0, sizeof(ws));
+        ws.ws_row = 30;
+        ws.ws_col = 120;
+        CHECK(ioctl(t.master, TIOCSWINSZ, &ws) == 0);
+        CHECK(kill(t.pid, SIGWINCH) == 0);
+        t.rows = 30;
+        t.cols = 120;
+        memset(t.grid, 0, sizeof(t.grid));
+        CHECK(pty_wait_text(&t, "Services", 2000));
+        CHECK(pty_wait_text(&t, "No active services", 1000));
+        memset(&ws, 0, sizeof(ws));
+        ws.ws_row = 24;
+        ws.ws_col = 80;
+        CHECK(ioctl(t.master, TIOCSWINSZ, &ws) == 0);
+        CHECK(kill(t.pid, SIGWINCH) == 0);
+        t.rows = 24;
+        t.cols = 80;
+        memset(t.grid, 0, sizeof(t.grid));
+        CHECK(pty_wait_text(&t, "Services", 2000));
+    }
+    /* q exits cleanly and restores terminal/cursor */
+    pty_send_str(&t, "q");
+    int code = -1, sig = 0;
+    CHECK(pty_finish(&t, 2500, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?1049h") != NULL);
+    CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?1049l") != NULL);
+    CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?25l") != NULL);
+    CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?25h") != NULL);
+    pty_free(&t);
+
+    /* ================= Scenario B: 120x30 seeded 7d history ================= */
+    {
+        storage_host_record_t hr = host_rec_default(base - 604800 + 500, 12.5,
+                                                    1500.0, 37.5);
+        CHECK(storage_append_host(storage_b, &hr) == STORAGE_OK);
+        hr = host_rec_default(base - 60, 25.0, 1600.0, 40.0);
+        CHECK(storage_append_host(storage_b, &hr) == STORAGE_OK);
+    }
+    setenv("MTRTOOL_TEST_NOW_EPOCH", base_s, 1);
+    setenv("MTRTOOL_CGROUP_ROOT", nocg, 1);
+    setenv("MTRTOOL_PROC_MOUNTS", nomounts, 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER", helper, 1);
+    setenv("MTRTOOL_DEV_ROOT", nodev, 1);
+    setenv("MTRTOOL_SYS_DRM_ROOT", nodrm, 1);
+    setenv("MTRTOOL_NVIDIA_SMI_PATH", nosmi, 1);
+    setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+    const char *argv_b[] = {"./mtrtool", "tui", "--config", cfg_b, NULL};
+    CHECK(pty_spawn(&t, argv_b, "xterm-256color", 30, 120) == 0);
+    CHECK(pty_wait_text(&t, "Lightweight host monitor", 2000));
+    pty_send_str(&t, " "); /* dismiss splash */
+    CHECK(pty_wait_text(&t, "System", 2500));
+    CHECK(pty_wait_text(&t, "7d (300s)", 1500));
+    CHECK(pty_wait_text(&t, "Range: 7d", 800));
+    CHECK(pty_wait_text(&t, "12-22", 1200));
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "12-15") != NULL);
+        CHECK(strstr(screen, "Daemon not running or no history") == NULL);
+        CHECK(strstr(screen, "History shorter") == NULL);
+        CHECK(strstr(screen, "History storage disabled") == NULL);
+        CHECK(strstr(screen, "100%") != NULL);
+        CHECK(strstr(screen, "75%") != NULL);
+        CHECK(strstr(screen, "G") != NULL);
+        CHECK(strstr(screen, "min ") != NULL);
+    }
+    /* Range switch to 1h shows insufficient history notice */
+    pty_send_str(&t, "\x1b[D");
+    CHECK(pty_wait_text(&t, "24h (60s)", 1200));
+    CHECK(pty_wait_text(&t, "History shorter than 24h", 2000));
+    pty_send_str(&t, "\x1b[C");
+    CHECK(pty_wait_text(&t, "7d (300s)", 1200));
+    CHECK(pty_wait_no_text(&t, "History shorter", 2500));
+    /* Pause freezes the display clock; resume advances it again */
+    char hdr_paused[1024], hdr_paused2[1024], hdr_resumed[1024];
+    pty_send_str(&t, "p");
+    CHECK(pty_wait_text(&t, "PAUSED", 1200));
+    pty_drain(&t, 1200);
+    pty_line_text(&t, 0, hdr_paused, sizeof(hdr_paused));
+    pty_drain(&t, 1100);
+    pty_line_text(&t, 0, hdr_paused2, sizeof(hdr_paused2));
+    CHECK(strcmp(hdr_paused, hdr_paused2) == 0);
+    pty_drain(&t, 1100);
+    pty_line_text(&t, 0, hdr_paused2, sizeof(hdr_paused2));
+    CHECK(strcmp(hdr_paused, hdr_paused2) == 0);
+    pty_send_str(&t, "p");
+    CHECK(pty_wait_text(&t, "Running", 1200));
+    pty_drain(&t, 1400);
+    pty_line_text(&t, 0, hdr_resumed, sizeof(hdr_resumed));
+    CHECK(strcmp(hdr_paused, hdr_resumed) != 0);
+    /* r resets live baselines, keeps history storage file untouched */
+    char date8[9];
+    util_format_local_date(base - 60, date8);
+    char hpath[1200];
+    snprintf(hpath, sizeof(hpath), "%.400s/history/host-%s.bin", storage_b,
+             date8);
+    long hsize_before = file_size_test(hpath);
+    CHECK(hsize_before > 0);
+    pty_send_str(&t, "r");
+    CHECK(pty_wait_text(&t, "Live baseline reset (history kept)", 1200));
+    CHECK(file_size_test(hpath) == hsize_before);
+    CHECK(pty_wait_text(&t, "min ", 1200));
+    pty_send_str(&t, "q");
+    CHECK(pty_finish(&t, 2500, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    pty_free(&t);
+
+    /* ================= Scenario C: 80x24 services/mount/f/reset ============ */
+    {
+        storage_host_record_t hr = host_rec_default(base, 5.0, 1000.0, 25.0);
+        CHECK(storage_append_host(storage_c, &hr) == STORAGE_OK);
+    }
+    char cgroot[512];
+    snprintf(cgroot, sizeof(cgroot), "%.440s/cgroup", root_abs);
+    CHECK(mkdir(cgroot, 0755) == 0);
+    const char *alpha_rel =
+        "system.slice/alpha-very-long-service-name-0123456789.service";
+    const char *beta_rel = "system.slice/beta.service";
+    write_cgroup_files(cgroot, alpha_rel, "4\n", "104857600\n",
+                       "usage_usec 1000000\n", "8:0 rbytes=1000 wbytes=2000\n");
+    write_cgroup_procs(cgroot, alpha_rel, "4321\n1111\n2222\n");
+    write_cgroup_files(cgroot, beta_rel, "2\n", "52428800\n",
+                       "usage_usec 500000\n", "8:0 rbytes=0 wbytes=500\n");
+    write_cgroup_procs(cgroot, beta_rel, "777\n");
+    pid_t updater = fork();
+    if (updater == 0) {
+        for (unsigned n = 1; n <= 400; n++) {
+            cgroup_progress_write(cgroot, n);
+            usleep(250000);
+        }
+        _exit(0);
+    }
+    CHECK(updater > 0);
+    setenv("MTRTOOL_TEST_NOW_EPOCH", base_s, 1);
+    setenv("MTRTOOL_CGROUP_ROOT", cgroot, 1);
+    setenv("MTRTOOL_PROC_MOUNTS", "tests/fixtures/mounts.txt", 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER", helper, 1);
+    setenv("MTRTOOL_DEV_ROOT", nodev, 1);
+    setenv("MTRTOOL_SYS_DRM_ROOT", nodrm, 1);
+    setenv("MTRTOOL_NVIDIA_SMI_PATH", nosmi, 1);
+    setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+    const char *argv_c[] = {"./mtrtool", "tui", "--config", cfg_c, NULL};
+    CHECK(pty_spawn(&t, argv_c, "xterm-256color", 24, 80) == 0);
+    CHECK(pty_wait_text(&t, "Lightweight host monitor", 2000));
+    pty_send_str(&t, " ");
+    CHECK(pty_wait_text(&t, "CPU Usage", 2500));
+    CHECK(pty_wait_text(&t, "History shorter than 1h", 2000));
+    /* Disk page: initial 50% donut, then 'f' manual refresh -> 94.7% */
+    pty_send_str(&t, "3");
+    CHECK(pty_wait_text(&t, "Disks", 1200));
+    CHECK(pty_wait_text(&t, "50.0%", 2500));
+    CHECK(pty_wait_text(&t, "/dev/vda2", 1200));
+    CHECK(pty_screen_has_braille(&t));
+    write_exec_script(
+        helper,
+        "#!/bin/sh\nprintf 'OK 424242 1000000 100000 50000 4096\\n'\n");
+    size_t raw_before_high = t.raw_len;
+    pty_send_str(&t, "f");
+    CHECK(pty_wait_text(&t, "Mount usage refreshed", 1200));
+    CHECK(pty_wait_text(&t, "94.7%", 2500));
+    /* >90% mount usage is highlighted red in the terminal stream. */
+    {
+        size_t seg_len = t.raw_len > raw_before_high
+                             ? t.raw_len - raw_before_high
+                             : 0;
+        char *seg = (char *)malloc(seg_len + 1);
+        CHECK(seg != NULL);
+        if (seg) {
+            memcpy(seg, t.raw + raw_before_high, seg_len);
+            seg[seg_len] = '\0';
+            CHECK(raw_has_sgr_fg(seg, 1));
+            free(seg);
+        }
+    }
+    /* Services page: PID, truncation, detail, sorting all columns */
+    pty_send_str(&t, "5");
+    CHECK(pty_wait_text(&t, "Services", 1200));
+    CHECK(pty_wait_text(&t, "alpha-very-long-servi", 2500));
+    pty_drain(&t, 2500); /* wait for second services sample (CPU/IO deltas) */
+    CHECK(pty_wait_text(&t, "1111", 1500));
+    CHECK(pty_wait_text(&t, "777", 1500));
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "\xE2\x80\xA6") != NULL);
+        CHECK(strstr(screen,
+                     "alpha-very-long-service-name-0123456789.service") != NULL);
+        CHECK(strstr(screen,
+                     "cgroup: system.slice/alpha-very-long-service-name-0123456789.service") !=
+              NULL);
+        int ra = pty_find_line(&t, "1111");
+        char line[1024];
+        if (ra >= 0) {
+            pty_line_text(&t, ra, line, sizeof(line));
+            CHECK(strstr(line, "\xE2\x80\xA6") != NULL);
+            CHECK(strstr(line, "alpha-very-long-service-name-0123456789.service") ==
+                  NULL);
+        }
+    }
+    /* Default CPU descending: alpha (PID 1111) before beta (PID 777) */
+    CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xBC", 800));
+    CHECK(pty_wait_order(&t, "1111", "777", 1, 1000));
+    pty_send_str(&t, "c"); /* asc */
+    CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xB2", 1000));
+    CHECK(pty_wait_order(&t, "777", "1111", 1, 1000));
+    pty_send_str(&t, "c"); /* desc */
+    CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xBC", 1000));
+    CHECK(pty_wait_order(&t, "1111", "777", 1, 1000));
+    struct {
+        const char *key;
+        const char *arrow;
+        int alpha_first;
+    } c_sorts[] = {
+        {"t", "Tasks \xE2\x96\xBC", 1}, {"t", "Tasks \xE2\x96\xB2", 0},
+        {"m", "Memory \xE2\x96\xBC", 1}, {"m", "Memory \xE2\x96\xB2", 0},
+        {"i", "Input/s \xE2\x96\xBC", 1}, {"i", "Input/s \xE2\x96\xB2", 0},
+        {"o", "Output/s \xE2\x96\xBC", 1}, {"o", "Output/s \xE2\x96\xB2", 0},
+        {"n", "Service \xE2\x96\xB2", 1}, {"n", "Service \xE2\x96\xBC", 0},
+        {"P", "PID \xE2\x96\xB2", 0}, {"P", "PID \xE2\x96\xBC", 1}
+    };
+    for (size_t i = 0; i < sizeof(c_sorts) / sizeof(c_sorts[0]); i++) {
+        pty_send_str(&t, c_sorts[i].key);
+        CHECK(pty_wait_text(&t, c_sorts[i].arrow, 1000));
+        if (c_sorts[i].alpha_first) {
+            CHECK(pty_wait_order(&t, "1111", "777", 1, 1000));
+        } else {
+            CHECK(pty_wait_order(&t, "777", "1111", 1, 1000));
+        }
+    }
+    /* Selection via up/down updates detail to full name/cgroup path */
+    pty_send_str(&t, "c"); /* CPU desc -> alpha first if currently P desc? ensure */
+    CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xBC", 1000));
+    CHECK(pty_wait_text(&t, "PID 1111", 800));
+    pty_send_str(&t, "\x1b[B");
+    CHECK(pty_wait_text(&t, "PID 777", 1000));
+    CHECK(pty_wait_text(&t, "beta.service", 800));
+    pty_send_str(&t, "\x1b[A");
+    CHECK(pty_wait_text(&t, "PID 1111", 1000));
+    /* Pause + f reports paused status; resume works */
+    pty_send_str(&t, "p");
+    CHECK(pty_wait_text(&t, "PAUSED", 1000));
+    pty_send_str(&t, "f");
+    CHECK(pty_wait_text(&t, "Paused: press p to resume before refreshing",
+                        1200));
+    pty_send_str(&t, "p");
+    CHECK(pty_wait_text(&t, "Running", 1000));
+    /* r reset message */
+    pty_send_str(&t, "r");
+    CHECK(pty_wait_text(&t, "Live baseline reset (history kept)", 1200));
+    pty_send_str(&t, "q");
+    CHECK(pty_finish(&t, 2500, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    pty_free(&t);
+    if (updater > 0) {
+        kill(updater, SIGKILL);
+        int ust = 0;
+        (void)waitpid(updater, &ust, 0);
+    }
+
+    /* ================= signal handling and terminal restore ================ */
+    for (int si = 0; si < 2; si++) {
+        const char *argv_s[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        CHECK(pty_spawn(&t, argv_s, "xterm-256color", 24, 80) == 0);
+        CHECK(pty_wait_text(&t, "Lightweight host monitor", 2000));
+        pty_send_str(&t, " ");
+        CHECK(pty_wait_text(&t, "CPU Usage", 2500));
+        int sigsent = si == 0 ? SIGINT : SIGTERM;
+        CHECK(kill(t.pid, sigsent) == 0);
+        CHECK(pty_finish(&t, 2500, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?1049l") != NULL);
+        CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?25h") != NULL);
+        pty_free(&t);
+    }
+
+    /* ================= TERM=dumb / missing terminfo / non-TTY =========== */
+    {
+        const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        CHECK(pty_spawn(&t, argv_e, "dumb", 24, 80) == 0);
+        CHECK(pty_finish(&t, 2000, &code, &sig));
+        CHECK(code == 1 && sig == 0);
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "TERM=dumb is not supported") != NULL);
+        pty_free(&t);
+    }
+    {
+        const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        CHECK(pty_spawn(&t, argv_e, "no_such_term_xyz", 24, 80) == 0);
+        CHECK(pty_finish(&t, 2000, &code, &sig));
+        CHECK(code == 1 && sig == 0);
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "cannot load terminfo") != NULL);
+        pty_free(&t);
+    }
+    {
+        /* Monochrome vt100 terminal: no colors, must render and exit cleanly. */
+        const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        CHECK(pty_spawn(&t, argv_e, "vt100", 24, 80) == 0);
+        CHECK(pty_wait_text(&t, "Lightweight host monitor", 2500));
+        pty_send_str(&t, " ");
+        CHECK(pty_wait_text(&t, "CPU Usage", 3000));
+        CHECK(t.raw != NULL && strstr(t.raw, "\x1b[31m") == NULL);
+        CHECK(t.raw != NULL && strstr(t.raw, "\x1b[32m") == NULL);
+        pty_send_str(&t, "q");
+        CHECK(pty_finish(&t, 2500, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        pty_free(&t);
+    }
+    {
+        char out_f[512], err_f[512];
+        snprintf(out_f, sizeof(out_f), "%.440s/nontty.out", root_abs);
+        snprintf(err_f, sizeof(err_f), "%.440s/nontty.err", root_abs);
+        const char *argv_nt[] = {"./mtrtool", "tui", "--lang", "en",
+                                 "--config", cfg_a, NULL};
+        pid_t pid = spawn_capture_argv(argv_nt, out_f, err_f);
+        CHECK(pid > 0);
+        CHECK(wait_child_exit(pid, 3000, &code, &sig));
+        CHECK(code == 1 && sig == 0);
+        char ebuf[1024];
+        CHECK(read_text_file_test(err_f, ebuf, sizeof(ebuf)) > 0);
+        CHECK(strstr(ebuf, "must run in a real terminal") != NULL);
+    }
+
+    for (int i = 0; i < ENV_COUNT; i++) {
+        restore_env_var(env_names[i], &saved[i]);
+    }
+    remove_tree(root);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--mount-probe-helper") == 0) {
         return collectors_mount_probe_helper_main(argc, argv);
@@ -17014,6 +19084,7 @@ int main(int argc, char **argv) {
 
     printf("mtrtool unit tests\n");
     printf("locale: %s\n\n", loc ? loc : "(none)");
+    g_test_only = getenv("MTRTOOL_TEST_ONLY");
 
     run_test("i18n", test_i18n);
     run_test("config_defaults", test_config_defaults);
@@ -17120,6 +19191,11 @@ int main(int argc, char **argv) {
     run_test("report_generation", test_report_generation);
     run_test("report_attempt_and_cli", test_report_attempt_and_cli);
     run_test("daemon_integration", test_daemon_integration);
+    run_test("logo_and_ui_model", test_logo_and_ui_model);
+    run_test("collectors_service_pid_and_refresh",
+             test_collectors_service_pid_and_refresh);
+    run_test("ui_history_data", test_ui_history_data);
+    run_test("ui_pty", test_ui_pty);
 
     printf("\n------------------------------------------------------------\n");
     printf("Total: %d tests, %d checks, %d failures\n", g_tests, g_checks, g_failures);

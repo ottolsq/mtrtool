@@ -26,6 +26,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 - Test fixtures come from `tests/fixtures/`; temporary test data lives under `build/test_tmp/mtrtool_XXXXXX` inside the
   workspace. The suite prints a summary (`Total: N tests, N checks, N failures` / `RESULT: PASS|FAIL`) and exits
   non-zero on any failure.
+- v0.4b adds pure UI/logo/axis/donut/history tests and an automated PTY integration suite (`ui_pty`) that drives the built
+  `./mtrtool` through a real PTY with a small terminal emulator and fixture cgroup/mount/disk/history data.
 - The suite uses only workspace temporary directories, fake curl scripts (`MTRTOOL_CURL_PATH`), injected clocks
   (`MTRTOOL_TEST_NOW_EPOCH`), and fixture files. It never writes `/var/lib` or `/etc`, never installs services, and
   never contacts real Feishu or network endpoints. Legacy v0.3 `watch` tests were updated for the v0.4a daemon
@@ -49,6 +51,8 @@ Never set these in production. The full list with implementation notes is in
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
+- Test binary only (never read by `mtrtool`): `MTRTOOL_TEST_ONLY` — substring filter selecting `run_test` groups for
+  faster local iteration; unset runs the full suite.
 
 ## 3. Coverage summary
 
@@ -155,7 +159,41 @@ notes/PR history for every individual case):
   final symlinks cannot truncate external targets.
 - Large/edge fixtures: >16 physical disks (20) persisted while snapshot caps at 16; mount coverage raw=300/disk=5;
   raw<sampling sample timestamp alignment; loadavg captured in fast snapshot and reused on retry/misaligned tick;
-  4095-byte service path contract; 85 test groups all passing under ASan+UBSan when the toolchain supports it.
+  4095-byte service path contract; 85 v0.4a test groups (89 total including the v0.4b groups below) all passing under
+  ASan+UBSan when the toolchain supports it.
+
+### v0.4b TUI, history views, logo and services PID
+
+- Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
+  truncation failure, zh/en taglines; five page titles in both languages; config range mapping/cycling/seconds/buckets;
+  nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
+  headroom, auto await including thresholds, empty-data axis; unit formatting (%/MB/Mbps/KB/s/ms/°C); local HH:MM and 7d MM-DD
+  time labels and evenly spaced ticks; UTF-8/CJK-safe ellipsis truncation; donut classes (>90% red, >85% yellow, stale,
+  unknown); Braille donut 0/50/100/NaN distinctness and density; scaled chart renderer explicit Y range, breach flags, threshold
+  lines with no data, invalid Y range; Services sort key mapping/toggles; new i18n keys in zh/en.
+- Collector PID/refresh (`collectors_service_pid_and_refresh`): cgroup.procs first/min PID selection, malformed/zero/negative
+  ignored, missing/empty files -> 0 (`--`), snapshot and `for_each_service` PID propagation; manual mount refresh request updates
+  the async probe result before the 5 s schedule.
+- History/UI data (`ui_history_data`): seeded storage fixture verifies 1h/24h/7d bucket counts (361/1441/2017) and widths (10/60/
+  300 s), record counts, avg/min/max per bucket, empty buckets as NaN gaps; OK/insufficient/stale/disabled/none/missing-dir
+  states and localized notice keys; history+live merge with explicit NaN gap markers, non-decreasing timestamps, in-window
+  min/max/avg; live-only gap insertion; per-disk history load (single selected disk), missing-disk no fabrication;
+  `default_range` mapping.
+- Services column sorting unit coverage (extended `metrics_sort_services`): all seven columns (`PID`, `Name`, `Tasks`,
+  `%CPU`, `Memory`, `Input`, `Output`) ascending and descending, missing `PID == 0` / non-finite values last in both
+  directions, deterministic name + cgroup-identity tie-break, invalid-column fallback, and a 2,000-row monotonicity
+  sanity run.
+- PTY integration (`ui_pty`): spawns `./mtrtool` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
+  injected clock. Verifies splash logo/tagline/any-key dismiss; header/footer; pages 1–5 titles and labels; page 1 fixed axes,
+  summaries and no-history notice; page 2 network + no-GPU notice; page 3 Braille donut/legend 50% then `f` manual refresh
+  updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
+  disk IO labels/legend and `d` aggregate/disk cycling; page 5 headers, empty
+  state, all sort keys `t/c/m/i/o/n/P` with asc/desc arrows, PID rows, long name `…` truncation and full selected name/cgroup
+  path detail, up/down selection; range `←/→` 1h/24h/7d and 7d default_range + 7d date X labels; live `l` zh/en switching;
+  help overlay logo/scroll/`l` language toggle/close; pause freezes display clock and resume advances it; `r` message and
+  history storage file unchanged; `f` while paused message; `q`/SIGINT/SIGTERM exit 0 and terminal/cursor restore sequences;
+  `TERM=dumb`, missing terminfo and non-TTY localized errors. Layout checks confirm no line exceeds 80 columns and UTF-8 stays
+  valid.
 
 ## 4. PTY and integration verification
 
@@ -164,25 +202,22 @@ notes/PR history for every individual case):
   barrier/fault hooks. Tests assert exit codes, localized stdout/stderr, event JSONL contents, record files/meta, lock
   behavior, no residual curl children, and no secret leakage. They do not write `/etc` or `/var/lib` and do not contact
   the network.
-- **TUI PTY / manual verification:** `tests/test_unit.c` does not drive the curses TUI through an automated PTY. Use a
-  real TTY (for example a local terminal or `script`/tmux PTY) with `TERM != dumb` and verify:
-  1. `./mtrtool` and `./mtrtool tui --lang en` enter the alternate screen and show pages `1` Overview, `2` Services,
-     `3` Disk Details; `1/2/3` switch pages, `←/→` window changes, `↑/↓` scrolls/selects, `c/m/i` re-sorts services.
-  2. Braille charts, current values, Y-axis min/max, `--` for unavailable data, threshold reference lines/colors,
-     `[stale]` mount rows, and help overlay scrolling (`?`, `↑/↓`, `PgUp/PgDn`, `j/k`; any other key closes) render
-     without corruption at 80×24 and 120×30, including after `KEY_RESIZE`.
-  3. `l` toggles zh/en live; `p` pauses/resumes and shows the paused marker without Δt spikes; `r` clears history and
-     rebuilds baselines; `q`, `SIGINT`, and `SIGTERM` restore terminal/cursor and exit cleanly.
-  4. Non-TTY stdin/stdout or `TERM=dumb` prints a localized error and exits non-zero; a non-UTF-8 locale is rejected
-     with a localized error (UTF-8 fallback `C.UTF-8`/`C.utf8`/`en_US.UTF-8` is attempted first).
-  5. During v0.2/v0.4 development, PTY checks with fake mount helpers/fs-type hooks were used to inspect helper
-     failures, stale-mount rendering, and page-3 updates; those are manual/development checks, not part of `make test`.
+- **TUI PTY automated:** `test_ui_pty` now drives the curses TUI through a PTY at 80×24 and 120×30 (fixtures for cgroup/
+  mounts/diskstats/history, `MTRTOOL_TEST_NOW_EPOCH`, temp storage dirs), asserting splash dismissal, 5 pages, ranges,
+  services sorting/truncation/detail, donut + `f` refresh, GPU notice, axis/summary text, history notices/default_range,
+  pause freeze, `r`, help scrolling/language, `q`/SIGINT/SIGTERM restore, and `TERM=dumb`/missing terminfo/non-TTY errors.
+- **Real terminal checks still useful:** a real interactive terminal (not PTY emulator) for visual polish, real systemd
+  install, real 7d data volume, real GPU hardware and real Feishu delivery.
 
 ## 5. Not verified / follow-up
 
 - Real systemd system service installation, enable/start/stop and `journalctl` inspection on the maintainer host.
 - A real 7-day raw retention run and real Feishu webhook delivery of alerts/daily reports (tests use
   `https://example.invalid/...` and fake curl; no real request is made).
+- Real GPU hardware charts (tests exercise the absent-GPU notice and unit-level GPU collectors; GPU history is not persisted
+  by the v0.4a record format, so GPU charts are live-only).
+- Real long-running 7d history volume in a physical terminal (history tests use seeded storage fixtures; PTY performance uses
+  workspace temporary directories and injected clocks).
 - Real host clock jump/date rollback and midnight rollover (exercised with pure helpers and injected timestamps, not by
   changing the host clock).
 - The manual operator flow for real `report-state/YYYY-MM-DD` delivered/not-delivered repair is described and tested via

@@ -590,3 +590,124 @@ void metrics_sort_services(metrics_service_t *services, size_t count,
     g_service_sort_mode = mode;
     qsort(services, count, sizeof(*services), service_qsort_cmp);
 }
+
+/* ---------------- v0.4b per-column service sorting ---------------- */
+
+static int identity_tiebreak_asc(const metrics_service_t *a,
+                                 const metrics_service_t *b) {
+    if (a->path_hash != b->path_hash) return a->path_hash < b->path_hash ? -1 : 1;
+    if (a->dev != b->dev) return a->dev < b->dev ? -1 : 1;
+    if (a->ino != b->ino) return a->ino < b->ino ? -1 : 1;
+    return 0;
+}
+
+static int service_column_tiebreak(const metrics_service_t *a,
+                                   const metrics_service_t *b) {
+    int cmp = strcmp(a->name, b->name);
+    if (cmp != 0) return cmp < 0 ? -1 : 1;
+    return identity_tiebreak_asc(a, b);
+}
+
+static int double_less_missing_last(double va, double vb, int descending,
+                                    int *decided) {
+    int fa = isfinite(va);
+    int fb = isfinite(vb);
+    if (fa != fb) {
+        *decided = 1;
+        return fa; /* finite sorts before missing in both directions */
+    }
+    if (!fa && !fb) {
+        *decided = 0;
+        return 0;
+    }
+    if (va == vb) {
+        *decided = 0;
+        return 0;
+    }
+    *decided = 1;
+    return descending ? (va > vb) : (va < vb);
+}
+
+int metrics_service_column_less(const metrics_service_t *a,
+                                const metrics_service_t *b,
+                                metrics_svc_column_t column, int descending) {
+    if (!a || !b) return 0;
+    int decided = 0;
+    int less = 0;
+    switch (column) {
+    case METRICS_SVC_SORT_PID: {
+        int ma = a->pid == 0;
+        int mb = b->pid == 0;
+        if (ma != mb) return !ma; /* missing PID last */
+        if (a->pid != b->pid) {
+            if (descending) return a->pid > b->pid;
+            return a->pid < b->pid;
+        }
+        break;
+    }
+    case METRICS_SVC_SORT_TASKS:
+        if (a->tasks != b->tasks) {
+            if (descending) return a->tasks > b->tasks;
+            return a->tasks < b->tasks;
+        }
+        break;
+    case METRICS_SVC_SORT_CPU:
+        less = double_less_missing_last(a->cpu_pct, b->cpu_pct, descending,
+                                        &decided);
+        if (decided) return less;
+        break;
+    case METRICS_SVC_SORT_MEMORY:
+        less = double_less_missing_last(a->memory_bytes, b->memory_bytes,
+                                        descending, &decided);
+        if (decided) return less;
+        break;
+    case METRICS_SVC_SORT_INPUT:
+        less = double_less_missing_last(a->input_bps, b->input_bps,
+                                        descending, &decided);
+        if (decided) return less;
+        break;
+    case METRICS_SVC_SORT_OUTPUT:
+        less = double_less_missing_last(a->output_bps, b->output_bps,
+                                        descending, &decided);
+        if (decided) return less;
+        break;
+    case METRICS_SVC_SORT_NAME:
+    default: {
+        int cmp = strcmp(a->name, b->name);
+        if (cmp != 0) {
+            if (descending) return cmp > 0;
+            return cmp < 0;
+        }
+        break;
+    }
+    }
+    return service_column_tiebreak(a, b) < 0;
+}
+
+static _Thread_local metrics_svc_column_t g_service_column;
+static _Thread_local int g_service_descending;
+
+static int service_column_qsort_cmp(const void *pa, const void *pb) {
+    const metrics_service_t *a = (const metrics_service_t *)pa;
+    const metrics_service_t *b = (const metrics_service_t *)pb;
+    if (metrics_service_column_less(a, b, g_service_column,
+                                    g_service_descending)) {
+        return -1;
+    }
+    if (metrics_service_column_less(b, a, g_service_column,
+                                    g_service_descending)) {
+        return 1;
+    }
+    return 0;
+}
+
+void metrics_sort_services_by(metrics_service_t *services, size_t count,
+                              metrics_svc_column_t column, int descending) {
+    if (!services || count < 2) return;
+    if (column < 0 || column >= METRICS_SVC_SORT_COLUMN_COUNT) {
+        column = METRICS_SVC_SORT_CPU;
+    }
+    g_service_column = column;
+    g_service_descending = descending ? 1 : 0;
+    qsort(services, count, sizeof(*services), service_column_qsort_cmp);
+}

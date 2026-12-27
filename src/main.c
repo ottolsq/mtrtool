@@ -91,6 +91,7 @@ static void print_help(void) {
     printf("  %s\n", i18n_get("help.ex.5"));
     printf("  %s\n", i18n_get("help.ex.6"));
     printf("  %s\n", i18n_get("help.ex.7"));
+    printf("\n%s\n", i18n_get("help.tui.notes"));
 }
 
 static void print_version(void) {

@@ -109,6 +109,36 @@ int braille_chart_render_timed_thresholds(const double *timestamps,
                                           char *out, size_t outsz,
                                           unsigned char *cell_flags);
 
+/*
+ * Time-positioned chart on an explicit Y scale [y_min, y_max] (fixed resource
+ * bounds such as 0-100% or 0-total, or an auto nice-scaled range computed by
+ * the caller). Values outside the range are clamped to the plot edge for
+ * drawing while breach classification still uses the real sample value.
+ * Gaps are represented by non-finite samples (prev_valid resets); max_gap == 0
+ * connects every pair of adjacent finite samples (callers insert explicit
+ * NaN gap markers where a break is required). Threshold dashed lines are
+ * drawn at their exact position when they fall inside [y_min, y_max] and
+ * cell_flags (optional) classifies data breaches/reference lines exactly like
+ * braille_chart_render_timed_thresholds.
+ */
+int braille_chart_render_scaled(const double *timestamps, const double *values,
+                                size_t n, double start_time, double end_time,
+                                double max_gap, double y_min, double y_max,
+                                int has_warn, double warn, int has_crit,
+                                double crit, int width_chars, int height_chars,
+                                char *out, size_t outsz,
+                                unsigned char *cell_flags);
+
+/*
+ * Render a Braille donut/ring chart: fraction in [0,1] is the filled (used)
+ * share of the ring; the used arc is drawn as a thick ring and the remaining
+ * free share as a thin outer band so 0% and 100% are visually distinct.
+ * Non-finite fraction renders a blank width x height Braille grid. Output
+ * format matches braille_canvas_render.
+ */
+int braille_donut_render(double fraction, int width_chars, int height_chars,
+                         char *out, size_t outsz);
+
 #ifdef __cplusplus
 }
 #endif

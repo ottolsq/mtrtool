@@ -112,6 +112,15 @@ int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
 double collectors_ctx_next_due(const collectors_ctx_t *ctx);
 
 /*
+ * Request that the next collectors_ctx_collect_at() run the mount/disk-usage
+ * probe cycle immediately instead of waiting for disk_usage_seconds. Probe
+ * helpers are still asynchronous (bounded slot table, one in-flight helper
+ * per mount), so this never blocks the caller; the manual-refresh key 'f' in
+ * the TUI uses it while the regular 5 s schedule continues afterwards.
+ */
+void collectors_ctx_request_disk_usage_refresh(collectors_ctx_t *ctx);
+
+/*
  * Look up the full cgroup v2 relative path (e.g. "system.slice/x.service")
  * for a service path_hash observed by ctx. Returns 0 and writes a
  * NUL-terminated path on success, -1 when unknown or when out/outsz cannot

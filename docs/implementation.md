@@ -1,7 +1,8 @@
 # mtrtool implementation notes
 
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
-(`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5). Design documents remain
+(`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5) and updated for v0.4b (version 0.5.0, five-page TUI redesign).
+Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
 test-only environment are in [`testing.md`](testing.md).
@@ -15,6 +16,11 @@ Source modules (`src/`):
 - `i18n.c/.h` — zh/en string table (`i18n_set_lang`, `i18n_get`); unknown keys return the key.
 - `util.c/.h` — UTF-8 display width/truncation (`wcwidth`, CJK = 2, safe on invalid bytes), byte/rate/ms formatting.
 - `charts.c/.h` — 2×4-dot Braille canvas and line-chart renderer.
+- `logo.c/.h` — static ANSI Shadow style `mtrtool` logo (main green mass + gray shadow edges), localized tagline, plain renderer.
+- `ui_model.c/.h` — pure UI model: pages, ranges (1h/24h/7d), nice axes/ticks/units, time axis labels, donut classes,
+  UTF-8/CJK-safe ellipsis truncation, Services sort key mapping.
+- `ui_data.c/.h` — history loading through `history.c` (host + one selected disk) and history+live series merging with
+  explicit NaN gaps, state/notice classification.
 - `metrics.h/.c` — snapshot structures, per-collector update masks, ring buffers/windows, history sizing.
 - `collectors.c/.h` — direct `/proc`, `/sys`, `statvfs`, cgroup v2 collectors, async GPU and mount helper children.
 - `alerts.c/.h` — pure alert state machine plus the `watch`/daemon alert loop.
@@ -22,7 +28,7 @@ Source modules (`src/`):
 - `storage.c/.h`, `history.c/.h` — history files, meta, events, state, locks, retention, range reads, aggregation.
 - `daemon.c/.h` — v0.4a daemon (`daemon`/`watch`), event loop, history tick, report scheduling.
 - `report.c` — daily report generation, per-date state machine, archive/receipt/reconciliation, manual `report` CLI.
-- `ui.c/.h` — ncursesw TUI.
+- `ui.c/.h` — ncursesw five-page TUI (v0.4b).
 
 CLI:
 
@@ -36,7 +42,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.4.0`; help/version need no TTY and exit 0.
+- `--version` prints `mtrtool 0.5.0`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -76,7 +82,7 @@ Defaults and validation:
 | `[storage] report_retention_days` | `30` | integer 1–3650 |
 | `[report] enabled` | `true` | boolean |
 | `[report] daily_time` | `10:00` | strict local `HH:MM` 00:00–23:59 |
-| `[ui] default_range` | `1h` | `1h`/`24h`/`7d`; reserved for v0.4b TUI |
+| `[ui] default_range` | `1h` | `1h`/`24h`/`7d`; selects the TUI's initial history window |
 | `[alerts] enabled` | `false` | boolean |
 | `[alerts.feishu] webhook` | empty | http/https URL; validated when used |
 | `[alerts.feishu] secret` | empty | optional HMAC secret |
@@ -170,13 +176,48 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- TUI (three pages: `1` Overview, `2` Services, `3` Disk Details) renders Braille charts with current value and
-  Y-axis min/max, gap intervals, and dashed reference lines that color only breaching cells. Keys: `1/2/3`, `←/→`
-  (60s/5min/15min clamped to `history_seconds`), `↑/↓`, `l`, `p`, `r`, `c/m/i`, `?`, `q`; help overlay is scrollable.
-  Before curses it falls back to a UTF-8 locale (`C.UTF-8`/`C.utf8`/`en_US.UTF-8`) and rejects non-UTF-8 with a
-  localized error; `newterm()` handles missing terminfo. It enters the alternate screen, handles `KEY_RESIZE`, restores
-  the terminal/cursor on `q`/`SIGINT`/`SIGTERM`, and rejects non-TTY or `TERM=dumb` with a localized error.
-- The TUI is read-only and the 5-page redesign plus 1h/24h/7d historical views are v0.4b (not implemented).
+- **TUI v0.4b (version 0.5.0):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+  yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
+  monochrome fallback without colors; no theme switching). Startup splash shows the static ANSI Shadow logo (69×6 cells, U+2588 main
+  green mass + box-drawing shadow in gray) and a localized tagline; any key or ~2 s dismisses it non-blockingly while sampling continues.
+  Header keeps the compact `◇ mtrtool 0.5.0` mark; help/about includes the logo, version, host, terminal, storage path, history state,
+  pages, all keys, windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
+  grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
+  buffers and repaints.
+- **Pages and keys:** `1` System (CPU %, memory used + %, swap used + %), `2` Network & GPU (public/internal TX, GPU util/memory/temp
+  live charts or localized "No GPU detected" notice with explanation), `3` Disks (one Braille donut per mount + legend with mount, used/
+  total, %, device; >90% red, >85% yellow, stale `-- [陈旧]`; scrollable; 5 s auto + `f` async refresh), `4` Disk IO (read/write KB/s,
+  await ms, svctm ms, busy % for aggregate by default; `d` cycles aggregate/each physical disk; legend panel), `5` Services (PID, Service,
+  Tasks, %CPU, Memory, Input/s, Output/s; `↑/↓` selects/scrolls; selected detail shows full name and cgroup path from
+  `collectors_ctx_service_path`; long names truncated with U+2026). `←/→` cycles 1h/24h/7d (initial from `[ui] default_range`); `l`
+  toggles zh/en live (including inside help); `p` pause/resume (freezes display/sampling/history reload, no fake Δt spikes); `r` clears
+  live rings/baselines and resets collectors while loaded history stays visible and storage files are untouched; `f` requests immediate
+  mount-usage probes (`collectors_ctx_request_disk_usage_refresh`, helpers remain async) and shows a status message (while paused it
+  shows a "resume first" status message and does not refresh); `?` opens a scrollable
+  help overlay (`↑/↓`/`PgUp/PgDn`/`j/k`, `l` language, any other key closes, pinned hint row); `q` exits and restores terminal/cursor
+  (SIGINT/SIGTERM likewise). Services sort keys: `t` Tasks, `c` %CPU, `m` Memory, `i` Input, `o` Output, `n` Name, `P` PID (uppercase;
+  lowercase `p` stays pause); each key selects its column (numeric descending / Name,PID ascending by default) and re-pressing toggles
+  asc/desc; active header shows `▼`/`▲`; ties break deterministically by name and cgroup identity (qsort O(n log n)).
+- **Charts and axes:** Y-axis uses nice ticks with unit labels (`%`, `K/M/G` for memory MB, compact `K/M` with Mbps/KB/s in titles,
+  `ms`, `°C`); fixed bounds are 0–100% for CPU, memory %, swap %, disk busy and IO busy, and 0–total MB for memory/swap used (and GPU
+  memory when total known); bandwidth/read/write/await/svctm/GPU temp auto nice-scale from 0 with 10% headroom and include enabled
+  warn/crit thresholds, lower bound 0. X-axis shows evenly spaced local time labels (1h/24h `HH:MM`, 7d `MM-DD`) under the plot. Each
+  chart title shows the current value (semantic warn/crit colour) and optional `W.../C...` threshold annotation; the summary row shows
+  min/max/avg; dashed neutral threshold lines are drawn at their exact scaled positions and only breaching data cells use yellow/red.
+  `charts.c` adds `braille_chart_render_scaled` (explicit Y range, gaps, threshold lines/flags) and `braille_donut_render` (thick used
+  arc + thin free outer band).
+- **History loading and merging:** `ui_data.c` loads host history via `history_aggregate_host` for 1h/24h/7d (10/60/300 s buckets);
+  per-disk history is loaded only for the currently selected disk to bound RSS. Charts merge bucket averages (NaN for empty buckets)
+  with live ring samples mapped from monotonic to wall time; live samples newer than the last history bucket are appended, with explicit
+  NaN gap markers for live gaps >3× interval and transition gaps >1.5×bucket+live interval. The selected window reloads on startup, range
+  change and every 5 s while a chart page is visible (not every second; paused reload is skipped), so 7d files are not rescanned at 1 Hz.
+  States: storage disabled, unreadable, no history/daemon not running, insufficient history (<range), stale history; each maps to a
+  localized notice while live charts keep working. GPU charts are live-only because the v0.4a record format has no GPU fields.
+- **Services PID and collector change:** cgroup v2 services read `cgroup.procs` (bounded first 8 KiB) and expose the smallest valid
+  positive leader PID as `metrics_service_t.pid` (0 when missing/unreadable/malformed -> `--` in UI); identity (`path_hash`/`dev`/`ino`)
+  and top-K heaps/union are unchanged; persistence iteration (`collectors_ctx_for_each_service`) also carries the PID (not persisted in
+  the fixed 44-byte service record, so on-disk format is unchanged). `collectors_ctx_request_disk_usage_refresh()` clears the disk-usage
+  schedule timestamp so the next collect starts/parses mount probes immediately without blocking.
 
 ## 4. Alerts and Feishu delivery
 
@@ -535,3 +576,22 @@ interval, fake curl, 38-service cgroup fixture, and one memory alert fired/sent:
 - Real systemd installation, real Feishu webhook delivery, a real 7-day retention run, and real host clock
   jump/midnight rollover were not verified by the development host; details and follow-ups are in
   [`known-issues.md`](known-issues.md) and [`testing.md`](testing.md).
+
+### v0.4b TUI measurements
+
+Measured on the same development host with the release `./mtrtool` built by `make` (stripped `-Os`), PTY at 80×24,
+seeded fixture storage with 120,961 host records across 8 local-date files (17,418,384 bytes of host records plus
+7-day `vda` disk history, 23 MB total), real host collectors and a 20 s steady-state run per configuration:
+
+- Worst case, System page at 7d (5 s full-window history reload + 1 s live sampling + per-second redraw of five charts):
+  RSS 10,184–10,340 kB (VmHWM equal; target < 15 MB), CPU 17–21 jiffies = 0.17–0.21 s over 20.0 s = **0.85–1.05% of
+  one core** (repeated runs; occasionally just above the 1% target because the 7d host reload costs ~22–28 ms every 5 s
+  plus ~6 ms/s of chart building/drawing over 2,017 buckets). Default 1h range on the same page: RSS 9,344–9,412 kB,
+  CPU 6–8 jiffies = **0.30–0.40%**; Services page at 7d: RSS 10,212–10,328 kB, CPU 4–5 jiffies = **0.20–0.25%**.
+- History load timings (best of 5, clock monotonic across repeated runs): 1h host aggregation 0.46–0.50 ms (361
+  buckets), 24h 3.7–4.6 ms (1,441 buckets), 7d 22–28 ms (2,017 buckets), 7d per-disk (`vda`) 8.1–10.1 ms. Loading is
+  synchronous before the next frame, so a range switch to 7d adds roughly the 22–28 ms load plus redraw; 1h/24h
+  switches are sub-5 ms.
+- No residual child processes or zombies after `q`/exit; while running, the short-lived mount-probe helpers are visible
+  as transient children/zombies until reaped on the 50 ms async poll (at most one per mount, bounded slots). Release
+  binary 342,360 bytes (< 350 KB target), links only libncursesw/libtinfo/libcrypto/libm/libc.
