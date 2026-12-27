@@ -6,11 +6,12 @@
 定长历史存储、JSONL 事件日志、每日体检报告与飞书 webhook 告警。仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统统计，不会杀进程或修改服务。
 
 ## 当前状态
-- **v0.4b / 版本 0.5.0（本次交付）：** 五页 TUI 改版——ANSI Shadow 启动页/logo（固定主题：黑底、白/绿强调、警告黄/严重红/暗灰坐标轴）、系统、
+- **v0.4b / 版本 0.5.1（本次交付）：** 五页 TUI 改版——ANSI Shadow 启动页/logo（固定主题：黑底、白/绿强调、警告黄/严重红/暗灰坐标轴）、系统、
   网络与 GPU、磁盘（每挂载点 Braille donut + `f` 手动刷新）、磁盘 IO（聚合或 `d` 切换单盘）、服务（PID、全部列升降序排序、长名 `…`
   截断 + 选中完整名称/cgroup 路径详情）。折线图包含 X 时间刻度、Y nice 刻度与单位、固定资源上下限（CPU/内存%/Swap%/磁盘/IO busy
   0–100%，内存/Swap 使用量 0–总量）、阈值线/标注、当前/min/max/avg 摘要，并在 1h/24h/7d 历史（10s/1m/5m 聚合）上拼接实时数据、断档留空。
-  `?` 可滚动帮助包含 logo、全部按键、时间窗口与系统信息；`l` 实时中英切换。
+  `?` 可滚动帮助包含 logo、全部按键、时间窗口与系统信息；`l` 实时中英切换。0.5.1 TUI 小修移除启动页/帮助页标语、帮助滚动到
+  顶部/底部边界时不再重绘，并让历史状态提示只出现在依赖历史的页面（1/2/4），第 3、5 页保留各自状态提示。
 - **v0.4a（已合并，PR #5，2026-12-23）：** 数据底座：`mtrtool daemon`（`watch` 别名）、定长二进制历史 + meta、JSONL 事件、按本地日期
   保留清理、单实例/报告锁、`export` CSV、`report`、每日 24h 报告（默认本地 10:00，飞书投递 + 30 天归档）、systemd 系统服务示例，以及
   `[storage]`/`[report]`/`[ui]` 配置项。
@@ -34,15 +35,16 @@ make test                  # 构建并运行单元/集成/PTY 测试（工具链
 ```
 
 说明：`make test` 需在仓库根目录运行（fixtures 位于 `tests/fixtures/`，临时数据在 `build/test_tmp/`），并会同时构建
-`mtrtool` 供子进程/PTY 集成测试使用；`--help`/`--version`（`mtrtool 0.5.0`）不需要 TTY。默认 `storage.dir=/var/lib/mtrtool` 需要
+`mtrtool` 供子进程/PTY 集成测试使用；`--help`/`--version`（`mtrtool 0.5.1`）不需要 TTY。默认 `storage.dir=/var/lib/mtrtool` 需要
 写权限（一次性运行请改临时 `[storage] dir` 或设 `enabled=false`）。退出码与 `report.err.cancel_state` 说明见
 [docs/implementation.md](docs/implementation.md)。
 
 TUI 按键（v0.4b）：`1`–`5` 系统 / 网络与 GPU / 磁盘 / 磁盘 IO / 服务；`←/→` 切换时间范围 1h / 24h / 7d；`↑/↓` 选择/滚动；`l`
 实时中英切换；`p` 暂停/恢复（冻结显示与采样）；`r` 重置实时基线与实时环（历史继续显示，不修改历史存储文件）；`f` 立即刷新挂载使用
 （另有 5s 自动刷新）；`d` 在磁盘 IO 页切换聚合/每块物理盘；服务页 `t/c/m/i/o/n/P` 按 任务/%CPU/内存/输入/输出/名称/PID 排序（再按同键
-切换升/降序；`p` 仍为暂停）；`?` 打开可滚动帮助（`↑/↓`/`PgUp/PgDn`/`j/k` 滚动，`l` 在帮助内切换语言，其他键关闭）；`q` 退出并恢复
-终端/光标（SIGINT/SIGTERM 同样恢复）。启动时显示 ANSI Shadow logo 与中英双语标语的启动页，可按任意键或约 2 秒后进入主界面。
+切换升/降序；`p` 仍为暂停）；`?` 打开可滚动帮助（`↑/↓`/`PgUp/PgDn`/`j/k` 滚动，`l` 在帮助内切换语言，其他键关闭；滚动到
+顶部/底部边界继续按键不再重绘）；`q` 退出并恢复终端/光标（SIGINT/SIGTERM 同样恢复）。启动时显示 ANSI Shadow logo 启动页，
+可按任意键或约 2 秒后进入主界面。
 
 ## 配置
 - 用户路径 `~/.config/mtrtool/config.ini`（或 `--config <path>`）；systemd 服务实际使用 `/etc/mtrtool/config.ini`。优先级：
@@ -112,8 +114,9 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
   （`(today - file_date) > retention_days` 删除）。
 - 仅落盘原始样本。TUI 通过既有 history API 按需聚合读取：1h→10s、24h→60s、7d→300s 桶（avg/min/max；空桶保留为空档，不填 0）；
   启动/切换范围时加载所选窗口，图表页可见时每 5s 刷新该窗口，并用实时 1s 环形缓冲拼接最新尾段。`[ui] default_range` 决定初始窗口。
-- 若守护未运行、存储被禁用/不可读、或历史短于所选窗口，TUI 给出清晰本地化提示并继续显示实时折线（不伪造数据；不可用值显示 `--`）。
-  GPU 历史未落盘（v0.4a 记录格式无 GPU 字段），GPU 图仅显示本次运行的实时数据。
+- 若守护未运行、存储被禁用/不可读、或历史短于所选窗口，依赖历史的页面（1 系统 / 2 网络与 GPU / 4 磁盘 IO）给出本地化状态提示并
+  继续显示实时折线（不伪造数据；不可用值显示 `--`）；第 3 页磁盘与第 5 页服务为纯实时页面，始终保留各自提示（挂载提示、排序键
+  提示）；帮助浮层仍显示历史状态说明。GPU 历史未落盘（v0.4a 记录格式无 GPU 字段），GPU 图仅显示本次运行的实时数据。
 - 目录布局、二进制格式、事件、export/report 语义与安全规则见 [docs/implementation.md](docs/implementation.md)；设计文档见
   [docs/architecture-v0.4.md](docs/architecture-v0.4.md)。
 
@@ -148,7 +151,7 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
   daemon/存储/日报/export 状态机。
 
 ## 路线图与文档
-- **v0.4b（已实现，版本 0.5.0）：** 五页 TUI 改版、ANSI Shadow 启动页/logo、经典黑白绿固定主题、坐标轴/单位/刻度、1h/24h/7d 历史与
+- **v0.4b（已实现，版本 0.5.0；TUI 小修 0.5.1）：** 五页 TUI 改版、ANSI Shadow 启动页/logo、经典黑白绿固定主题、坐标轴/单位/刻度、1h/24h/7d 历史与
   实时拼接/断档、Services PID/全列升降序/详情、挂载 donut + `f` 刷新、帮助/按键更新。
 - **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、v0.2 采集器 +
   三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI；详见 [CHANGELOG.md](CHANGELOG.md)。

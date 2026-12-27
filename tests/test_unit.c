@@ -6341,7 +6341,7 @@ static void test_cli_help_version(void) {
     CHECK(run_mtrtool_capture_helper(v_argv, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, buf, sizeof(buf)) > 0);
-    CHECK(strstr(buf, "mtrtool 0.5.0") != NULL);
+    CHECK(strstr(buf, "mtrtool 0.5.1") != NULL);
 
     const char *h_en[] = {"./mtrtool", "--help", "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(h_en, 5000, out, err, &code, &sig));
@@ -17199,15 +17199,26 @@ static void test_logo_and_ui_model(void) {
         CHECK(count_substr_test(rendered, "\n") == LOGO_ROWS - 1);
         CHECK(logo_render_plain(rendered, 10) == 0);
     }
-    char tag_en[256], tag_zh[256];
-    snprintf(tag_en, sizeof(tag_en), "%s", logo_tagline(I18N_LANG_EN));
-    snprintf(tag_zh, sizeof(tag_zh), "%s", logo_tagline(I18N_LANG_ZH));
-    CHECK(strlen(tag_en) > 5 && strlen(tag_zh) > 5);
-    CHECK(strcmp(tag_en, tag_zh) != 0);
-    CHECK(is_valid_utf8_test((const unsigned char *)tag_en));
-    CHECK(is_valid_utf8_test((const unsigned char *)tag_zh));
-    CHECK(strstr(tag_en, "history") != NULL);
-    CHECK(strstr(tag_zh, "\xE5\x8E\x86\xE5\x8F\xB2") != NULL);
+    /* The retired tagline must not creep back into help/about. */
+    i18n_set_lang(I18N_LANG_EN);
+    const char *about_en = i18n_get("help.about");
+    CHECK(strstr(about_en, "mtrtool 0.5.1") != NULL);
+    CHECK(strstr(about_en, "Lightweight") == NULL);
+    CHECK(strstr(about_en, "lightweight") == NULL);
+    i18n_set_lang(I18N_LANG_ZH);
+    const char *about_zh = i18n_get("help.about");
+    CHECK(strstr(about_zh, "mtrtool 0.5.1") != NULL);
+    CHECK(strstr(about_zh,
+                 "\xE8\xBD\xBB\xE9\x87\x8F\xE5\x8D\x95\xE6\x9C\xBA") == NULL);
+
+    /* History notices belong to pages whose charts merge stored history. */
+    CHECK(page_uses_history_notice(UI_PAGE_SYSTEM) == 1);
+    CHECK(page_uses_history_notice(UI_PAGE_NETWORK) == 1);
+    CHECK(page_uses_history_notice(UI_PAGE_DISKS) == 0);
+    CHECK(page_uses_history_notice(UI_PAGE_DISKIO) == 1);
+    CHECK(page_uses_history_notice(UI_PAGE_SERVICES) == 0);
+    CHECK(page_uses_history_notice(-1) == 0);
+    CHECK(page_uses_history_notice(UI_PAGE_COUNT) == 0);
 
     /* Pages and bilingual titles */
     CHECK(UI_PAGE_COUNT == 5);
@@ -18262,6 +18273,16 @@ static int pty_wait_no_text(pty_session_t *t, const char *needle,
     }
 }
 
+static int pty_wait_raw_growth(pty_session_t *t, size_t before,
+                               int timeout_ms) {
+    double start = test_mono_s();
+    while (t->raw_len <= before) {
+        if ((test_mono_s() - start) * 1000.0 >= (double)timeout_ms) return 0;
+        if (!pty_pump(t, 20) && t->eof) return t->raw_len > before;
+    }
+    return 1;
+}
+
 static void pty_drain(pty_session_t *t, int ms) {
     double start = test_mono_s();
     while ((test_mono_s() - start) * 1000.0 < (double)ms) {
@@ -18586,15 +18607,25 @@ static void test_ui_pty(void) {
     const char *argv_a[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
     CHECK(pty_spawn(&t, argv_a, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "Lightweight host monitor", 1000));
     CHECK(pty_wait_text(&t, "Press any key to continue", 1000));
+    {
+        char splash[32768];
+        pty_drain(&t, 100);
+        pty_grid_text(&t, splash, sizeof(splash));
+        CHECK(strstr(splash, "Press any key to continue") != NULL);
+        CHECK(strstr(splash, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(splash, "Lightweight host monitor") == NULL);
+        CHECK(strstr(splash,
+                     "\xE8\xBD\xBB\xE9\x87\x8F\xE5\x8D\x95\xE6\x9C\xBA\xE7\xBB\x88"
+                     "\xE7\xAB\xAF\xE7\x9B\x91\xE6\x8E\xA7") == NULL);
+    }
     pty_send_str(&t, "1"); /* any key dismisses splash */
     CHECK(pty_wait_text(&t, "CPU Usage", 2500));
     CHECK(pty_wait_text(&t, "Quit", 1000));
     {
         char screen[32768];
         pty_grid_text(&t, screen, sizeof(screen));
-        CHECK(strstr(screen, "mtrtool 0.5.0") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.1") != NULL);
         CHECK(strstr(screen, "1/5") != NULL);
         CHECK(strstr(screen, "System") != NULL);
         CHECK(strstr(screen, "Quit") != NULL);
@@ -18642,6 +18673,7 @@ static void test_ui_pty(void) {
     /* Page 2: network + GPU none notice */
     pty_send_str(&t, "2");
     CHECK(pty_wait_text(&t, "Network & GPU", 1200));
+    CHECK(pty_wait_text(&t, "Daemon not running or no history", 1200));
     CHECK(pty_wait_text(&t, "Public TX", 800));
     CHECK(pty_wait_text(&t, "Internal TX", 800));
     CHECK(pty_wait_text(&t, "No GPU detected", 800));
@@ -18651,12 +18683,15 @@ static void test_ui_pty(void) {
     CHECK(pty_wait_text(&t, "50.0%", 2500));
     CHECK(pty_wait_text(&t, "/dev/vda2", 1200));
     CHECK(pty_screen_has_braille(&t));
+    pty_drain(&t, 100);
     {
         char screen[32768];
         pty_grid_text(&t, screen, sizeof(screen));
         CHECK(strstr(screen, "/dev/vda2") != NULL);
         CHECK(strstr(screen, "ext4") != NULL);
         CHECK(strstr(screen, "GB /") != NULL);
+        CHECK(strstr(screen, "Daemon not running or no history") == NULL);
+        CHECK(strstr(screen, "Refresh: 5s") != NULL);
     }
     /* Failed mount probe -> stale card shows "-- [stale]" and stays usable. */
     write_exec_script(helper, "#!/bin/sh\nprintf 'ERR\\n'\n");
@@ -18687,6 +18722,15 @@ static void test_ui_pty(void) {
     CHECK(pty_wait_text(&t, "Output/s", 800));
     CHECK(pty_wait_text(&t, "No active services", 800));
     CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xBC", 800));
+    CHECK(pty_wait_text(&t, "t Tasks c CPU m Mem i In o Out n Name P PID",
+                        4500));
+    pty_drain(&t, 100);
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "t Tasks c CPU") != NULL);
+        CHECK(strstr(screen, "Daemon not running or no history") == NULL);
+    }
     pty_send_str(&t, "c");
     CHECK(pty_wait_text(&t, "%CPU \xE2\x96\xB2", 1000));
     struct {
@@ -18714,6 +18758,8 @@ static void test_ui_pty(void) {
         CHECK(strstr(screen, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
         CHECK(strstr(screen, "Pages:") != NULL);
         CHECK(strstr(screen, "any other key closes") != NULL);
+        CHECK(strstr(screen, "Lightweight host monitor") == NULL);
+        CHECK(strstr(screen, "Daemon not running or no history") != NULL);
     }
     for (int i = 0; i < 48; i++) {
         pty_send_str(&t, "j");
@@ -18754,6 +18800,63 @@ static void test_ui_pty(void) {
         memset(t.grid, 0, sizeof(t.grid));
         CHECK(pty_wait_text(&t, "Services", 2000));
     }
+    /* Paused help: boundary scroll keys do not repaint; middle scroll,
+     * PgUp/PgDn, language toggle and '?' close still work. */
+    pty_send_str(&t, "p");
+    CHECK(pty_wait_text(&t, "PAUSED", 1200));
+    pty_send_str(&t, "?");
+    CHECK(pty_wait_text(&t, "mtrtool Help", 1200));
+    CHECK(pty_wait_text(&t, "any other key closes", 800));
+    pty_drain(&t, 300);
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "Daemon not running or no history") != NULL);
+        CHECK(strstr(screen, "Lightweight host monitor") == NULL);
+    }
+    size_t raw_top = t.raw_len;
+    pty_send_str(&t, "\x1b[A");
+    pty_send_str(&t, "k");
+    pty_drain(&t, 300);
+    CHECK(t.raw_len == raw_top);
+    pty_send_str(&t, "j");
+    CHECK(pty_wait_raw_growth(&t, raw_top, 1200));
+    pty_drain(&t, 100);
+    size_t raw_mid = t.raw_len;
+    for (int i = 0; i < 10; i++) {
+        pty_send_str(&t, "\x1b[6~"); /* PageDown */
+        pty_drain(&t, 40);
+    }
+    CHECK(pty_wait_text(&t, "Data sources:", 1200));
+    pty_drain(&t, 300);
+    size_t raw_bottom = t.raw_len;
+    CHECK(raw_bottom > raw_mid);
+    pty_send_str(&t, "\x1b[B");
+    pty_send_str(&t, "j");
+    pty_send_str(&t, "\x1b[6~");
+    pty_drain(&t, 300);
+    CHECK(t.raw_len == raw_bottom);
+    pty_send_str(&t, "l");
+    CHECK(pty_wait_text(&t, "\xE5\x88\x87\xE6\x8D\xA2\xE8\xAF\xAD\xE8\xA8\x80",
+                        1200));
+    CHECK(pty_wait_raw_growth(&t, raw_bottom, 1200));
+    pty_send_str(&t, "?");
+    CHECK(pty_wait_text(&t, "\xE6\x9A\x82\xE6\x97\xA0\xE6\xB4\xBB\xE8\xB7\x83"
+                            "\xE6\x9C\x8D\xE5\x8A\xA1",
+                        1200));
+    CHECK(pty_wait_no_text(&t, "\xE5\x88\x87\xE6\x8D\xA2\xE8\xAF\xAD\xE8\xA8\x80",
+                           800));
+    pty_drain(&t, 100);
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "t \xE4\xBB\xBB\xE5\x8A\xA1 c CPU") != NULL);
+        CHECK(strstr(screen, "Daemon not running") == NULL);
+    }
+    pty_send_str(&t, "l");
+    CHECK(pty_wait_text(&t, "No active services", 1200));
+    pty_send_str(&t, "p");
+    CHECK(pty_wait_text(&t, "Running", 1000));
     /* q exits cleanly and restores terminal/cursor */
     pty_send_str(&t, "q");
     int code = -1, sig = 0;
@@ -18764,6 +18867,64 @@ static void test_ui_pty(void) {
     CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?25l") != NULL);
     CHECK(t.raw != NULL && strstr(t.raw, "\x1b[?25h") != NULL);
     pty_free(&t);
+
+    /* ================= Scenario A2: stale history notice placement ======= */
+    {
+        storage_host_record_t hr =
+            host_rec_default(base - 3600, 12.5, 1500.0, 37.5);
+        CHECK(storage_append_host(storage_a, &hr) == STORAGE_OK);
+        hr = host_rec_default(base - 1000, 25.0, 1600.0, 40.0);
+        CHECK(storage_append_host(storage_a, &hr) == STORAGE_OK);
+    }
+    setenv("MTRTOOL_TEST_NOW_EPOCH", base_s, 1);
+    setenv("MTRTOOL_CGROUP_ROOT", nocg, 1);
+    setenv("MTRTOOL_PROC_MOUNTS", "tests/fixtures/mounts.txt", 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER", helper, 1);
+    setenv("MTRTOOL_DEV_ROOT", nodev, 1);
+    setenv("MTRTOOL_SYS_DRM_ROOT", nodrm, 1);
+    setenv("MTRTOOL_NVIDIA_SMI_PATH", nosmi, 1);
+    setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+    {
+        const char *argv_s2[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        CHECK(pty_spawn(&t, argv_s2, "xterm-256color", 24, 80) == 0);
+        CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
+        pty_send_str(&t, " ");
+        CHECK(pty_wait_text(&t, "CPU Usage", 2500));
+        CHECK(pty_wait_text(&t, "Daemon not running or history stale", 2000));
+        pty_send_str(&t, "2");
+        CHECK(pty_wait_text(&t, "Network & GPU", 1200));
+        CHECK(pty_wait_text(&t, "Daemon not running or history stale", 1200));
+        pty_send_str(&t, "3");
+        CHECK(pty_wait_text(&t, "Disks", 1200));
+        CHECK(pty_wait_text(&t, "50.0%", 2500));
+        pty_drain(&t, 100);
+        {
+            char screen[32768];
+            pty_grid_text(&t, screen, sizeof(screen));
+            CHECK(strstr(screen, "Daemon not running or history stale") ==
+                  NULL);
+            CHECK(strstr(screen, "Refresh: 5s") != NULL);
+        }
+        pty_send_str(&t, "4");
+        CHECK(pty_wait_text(&t, "Disk IO", 1200));
+        CHECK(pty_wait_text(&t, "Daemon not running or history stale", 1200));
+        pty_send_str(&t, "5");
+        CHECK(pty_wait_text(&t, "Services", 1200));
+        CHECK(pty_wait_text(&t, "t Tasks c CPU", 1200));
+        pty_drain(&t, 100);
+        {
+            char screen[32768];
+            pty_grid_text(&t, screen, sizeof(screen));
+            CHECK(strstr(screen, "Daemon not running or history stale") ==
+                  NULL);
+            CHECK(strstr(screen, "t Tasks c CPU") != NULL);
+        }
+        pty_send_str(&t, "q");
+        CHECK(pty_finish(&t, 2500, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        pty_free(&t);
+    }
 
     /* ================= Scenario B: 120x30 seeded 7d history ================= */
     {
@@ -18784,7 +18945,7 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
     const char *argv_b[] = {"./mtrtool", "tui", "--config", cfg_b, NULL};
     CHECK(pty_spawn(&t, argv_b, "xterm-256color", 30, 120) == 0);
-    CHECK(pty_wait_text(&t, "Lightweight host monitor", 2000));
+    CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
     pty_send_str(&t, " "); /* dismiss splash */
     CHECK(pty_wait_text(&t, "System", 2500));
     CHECK(pty_wait_text(&t, "7d (300s)", 1500));
@@ -18805,6 +18966,14 @@ static void test_ui_pty(void) {
     /* Range switch to 1h shows insufficient history notice */
     pty_send_str(&t, "\x1b[D");
     CHECK(pty_wait_text(&t, "24h (60s)", 1200));
+    CHECK(pty_wait_text(&t, "History shorter than 24h", 2000));
+    /* Services page suppresses the history notice and keeps sort.keys. */
+    pty_send_str(&t, "5");
+    CHECK(pty_wait_text(&t, "Services", 1200));
+    CHECK(pty_wait_text(&t, "t Tasks c CPU", 1200));
+    CHECK(pty_wait_text(&t, "No active services", 800));
+    CHECK(pty_wait_no_text(&t, "History shorter than 24h", 600));
+    pty_send_str(&t, "1");
     CHECK(pty_wait_text(&t, "History shorter than 24h", 2000));
     pty_send_str(&t, "\x1b[C");
     CHECK(pty_wait_text(&t, "7d (300s)", 1200));
@@ -18880,7 +19049,7 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
     const char *argv_c[] = {"./mtrtool", "tui", "--config", cfg_c, NULL};
     CHECK(pty_spawn(&t, argv_c, "xterm-256color", 24, 80) == 0);
-    CHECK(pty_wait_text(&t, "Lightweight host monitor", 2000));
+    CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 2500));
     CHECK(pty_wait_text(&t, "History shorter than 1h", 2000));
@@ -18890,6 +19059,13 @@ static void test_ui_pty(void) {
     CHECK(pty_wait_text(&t, "50.0%", 2500));
     CHECK(pty_wait_text(&t, "/dev/vda2", 1200));
     CHECK(pty_screen_has_braille(&t));
+    pty_drain(&t, 100);
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "History shorter than 1h") == NULL);
+        CHECK(strstr(screen, "Refresh: 5s") != NULL);
+    }
     write_exec_script(
         helper,
         "#!/bin/sh\nprintf 'OK 424242 1000000 100000 50000 4096\\n'\n");
@@ -18914,6 +19090,8 @@ static void test_ui_pty(void) {
     /* Services page: PID, truncation, detail, sorting all columns */
     pty_send_str(&t, "5");
     CHECK(pty_wait_text(&t, "Services", 1200));
+    CHECK(pty_wait_text(&t, "t Tasks c CPU", 4500));
+    CHECK(pty_wait_no_text(&t, "History shorter than 1h", 800));
     CHECK(pty_wait_text(&t, "alpha-very-long-servi", 2500));
     pty_drain(&t, 2500); /* wait for second services sample (CPU/IO deltas) */
     CHECK(pty_wait_text(&t, "1111", 1500));
@@ -19000,7 +19178,7 @@ static void test_ui_pty(void) {
     for (int si = 0; si < 2; si++) {
         const char *argv_s[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s, "xterm-256color", 24, 80) == 0);
-        CHECK(pty_wait_text(&t, "Lightweight host monitor", 2000));
+        CHECK(pty_wait_text(&t, "Press any key to continue", 2000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         int sigsent = si == 0 ? SIGINT : SIGTERM;
@@ -19037,7 +19215,7 @@ static void test_ui_pty(void) {
         /* Monochrome vt100 terminal: no colors, must render and exit cleanly. */
         const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_e, "vt100", 24, 80) == 0);
-        CHECK(pty_wait_text(&t, "Lightweight host monitor", 2500));
+        CHECK(pty_wait_text(&t, "Press any key to continue", 2500));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 3000));
         CHECK(t.raw != NULL && strstr(t.raw, "\x1b[31m") == NULL);

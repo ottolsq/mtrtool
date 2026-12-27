@@ -1,7 +1,8 @@
 # mtrtool implementation notes
 
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
-(`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5) and updated for v0.4b (version 0.5.0, five-page TUI redesign).
+(`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign) and
+TUI polish (version 0.5.1).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -16,7 +17,7 @@ Source modules (`src/`):
 - `i18n.c/.h` — zh/en string table (`i18n_set_lang`, `i18n_get`); unknown keys return the key.
 - `util.c/.h` — UTF-8 display width/truncation (`wcwidth`, CJK = 2, safe on invalid bytes), byte/rate/ms formatting.
 - `charts.c/.h` — 2×4-dot Braille canvas and line-chart renderer.
-- `logo.c/.h` — static ANSI Shadow style `mtrtool` logo (main green mass + gray shadow edges), localized tagline, plain renderer.
+- `logo.c/.h` — static ANSI Shadow style `mtrtool` logo (main green mass + gray shadow edges), plain renderer.
 - `ui_model.c/.h` — pure UI model: pages, ranges (1h/24h/7d), nice axes/ticks/units, time axis labels, donut classes,
   UTF-8/CJK-safe ellipsis truncation, Services sort key mapping.
 - `ui_data.c/.h` — history loading through `history.c` (host + one selected disk) and history+live series merging with
@@ -42,7 +43,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.0`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.1`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -176,12 +177,13 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (version 0.5.0):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (version 0.5.1):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows the static ANSI Shadow logo (69×6 cells, U+2588 main
-  green mass + box-drawing shadow in gray) and a localized tagline; any key or ~2 s dismisses it non-blockingly while sampling continues.
-  Header keeps the compact `◇ mtrtool 0.5.0` mark; help/about includes the logo, version, host, terminal, storage path, history state,
-  pages, all keys, windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
+  green mass + box-drawing shadow in gray), version and dismiss hint without any tagline/slogan; any key or ~2 s dismisses it
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.1` mark; help/about text keeps the version/v0.4b
+  redesign note (no tagline); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
+  windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
   buffers and repaints.
 - **Pages and keys:** `1` System (CPU %, memory used + %, swap used + %), `2` Network & GPU (public/internal TX, GPU util/memory/temp
@@ -194,7 +196,9 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   live rings/baselines and resets collectors while loaded history stays visible and storage files are untouched; `f` requests immediate
   mount-usage probes (`collectors_ctx_request_disk_usage_refresh`, helpers remain async) and shows a status message (while paused it
   shows a "resume first" status message and does not refresh); `?` opens a scrollable
-  help overlay (`↑/↓`/`PgUp/PgDn`/`j/k`, `l` language, any other key closes, pinned hint row); `q` exits and restores terminal/cursor
+  help overlay (`↑/↓`/`PgUp/PgDn`/`j/k`, `l` language, any other key closes, pinned hint row). `draw_help` records the actual
+  `help_max_scroll`; input clamps against it and only marks dirty / `clearok` when the scroll position actually changes or `l`
+  toggles language, so extra scroll keys at the top/bottom boundary emit no repaint; `q` exits and restores terminal/cursor
   (SIGINT/SIGTERM likewise). Services sort keys: `t` Tasks, `c` %CPU, `m` Memory, `i` Input, `o` Output, `n` Name, `P` PID (uppercase;
   lowercase `p` stays pause); each key selects its column (numeric descending / Name,PID ascending by default) and re-pressing toggles
   asc/desc; active header shows `▼`/`▲`; ties break deterministically by name and cgroup identity (qsort O(n log n)).
@@ -212,7 +216,10 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   NaN gap markers for live gaps >3× interval and transition gaps >1.5×bucket+live interval. The selected window reloads on startup, range
   change and every 5 s while a chart page is visible (not every second; paused reload is skipped), so 7d files are not rescanned at 1 Hz.
   States: storage disabled, unreadable, no history/daemon not running, insufficient history (<range), stale history; each maps to a
-  localized notice while live charts keep working. GPU charts are live-only because the v0.4a record format has no GPU fields.
+  localized notice while live charts keep working. The notice is shown in status line 1 only on history-backed pages
+  (`page_uses_history_notice`: 1 System, 2 Network & GPU, 4 Disk IO); pages 3 Disks and 5 Services are real-time only and keep their
+  own hints (mounts hint, `sort.keys`) while the help overlay still shows the history notice. Transient `status_msg` messages
+  (p/f/r) keep priority over the notice. GPU charts are live-only because the v0.4a record format has no GPU fields.
 - **Services PID and collector change:** cgroup v2 services read `cgroup.procs` (bounded first 8 KiB) and expose the smallest valid
   positive leader PID as `metrics_service_t.pid` (0 when missing/unreadable/malformed -> `--` in UI); identity (`path_hash`/`dev`/`ino`)
   and top-K heaps/union are unchanged; persistence iteration (`collectors_ctx_for_each_service`) also carries the PID (not persisted in

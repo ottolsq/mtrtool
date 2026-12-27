@@ -7,12 +7,14 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 `/proc`, `/sys`, cgroup v2 and filesystem stats, and never kills processes or changes services.
 
 ## Current status
-- **v0.4b / version 0.5.0 (this release):** five-page TUI redesign — ANSI Shadow splash/logo (fixed theme: black background, white/green
+- **v0.4b / version 0.5.1 (this release):** five-page TUI redesign — ANSI Shadow splash/logo (fixed theme: black background, white/green
   accents, semantic warn yellow / crit red / gray axes), System, Network & GPU, Disks (per-mount Braille donuts + `f` refresh), Disk IO
   (aggregate or per-disk via `d`) and Services (PID, all columns sortable asc/desc, ellipsis truncation + full name/cgroup detail).
   Charts show X time ticks, nice Y ticks with units, fixed resource bounds (CPU/mem%/swap%/disk busy/IO busy 0–100%, memory/swap used
   0–total), threshold lines/annotations, current/min/max/avg summaries, and 1h/24h/7d history (10s/1m/5m buckets) merged with live data;
-  gaps stay blank. Help overlay (`?`) includes logo, keys, windows and system info; live `l` language switch.
+  gaps stay blank. Help overlay (`?`) includes logo, keys, windows and system info; live `l` language switch. TUI polish in 0.5.1
+  removes the splash/help tagline, stops repainting the help overlay at scroll boundaries, and shows the history status notice only
+  on history-backed pages (1/2/4) so pages 3 and 5 keep their own status hints.
 - **v0.4a (merged, PR #5, 2026-12-23):** `mtrtool daemon` (`watch` alias), fixed-size binary history + meta, JSONL events, local-date retention
   cleanup, single-instance/report locks, `export` CSV, `report`, daily 24 h report (10:00 local default, Feishu delivery + 30-day archive),
   systemd unit example, `[storage]`/`[report]`/`[ui]` config sections.
@@ -37,16 +39,16 @@ make test                  # build + run unit/integration/PTY tests (ASan+UBSan 
 ```
 
 Notes: `make test` runs from the repo root (fixtures `tests/fixtures/`, temp `build/test_tmp/`) and also builds `mtrtool`; `--help`/`--version`
-(`mtrtool 0.5.0`) need no TTY. Default `storage.dir=/var/lib/mtrtool` needs write access (use a temp `[storage] dir` or `enabled=false` for one-off
+(`mtrtool 0.5.1`) need no TTY. Default `storage.dir=/var/lib/mtrtool` needs write access (use a temp `[storage] dir` or `enabled=false` for one-off
 runs). Exit codes and `report.err.cancel_state`: see [docs/implementation.md](docs/implementation.md).
 
 TUI keys (v0.4b): `1`–`5` pages System / Network & GPU / Disks / Disk IO / Services; `←/→` time range 1h / 24h / 7d; `↑/↓`
 select/scroll; `l` toggle zh/en live; `p` pause/resume (freezes display/sampling); `r` reset live baselines/rings (history stays visible;
 storage files are not modified); `f` refresh mount usage immediately (plus 5 s auto); `d` Disk IO page cycles aggregate / each physical disk;
 Services page `t/c/m/i/o/n/P` sort Tasks / %CPU / Memory / Input / Output / Name / PID (press the same key again to toggle asc/desc; `p` remains
-pause); `?` scrollable help overlay (`↑/↓`/`PgUp/PgDn`/`j/k`, `l` toggles language inside help, any other key closes); `q` quit and restore
-terminal/cursor (also SIGINT/SIGTERM). A splash screen with the ANSI Shadow logo and bilingual tagline appears at startup and is dismissed by
-any key or after ~2 s.
+pause); `?` scrollable help overlay (`↑/↓`/`PgUp/PgDn`/`j/k`, `l` toggles language inside help, any other key closes; scroll keys at the
+top/bottom boundary do not repaint); `q` quit and restore terminal/cursor (also SIGINT/SIGTERM). A splash screen with the ANSI Shadow
+logo appears at startup and is dismissed by any key or after ~2 s.
 
 ## Configuration
 - User path: `~/.config/mtrtool/config.ini` (or `--config <path>`); the systemd service uses `/etc/mtrtool/config.ini`. Precedence: CLI >
@@ -114,9 +116,11 @@ per-date records in `report-state/YYYY-MM-DD`; see [docs/implementation.md](docs
 - Only raw samples are written. The TUI aggregates on read through the existing history API: 1h→10 s, 24h→60 s, 7d→300 s buckets
   (avg/min/max; empty buckets stay gaps, never zeros), loads the selected window at startup/range change and refreshes the window every 5 s
   while a chart page is visible, merging the live 1 s ring for the newest tail. `[ui] default_range` selects the initial window.
-- If the daemon is not running, storage is disabled/unavailable, or history is shorter than the selected window, the TUI shows a localized
-  notice and keeps rendering live charts (no fabricated data; unavailable values show `--`). GPU history is not persisted (v0.4a record
-  format has no GPU fields), so GPU charts are live-only for the current TUI run.
+- If the daemon is not running, storage is disabled/unavailable, or history is shorter than the selected window, the history-backed
+  pages (1 System, 2 Network & GPU, 4 Disk IO) show a localized status notice and keep rendering live charts (no fabricated data;
+  unavailable values show `--`). Pages 3 Disks and 5 Services are real-time only and always keep their own hints (mounts hint, sort
+  keys); the help overlay still shows the history notice. GPU history is not persisted (v0.4a record format has no GPU fields), so GPU
+  charts are live-only for the current TUI run.
 - Layout, formats, events, export/report and safety rules: [docs/implementation.md](docs/implementation.md); design:
   [docs/architecture-v0.4.md](docs/architecture-v0.4.md).
 
@@ -151,7 +155,7 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
   touch the daemon/storage/report/export state machines.
 
 ## Roadmap and documentation
-- **v0.4b (implemented as version 0.5.0):** five-page TUI redesign, ANSI Shadow splash/logo, fixed black/white/green theme, axes/units/ticks,
+- **v0.4b (implemented as version 0.5.0; TUI polish 0.5.1):** five-page TUI redesign, ANSI Shadow splash/logo, fixed black/white/green theme, axes/units/ticks,
   1h/24h/7d history merge with gaps, Services PID/column sorting/detail, mount donuts + `f` refresh, help/keys.
 - **Later:** event-log enhancements, Docker container-name mapping, nftables/cloud-monitoring bandwidth definitions, multi-host support, Web UI
   (separate design). Past releases: v0.1 skeleton, v0.2 collectors + 3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI;

@@ -22,7 +22,7 @@
 #include "util.h"
 
 /*
- * ncursesw TUI (v0.4b / version 0.5.0).
+ * ncursesw TUI (v0.4b / version 0.5.1).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)
@@ -109,6 +109,7 @@ typedef struct {
     int paused;
     int show_help;
     int help_scroll;
+    int help_max_scroll;
     int show_splash;
     double splash_start;
     double start_mono;
@@ -352,6 +353,11 @@ int ui_chart_cell_class(unsigned char flags) {
     if (flags & BRAILLE_CELL_CRIT_LINE) return 4;
     if (flags & BRAILLE_CELL_WARN_LINE) return 3;
     return 0;
+}
+
+int page_uses_history_notice(int page) {
+    return page == UI_PAGE_SYSTEM || page == UI_PAGE_NETWORK ||
+           page == UI_PAGE_DISKIO;
 }
 
 /* ---------------- chart drawing ---------------- */
@@ -1460,7 +1466,11 @@ static void draw_status(ui_state_t *st) {
     int row1 = LINES - 3;
     int row2 = LINES - 2;
     char notice[256];
-    build_history_notice(st, notice, sizeof(notice));
+    if (page_uses_history_notice(st->page)) {
+        build_history_notice(st, notice, sizeof(notice));
+    } else {
+        notice[0] = '\0';
+    }
     char msg[256] = "";
     if (st->status_msg[0] &&
         st->display_now - st->status_msg_time < STATUS_MSG_SECONDS) {
@@ -1646,12 +1656,10 @@ static void draw_splash(ui_state_t *st) {
     erase();
     if (LINES <= 0 || COLS <= 0) return;
     const logo_t *logo = logo_get();
-    const char *tag = logo_tagline(i18n_get_lang());
     const char *hint = i18n_get("splash.hint");
-    int tag_w = (int)utf8_display_width(tag);
     int hint_w = (int)utf8_display_width(hint);
     int logo_rows = logo->rows;
-    int content_h = logo_rows + 4;
+    int content_h = logo_rows + 3;
     int top = (LINES - content_h) / 2;
     if (top < 0) top = 0;
     if (COLS >= logo->width + 2 && LINES >= content_h + 2) {
@@ -1659,20 +1667,17 @@ static void draw_splash(ui_state_t *st) {
         for (int r = 0; r < logo_rows; r++) {
             draw_logo_row(st, top + r, left, r, NULL, logo->width);
         }
-        int tag_row = top + logo_rows + 1;
-        int tag_col = (COLS - tag_w) / 2;
-        if (tag_col < 0) tag_col = 0;
-        draw_text_screen(tag_row, tag_col, COLS - tag_col, tag, cp_attr(st, UI_COLOR_GREEN, A_BOLD));
+        int ver_row = top + logo_rows + 1;
         char ver[96];
         snprintf(ver, sizeof(ver), "\xE2\x97\x87 mtrtool %s", MTRTOOL_VERSION);
         int vw = (int)utf8_display_width(ver);
         int vc = (COLS - vw) / 2;
         if (vc < 0) vc = 0;
-        draw_text_screen(tag_row + 1, vc, COLS - vc, ver,
+        draw_text_screen(ver_row, vc, COLS - vc, ver,
                          cp_attr(st, UI_COLOR_WHITE, 0));
         int hc = (COLS - hint_w) / 2;
         if (hc < 0) hc = 0;
-        draw_text_screen(tag_row + 2, hc, COLS - hc, hint,
+        draw_text_screen(ver_row + 1, hc, COLS - hc, hint,
                          cp_attr(st, UI_COLOR_GRAY, A_DIM));
     } else {
         int row = LINES / 2;
@@ -1681,16 +1686,10 @@ static void draw_splash(ui_state_t *st) {
         if (tc < 0) tc = 0;
         draw_text_screen(row - 1, tc, COLS - tc, "mtrtool",
                          cp_attr(st, UI_COLOR_GREEN, A_BOLD));
-        int tag_col = (COLS - tag_w) / 2;
-        if (tag_col < 0) tag_col = 0;
-        if (row < LINES - 1) {
-            draw_text_screen(row, tag_col, COLS - tag_col, tag,
-                             cp_attr(st, UI_COLOR_WHITE, 0));
-        }
-        if (row + 1 < LINES) {
+        if (row < LINES) {
             int hc = (COLS - hint_w) / 2;
             if (hc < 0) hc = 0;
-            draw_text_screen(row + 1, hc, COLS - hc, hint,
+            draw_text_screen(row, hc, COLS - hc, hint,
                              cp_attr(st, UI_COLOR_GRAY, A_DIM));
         }
     }
@@ -1744,6 +1743,7 @@ static void help_add_wrapped(help_line_t *lines, int *count, const char *text,
 }
 
 static void draw_help(ui_state_t *st) {
+    st->help_max_scroll = 0;
     int box_w = COLS - 2;
     if (box_w > 78) box_w = 78;
     if (box_w < 10) box_w = COLS;
@@ -1762,7 +1762,6 @@ static void draw_help(ui_state_t *st) {
     } else {
         help_add_line(lines, &n, "mtrtool", HELP_STYLE_TITLE, -1);
     }
-    help_add_line(lines, &n, logo_tagline(i18n_get_lang()), HELP_STYLE_DIM, -1);
     help_add_line(lines, &n, "", HELP_STYLE_NORMAL, -1);
     help_add_line(lines, &n, i18n_get("help.title"), HELP_STYLE_TITLE, -1);
     help_add_wrapped(lines, &n, i18n_get("help.about"), HELP_STYLE_NORMAL,
@@ -1846,6 +1845,7 @@ static void draw_help(ui_state_t *st) {
     int content_h = box_h - 3;
     if (content_h < 1) content_h = 1;
     int max_scroll = n > content_h ? n - content_h : 0;
+    st->help_max_scroll = max_scroll;
     if (st->help_scroll < 0) st->help_scroll = 0;
     if (st->help_scroll > max_scroll) st->help_scroll = max_scroll;
     int drawn = 0;
@@ -1970,11 +1970,6 @@ static void reload_disk_history(ui_state_t *st) {
         ui_history_load_disk(&st->hist, &st->cfg, NULL);
     }
     st->need_disk_history = 0;
-}
-
-static int page_needs_history(int page) {
-    return page == UI_PAGE_SYSTEM || page == UI_PAGE_NETWORK ||
-           page == UI_PAGE_DISKIO;
 }
 
 int ui_run(const config_t *cfg) {
@@ -2112,7 +2107,7 @@ int ui_run(const config_t *cfg) {
                 clearok(stdscr, TRUE);
                 dirty = 1;
             }
-            if (!st->show_splash && page_needs_history(st->page) &&
+            if (!st->show_splash && page_uses_history_notice(st->page) &&
                 (now >= st->next_history_reload || st->next_history_reload <= 0.0)) {
                 reload_history(st);
                 st->next_history_reload = now + HISTORY_REFRESH_SECONDS;
@@ -2186,25 +2181,35 @@ int ui_run(const config_t *cfg) {
             continue;
         }
         if (st->show_help) {
+            int old_scroll = st->help_scroll;
+            int lang_changed = 0;
             int handled = 1;
             if (ch == KEY_UP || ch == 'k') {
                 if (st->help_scroll > 0) st->help_scroll--;
             } else if (ch == KEY_DOWN || ch == 'j') {
-                st->help_scroll++;
+                if (st->help_scroll < st->help_max_scroll) {
+                    st->help_scroll++;
+                }
             } else if (ch == KEY_PPAGE) {
-                st->help_scroll =
-                    st->help_scroll > 10 ? st->help_scroll - 10 : 0;
+                int ns = st->help_scroll > 10 ? st->help_scroll - 10 : 0;
+                if (ns > st->help_max_scroll) ns = st->help_max_scroll;
+                st->help_scroll = ns;
             } else if (ch == KEY_NPAGE) {
-                st->help_scroll += 10;
+                int ns = st->help_scroll + 10;
+                if (ns > st->help_max_scroll) ns = st->help_max_scroll;
+                st->help_scroll = ns;
             } else if (ch == 'l' || ch == 'L') {
                 i18n_set_lang(i18n_get_lang() == I18N_LANG_EN ? I18N_LANG_ZH
                                                               : I18N_LANG_EN);
+                lang_changed = 1;
             } else {
                 handled = 0;
             }
             if (handled) {
-                clearok(stdscr, TRUE);
-                dirty = 1;
+                if (st->help_scroll != old_scroll || lang_changed) {
+                    clearok(stdscr, TRUE);
+                    dirty = 1;
+                }
                 continue;
             }
             st->show_help = 0;
@@ -2287,6 +2292,7 @@ int ui_run(const config_t *cfg) {
         case '?':
             st->show_help = 1;
             st->help_scroll = 0;
+            st->help_max_scroll = 0;
             clearok(stdscr, TRUE);
             dirty = 1;
             break;

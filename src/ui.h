@@ -23,6 +23,11 @@ extern "C" {
 
 int ui_run(const config_t *cfg);
 
+/* Return 1 when the page's charts merge stored history and its status line 1
+ * shows the history notice (1 System, 2 Network & GPU, 4 Disk IO). Pages 3
+ * Disks and 5 Services are real-time only and keep their own status hints. */
+int page_uses_history_notice(int page);
+
 /* Format GPU memory as "used/total", keeping each side independent ("--" when
  * that side is unavailable; e.g. "1.0 GB/--" or "--/8.0 GB"). */
 void ui_format_gpu_memory(double used_mb, double total_mb, char *out,
