@@ -9,8 +9,8 @@ Entries summarize merged facts; review limitations accepted at merge are recorde
 TUI polish for v0.4b (no daemon/storage/report/export behavior changes).
 中文简述：TUI 小修——移除启动页/帮助标语、帮助滚动边界不重绘、历史状态提示只显示在依赖历史的页面。
 
-- Removed the splash/help tagline (and `logo_tagline()`), including the `help.about` slogan while keeping the version/v0.4b
-  redesign note; the ANSI Shadow logo, version and dismiss hint remain on the splash, and no tagline text is rendered in either language.
+- Removed the splash/help tagline (and `logo_tagline()`), including the `help.about` slogan; the ANSI Shadow logo and version remain
+  on the splash, and no tagline text is rendered in either language.
 - Help overlay scrolling now clamps against the actual `max_scroll` recorded by `draw_help`; pressing ↑/k/j/↓/PgUp/PgDn at the top or
   bottom boundary leaves scroll unchanged and no longer marks dirty or calls `clearok`, eliminating repaint/flicker while middle
   scrolling, PgUp/PgDn, `l` language switching and `?` close keep working.
@@ -21,6 +21,9 @@ TUI polish for v0.4b (no daemon/storage/report/export behavior changes).
   keeps the current selection, disk list and `d` switch hint, and the layout is unchanged.
 - Updated unit/PTY tests (no-repaint boundary checks via PTY raw output, tagline absence, page notice placement in none/insufficient/stale
   states, 80×24 and 120×30), README/README.zh-CN, implementation/testing docs, `help.about` and version references to 0.5.1.
+- Follow-up copy cleanup: removed the splash dismiss hint (`按任意键继续 · 即将进入仪表盘` / `Press any key to continue · entering
+  dashboard`) and the `（v0.4b 五页 TUI 改版）` / ` (v0.4b five-page TUI)` suffix from `help.about`, so the splash shows only the
+  ANSI Shadow logo and version line and help/about shows only `mtrtool 0.5.1`; any key or ~2 s still dismisses the splash.
 
 ## v0.5.0 (v0.4b) — 2026-12-27
 

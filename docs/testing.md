@@ -165,7 +165,8 @@ notes/PR history for every individual case):
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, retired tagline absent from zh/en `help.about`, `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
+  truncation failure, `help.about` is exactly `mtrtool 0.5.1` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
   headroom, auto await including thresholds, empty-data axis; unit formatting (%/MB/Mbps/KB/s/ms/°C); local HH:MM and 7d MM-DD
@@ -185,7 +186,8 @@ notes/PR history for every individual case):
   directions, deterministic name + cgroup-identity tie-break, invalid-column fallback, and a 2,000-row monotonicity
   sanity run.
 - PTY integration (`ui_pty`): spawns `./mtrtool` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
-  injected clock. Verifies splash logo/version/no tagline/any-key dismiss; help overlay no tagline and still shows history notice;
+  injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
+  `mtrtool 0.5.1` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -207,7 +209,8 @@ notes/PR history for every individual case):
   behavior, no residual curl children, and no secret leakage. They do not write `/etc` or `/var/lib` and do not contact
   the network.
 - **TUI PTY automated:** `test_ui_pty` now drives the curses TUI through a PTY at 80×24 and 120×30 (fixtures for cgroup/
-  mounts/diskstats/history, `MTRTOOL_TEST_NOW_EPOCH`, temp storage dirs), asserting splash/logo without tagline, 5 pages, ranges,
+  mounts/diskstats/history, `MTRTOOL_TEST_NOW_EPOCH`, temp storage dirs), asserting splash logo/version without tagline or dismiss
+  hint (en/zh, any-key and auto-dismiss), 5 pages, ranges,
   services sorting/truncation/detail, donut + `f` refresh, GPU notice, axis/summary text, history notice placement and default_range,
   pause freeze, `r`, help scrolling/language and no-repaint boundaries, `q`/SIGINT/SIGTERM restore, and `TERM=dumb`/missing
   terminfo/non-TTY errors.

@@ -13,8 +13,9 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
   Charts show X time ticks, nice Y ticks with units, fixed resource bounds (CPU/mem%/swap%/disk busy/IO busy 0–100%, memory/swap used
   0–total), threshold lines/annotations, current/min/max/avg summaries, and 1h/24h/7d history (10s/1m/5m buckets) merged with live data;
   gaps stay blank. Help overlay (`?`) includes logo, keys, windows and system info; live `l` language switch. TUI polish in 0.5.1
-  removes the splash/help tagline, stops repainting the help overlay at scroll boundaries, and shows the history status notice only
-  on history-backed pages (1/2/4) so pages 3 and 5 keep their own status hints.
+  removes the splash/help tagline, the splash dismiss hint and the help/about version slogan (`mtrtool 0.5.1` only), stops repainting
+  the help overlay at scroll boundaries, and shows the history status notice only on history-backed pages (1/2/4) so pages 3 and 5 keep
+  their own status hints.
 - **v0.4a (merged, PR #5, 2026-12-23):** `mtrtool daemon` (`watch` alias), fixed-size binary history + meta, JSONL events, local-date retention
   cleanup, single-instance/report locks, `export` CSV, `report`, daily 24 h report (10:00 local default, Feishu delivery + 30-day archive),
   systemd unit example, `[storage]`/`[report]`/`[ui]` config sections.
@@ -48,7 +49,7 @@ storage files are not modified); `f` refresh mount usage immediately (plus 5 s a
 Services page `t/c/m/i/o/n/P` sort Tasks / %CPU / Memory / Input / Output / Name / PID (press the same key again to toggle asc/desc; `p` remains
 pause); `?` scrollable help overlay (`↑/↓`/`PgUp/PgDn`/`j/k`, `l` toggles language inside help, any other key closes; scroll keys at the
 top/bottom boundary do not repaint); `q` quit and restore terminal/cursor (also SIGINT/SIGTERM). A splash screen with the ANSI Shadow
-logo appears at startup and is dismissed by any key or after ~2 s.
+logo and version line (no hint text) appears at startup and is dismissed by any key or after ~2 s.
 
 ## Configuration
 - User path: `~/.config/mtrtool/config.ini` (or `--config <path>`); the systemd service uses `/etc/mtrtool/config.ini`. Precedence: CLI >
