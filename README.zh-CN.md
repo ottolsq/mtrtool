@@ -6,18 +6,10 @@
 定长历史存储、JSONL 事件日志、每日体检报告与飞书 webhook 告警。仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统统计，不会杀进程或修改服务。
 
 ## 当前状态
-- **v0.4b / 版本 0.5.1（本次交付）：** 五页 TUI 改版——ANSI Shadow 启动页/logo（固定主题：黑底、白/绿强调、警告黄/严重红/暗灰坐标轴）、系统、
-  网络与 GPU、磁盘（每挂载点 Braille donut + `f` 手动刷新）、磁盘 IO（聚合或 `d` 切换单盘）、服务（PID、全部列升降序排序、长名 `…`
-  截断 + 选中完整名称/cgroup 路径详情）。折线图包含 X 时间刻度、Y nice 刻度与单位、固定资源上下限（CPU/内存%/Swap%/磁盘/IO busy
-  0–100%，内存/Swap 使用量 0–总量）、阈值线/标注、当前/min/max/avg 摘要，并在 1h/24h/7d 历史（10s/1m/5m 聚合）上拼接实时数据、断档留空。
-  `?` 可滚动帮助包含 logo、全部按键、时间窗口与系统信息；`l` 实时中英切换。0.5.1 TUI 小修移除启动页/帮助页标语、启动页按键提示与
-  帮助页版本改版描述（仅保留 `mtrtool 0.5.1`）、帮助滚动到顶部/底部边界时不再重绘，并让历史状态提示只出现在依赖历史的页面（1/2/4），
-  第 3、5 页保留各自状态提示。
-- **v0.4a（已合并，PR #5，2026-12-23）：** 数据底座：`mtrtool daemon`（`watch` 别名）、定长二进制历史 + meta、JSONL 事件、按本地日期
-  保留清理、单实例/报告锁、`export` CSV、`report`、每日 24h 报告（默认本地 10:00，飞书投递 + 30 天归档）、systemd 系统服务示例，以及
-  `[storage]`/`[report]`/`[ui]` 配置项。
-- **已验证与待验证：** 测试使用 fake curl、注入时钟、fixtures 与工作区临时目录，不访问真实飞书/网络；真实 systemd 安装、7 天留存运行、
-  真实飞书投递、真实 GPU 硬件与真实长时间 7d 历史仍需维护者验证。详见 [docs/known-issues.md](docs/known-issues.md)。
+- **版本 0.5.1：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
+  服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警。
+- **已验证与待验证：** 测试使用 fake curl、注入时钟与 fixtures，不访问真实网络；真实 systemd 安装、7 天留存、真实飞书投递、
+  真实 GPU 硬件与长时间 7d 历史仍需维护者验证。详见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 依赖与快速开始
 - Ubuntu 24.04；构建工具 `gcc`（本机 13.3 验证）+ `make`；头文件/库 `libncurses-dev`、`libssl-dev`。
@@ -40,12 +32,10 @@ make test                  # 构建并运行单元/集成/PTY 测试（工具链
 写权限（一次性运行请改临时 `[storage] dir` 或设 `enabled=false`）。退出码与 `report.err.cancel_state` 说明见
 [docs/implementation.md](docs/implementation.md)。
 
-TUI 按键（v0.4b）：`1`–`5` 系统 / 网络与 GPU / 磁盘 / 磁盘 IO / 服务；`←/→` 切换时间范围 1h / 24h / 7d；`↑/↓` 选择/滚动；`l`
-实时中英切换；`p` 暂停/恢复（冻结显示与采样）；`r` 重置实时基线与实时环（历史继续显示，不修改历史存储文件）；`f` 立即刷新挂载使用
-（另有 5s 自动刷新）；`d` 在磁盘 IO 页切换聚合/每块物理盘；服务页 `t/c/m/i/o/n/P` 按 任务/%CPU/内存/输入/输出/名称/PID 排序（再按同键
-切换升/降序；`p` 仍为暂停）；`?` 打开可滚动帮助（`↑/↓`/`PgUp/PgDn`/`j/k` 滚动，`l` 在帮助内切换语言，其他键关闭；滚动到
-顶部/底部边界继续按键不再重绘）；`q` 退出并恢复终端/光标（SIGINT/SIGTERM 同样恢复）。启动时显示 ANSI Shadow logo 与版本行启动页
-（无提示文字），可按任意键或约 2 秒后进入主界面。
+TUI 按键：`1`–`5` 切页（系统 / 网络与 GPU / 磁盘 / 磁盘 IO / 服务）、`←/→` 切换 1h/24h/7d 范围、`↑/↓` 选择/滚动、`l` 中英切换、
+`p` 暂停、`r` 重置实时环、`f` 刷新挂载、`d` 磁盘 IO 聚合/单盘、`?` 可滚动帮助、`q` 退出；服务页排序键
+`t/c/m/i/o/n/P`（任务/%CPU/内存/输入/输出/名称/PID，同键切换升/降序；`p` 仍为暂停）。启动页仅显示 ANSI Shadow logo 与版本行，
+按任意键或约 2 秒后进入主界面。
 
 ## 配置
 - 用户路径 `~/.config/mtrtool/config.ini`（或 `--config <path>`）；systemd 服务实际使用 `/etc/mtrtool/config.ini`。优先级：
@@ -106,18 +96,17 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 `reports/report-YYYYMMDD-HHMM.txt`。`mtrtool report` 只打印报告、无副作用；`report --send` 归档并手动发送。投递状态由
 `report-state/YYYY-MM-DD` 按日期持久记录；状态机与人工恢复步骤见 [docs/implementation.md](docs/implementation.md)。
 
-## 历史存储（v0.4a）与 TUI 历史视图（v0.4b）
+## 历史存储与 TUI 历史视图
 - 根目录默认 `/var/lib/mtrtool`（必须绝对路径，`MTRTOOL_STORAGE_DIR` 可覆盖；目录 `0700`、文件 `0600`）；
   `[storage] enabled=false` 时关闭落盘，但 daemon 仍采集和告警。`daemon`/`watch` 持有单实例锁；`report --send` 使用
   `report.lock` 串行化。
 - 落盘内容：5s 原始样本写入 `history/*.bin`（默认保留 7 天）；JSONL 事件写入 `events/events-YYYYMMDD.log`，日报归档写入
   `reports/report-YYYYMMDD-HHMM.txt`（均默认保留 30 天）。daemon 启动时与之后每小时按本地日期清理
   （`(today - file_date) > retention_days` 删除）。
-- 仅落盘原始样本。TUI 通过既有 history API 按需聚合读取：1h→10s、24h→60s、7d→300s 桶（avg/min/max；空桶保留为空档，不填 0）；
-  启动/切换范围时加载所选窗口，图表页可见时每 5s 刷新该窗口，并用实时 1s 环形缓冲拼接最新尾段。`[ui] default_range` 决定初始窗口。
-- 若守护未运行、存储被禁用/不可读、或历史短于所选窗口，依赖历史的页面（1 系统 / 2 网络与 GPU / 4 磁盘 IO）给出本地化状态提示并
-  继续显示实时折线（不伪造数据；不可用值显示 `--`）；第 3 页磁盘与第 5 页服务为纯实时页面，始终保留各自提示（挂载提示、排序键
-  提示）；帮助浮层仍显示历史状态说明。GPU 历史未落盘（v0.4a 记录格式无 GPU 字段），GPU 图仅显示本次运行的实时数据。
+- 仅落盘原始样本。TUI 按需聚合读取：1h→10s、24h→60s、7d→300s 桶（avg/min/max；空桶保留为断档，不填 0），图表页可见时每 5s
+  刷新所选窗口，并用实时 1s 环形缓冲拼接最新尾段；`[ui] default_range` 决定初始窗口。
+- 守护未运行、存储被禁用/不可读或历史短于所选窗口时，依赖历史的页面（1 系统 / 2 网络与 GPU / 4 磁盘 IO）显示本地化提示并继续显示
+  实时折线（不伪造数据）；GPU 历史未落盘，GPU 图仅显示本次运行的实时数据。
 - 目录布局、二进制格式、事件、export/report 语义与安全规则见 [docs/implementation.md](docs/implementation.md)；设计文档见
   [docs/architecture-v0.4.md](docs/architecture-v0.4.md)。
 
@@ -146,16 +135,12 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 ## 已知限制
 - 维护者尚未真实验证：systemd 安装/启停与 journalctl、真实 7 天留存运行、真实飞书 webhook 投递、真实 GPU 硬件、真实 7d 历史数据量、
   真实主机时钟回退/跨午夜（测试使用注入时钟、fixtures、fake curl 与合成 PTY 历史文件）。
-- GPU 历史未落盘（v0.4a 落盘格式无 GPU 字段），GPU 图仅实时；daemon 停止期间不补采（设计如此）；TUI 每 5s 通过既有聚合 API
-  重读所选窗口（受原始保留期约束）。
-- v0.4a 合并时接受的已知审查限制（4 P1 + 16 P2 + 5 P3）仍记录在 [docs/known-issues.md](docs/known-issues.md)；v0.4b 未改动
-  daemon/存储/日报/export 状态机。
+- GPU 历史未落盘（仅实时）；daemon 停止期间不补采；v0.4a 合并时接受的已知审查限制（4 P1 + 16 P2 + 5 P3）记录在
+  [docs/known-issues.md](docs/known-issues.md)。
 
 ## 路线图与文档
-- **v0.4b（已实现，版本 0.5.0；TUI 小修 0.5.1）：** 五页 TUI 改版、ANSI Shadow 启动页/logo、经典黑白绿固定主题、坐标轴/单位/刻度、1h/24h/7d 历史与
-  实时拼接/断档、Services PID/全列升降序/详情、挂载 donut + `f` 刷新、帮助/按键更新。
-- **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、v0.2 采集器 +
-  三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI；详见 [CHANGELOG.md](CHANGELOG.md)。
+- **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、
+  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0/0.5.1）；详见 [CHANGELOG.md](CHANGELOG.md)。
 
 文档索引：[architecture.md](docs/architecture.md)（v0.2/v0.3，未改动）、[architecture-v0.4.md](docs/architecture-v0.4.md)
 （已确认 v0.4 设计原文）、[implementation.md](docs/implementation.md)（存储、daemon、日报状态机、export/report、TUI、环境变量与测试
