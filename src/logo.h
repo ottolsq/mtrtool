@@ -18,7 +18,6 @@ extern "C" {
 
 #define LOGO_ROWS 6
 #define LOGO_WIDTH 69
-#define LOGO_MAX_LINE 128
 
 #define LOGO_CELL_NONE 0
 #define LOGO_CELL_MAIN 1

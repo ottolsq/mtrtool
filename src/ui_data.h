@@ -47,6 +47,7 @@ typedef struct {
     int64_t loaded_wall;
     int storage_disabled;
     int read_error;
+    int disk_read_error; /* selected-disk history read failed (last load) */
     history_host_bucket_t *host;
     size_t host_count;
     size_t host_records;
@@ -75,6 +76,9 @@ int ui_history_load_disk(ui_history_t *h, const config_t *cfg,
 
 ui_hist_state_t ui_history_state(const ui_history_t *h, int64_t now_epoch);
 const char *ui_history_notice_key(const ui_history_t *h, int64_t now_epoch);
+/* Localized notice key when the currently loaded selected-disk history failed
+ * to read; NULL otherwise. Aggregate Disk IO keeps using the Host state. */
+const char *ui_history_disk_notice_key(const ui_history_t *h);
 
 /* Return number of host records in the loaded window (0 if none). */
 size_t ui_history_host_records(const ui_history_t *h);

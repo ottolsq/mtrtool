@@ -31,7 +31,6 @@
  * of negative or fabricated spikes.
  */
 
-#define COLLECTORS_MAX_DISKS METRICS_MAX_DISKS
 #define COLLECTORS_MAX_DISK_STATES 256
 #define COLLECTORS_INITIAL_SERVICE_STATES 64
 #define COLLECTORS_MAX_CGROUP_DEPTH 32
@@ -80,7 +79,6 @@ typedef struct {
 typedef struct {
     char display[128];
     char *path; /* full relative cgroup path (heap-owned), e.g. "system.slice/x.service" */
-    int seen;
     unsigned long long seen_gen;
     int has_identity;
     uint64_t path_hash;
@@ -2427,7 +2425,6 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                             ss->path = copy;
                         }
                     }
-                    ss->seen = 1;
                     ss->seen_gen = ctx->service_generation;
 
                     char fbuf[8192];
@@ -3186,98 +3183,4 @@ int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
                            char *errbuf, size_t errbuf_sz) {
     return collectors_ctx_collect_at(ctx, collectors_monotonic_now(), out,
                                      errbuf, errbuf_sz);
-}
-
-/* ---------------- legacy wrappers ---------------- */
-
-static collectors_ctx_t *legacy_default_ctx(void) {
-    static collectors_ctx_t *g_ctx = NULL;
-    if (!g_ctx) {
-        config_t cfg;
-        config_set_defaults(&cfg);
-        g_ctx = collectors_ctx_create(&cfg);
-    }
-    return g_ctx;
-}
-
-static int legacy_sample_metric(metrics_snapshot_t *out, char *errbuf,
-                                size_t errbuf_sz) {
-    clear_err(errbuf, errbuf_sz);
-    if (!out) return MTRTOOL_ERR_INVALID_ARG;
-    collectors_ctx_t *ctx = legacy_default_ctx();
-    if (!ctx) return MTRTOOL_ERR_NOMEM;
-    return collectors_ctx_collect(ctx, out, errbuf, errbuf_sz);
-}
-
-int collectors_cpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_memory_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_network_sample(const config_t *cfg, metrics_snapshot_t *out,
-                              char *errbuf, size_t errbuf_sz) {
-    if (!cfg) return MTRTOOL_ERR_INVALID_ARG;
-    static collectors_ctx_t *g_ctx = NULL;
-    static config_t g_cfg;
-    if (!g_ctx) {
-        g_ctx = collectors_ctx_create(cfg);
-        if (!g_ctx) return MTRTOOL_ERR_NOMEM;
-        g_cfg = *cfg;
-    } else if (strcmp(g_cfg.public_interfaces, cfg->public_interfaces) != 0 ||
-               strcmp(g_cfg.internal_interfaces, cfg->internal_interfaces) != 0 ||
-               g_cfg.interval_seconds != cfg->interval_seconds) {
-        collectors_ctx_destroy(g_ctx);
-        g_ctx = collectors_ctx_create(cfg);
-        if (!g_ctx) return MTRTOOL_ERR_NOMEM;
-        g_cfg = *cfg;
-    }
-    clear_err(errbuf, errbuf_sz);
-    if (!out) return MTRTOOL_ERR_INVALID_ARG;
-    return collectors_ctx_collect(g_ctx, out, errbuf, errbuf_sz);
-}
-
-int collectors_disk_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_disk_usage_sample(metrics_snapshot_t *out, char *errbuf,
-                                 size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_services_sample(metrics_snapshot_t *out, char *errbuf,
-                               size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_gpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_collect(const config_t *cfg, metrics_snapshot_t *out,
-                       char *errbuf, size_t errbuf_sz) {
-    if (!cfg || !out) return MTRTOOL_ERR_INVALID_ARG;
-    static collectors_ctx_t *g_ctx = NULL;
-    static config_t g_cfg;
-    int reinit = 0;
-    if (!g_ctx) {
-        reinit = 1;
-    } else if (g_cfg.interval_seconds != cfg->interval_seconds ||
-               g_cfg.disk_usage_seconds != cfg->disk_usage_seconds ||
-               g_cfg.services_seconds != cfg->services_seconds ||
-               strcmp(g_cfg.public_interfaces, cfg->public_interfaces) != 0 ||
-               strcmp(g_cfg.internal_interfaces, cfg->internal_interfaces) != 0) {
-        collectors_ctx_destroy(g_ctx);
-        g_ctx = NULL;
-        reinit = 1;
-    }
-    if (reinit) {
-        g_ctx = collectors_ctx_create(cfg);
-        if (!g_ctx) return MTRTOOL_ERR_NOMEM;
-        g_cfg = *cfg;
-    }
-    return collectors_ctx_collect(g_ctx, out, errbuf, errbuf_sz);
 }

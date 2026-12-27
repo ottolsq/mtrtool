@@ -182,21 +182,6 @@ void collectors_ctx_set_wall_clock(collectors_ctx_t *ctx, int injected,
 /* Current CLOCK_MONOTONIC time in seconds. */
 double collectors_monotonic_now(void);
 
-/*
- * Legacy single-sample entry points (v0.1 API kept for compatibility).
- * They use a process-wide default context and the real monotonic clock.
- */
-int collectors_cpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-int collectors_memory_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-int collectors_network_sample(const config_t *cfg, metrics_snapshot_t *out,
-                              char *errbuf, size_t errbuf_sz);
-int collectors_disk_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-int collectors_disk_usage_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-int collectors_services_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-int collectors_gpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz);
-int collectors_collect(const config_t *cfg, metrics_snapshot_t *out,
-                       char *errbuf, size_t errbuf_sz);
-
 #ifdef __cplusplus
 }
 #endif

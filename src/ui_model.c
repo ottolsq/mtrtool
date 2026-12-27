@@ -296,13 +296,15 @@ int ui_axis_build(int fixed, double fixed_max, double data_max,
         step = ui_nice_step(raw / (double)(max_ticks - 1));
         if (step <= 0.0 || !isfinite(step)) step = raw;
         double n = ceil(raw / step - 1e-12);
-        if (n < 1.0) n = 1.0;
+        if (!isfinite(n) || n < 1.0) n = 1.0;
         for (int guard = 0; guard < 8; guard++) {
             if (n <= (double)(max_ticks - 1) && n * step >= peak - 1e-12) {
                 break;
             }
             step = ui_nice_step(step * 1.25);
+            if (!isfinite(step) || step <= 0.0) step = raw;
             n = ceil(raw / step - 1e-12);
+            if (!isfinite(n)) n = 1.0;
             if (n > (double)(max_ticks - 1)) n = (double)(max_ticks - 1);
             if (n < 1.0) n = 1.0;
         }
@@ -313,6 +315,7 @@ int ui_axis_build(int fixed, double fixed_max, double data_max,
         top = 1.0;
         step = 1.0;
     }
+    if (!(step > 0.0) || !isfinite(step)) step = top;
     out->max = top;
     out->tick_count = 0;
     axis_add_tick(out, 0.0);
@@ -325,10 +328,14 @@ int ui_axis_build(int fixed, double fixed_max, double data_max,
         if (top > eps) axis_add_tick(out, top);
     } else {
         double n = round(top / step);
-        if (n < 1) n = 1;
-        for (int i = 1; i <= (int)n; i++) {
+        if (!isfinite(n) || n < 1.0) n = 1.0;
+        /* Bound before converting to int: extreme finite data can make
+         * top/step exceed INT_MAX or overflow to infinity. */
+        if (n > (double)UI_MAX_AXIS_TICKS) n = (double)UI_MAX_AXIS_TICKS;
+        int tick_n = (int)n;
+        for (int i = 1; i <= tick_n; i++) {
             double v = (double)i * step;
-            if (i == (int)n) v = top;
+            if (i == tick_n) v = top;
             axis_add_tick(out, v);
             if (out->tick_count >= UI_MAX_AXIS_TICKS) break;
         }
@@ -392,7 +399,14 @@ int ui_time_ticks_build(int range_idx, int64_t start, int64_t end,
         } else {
             long double span = (long double)end - (long double)start;
             long double frac = (long double)i / (long double)(count - 1);
-            ep = start + (int64_t)llround(span * frac);
+            long double pos = (long double)start + span * frac;
+            if (!isfinite(pos) || pos <= (long double)INT64_MIN) {
+                ep = INT64_MIN;
+            } else if (pos >= (long double)INT64_MAX) {
+                ep = INT64_MAX;
+            } else {
+                ep = (int64_t)llround(pos);
+            }
         }
         out[i].epoch = ep;
         ui_time_axis_label(range_idx, ep, out[i].label,

@@ -868,7 +868,25 @@ static int append_record(const char *storage_dir, const char *relname,
     } else {
         uint8_t hdr[STORAGE_HEADER_SIZE];
         storage_header_encode(magic, record_size, 0, hdr);
-        if (write_all_fd(fd, hdr, sizeof(hdr)) != 0) {
+        int hw = 0;
+        const char *short_hdr = getenv("MTRTOOL_TEST_HEADER_SHORT_WRITE");
+        if (short_hdr && short_hdr[0] != '\0' && short_hdr[0] != '0') {
+            /* Test-only fault injection: simulate a partial header write
+             * followed by ENOSPC/EIO. */
+            ssize_t partial = write(fd, hdr, 7);
+            (void)partial;
+            errno = ENOSPC;
+            hw = -1;
+        } else {
+            hw = write_all_fd(fd, hdr, sizeof(hdr));
+        }
+        if (hw != 0) {
+            /* The file was empty before this call; while still holding the
+             * lock, best-effort truncate back to zero so a later same-day
+             * retry can create a fresh header instead of seeing CORRUPT.
+             * Existing non-empty short files keep the CORRUPT rejection. */
+            int trc = ftruncate(fd, 0);
+            (void)trc;
             close(fd);
             return STORAGE_ERR_IO;
         }

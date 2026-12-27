@@ -2,7 +2,7 @@
 
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
 (`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign) and
-TUI polish (version 0.5.1).
+TUI polish and review fixes (version 0.5.2).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -31,6 +31,10 @@ Source modules (`src/`):
 - `report.c` — daily report generation, per-date state machine, archive/receipt/reconciliation, manual `report` CLI.
 - `ui.c/.h` — ncursesw five-page TUI (v0.4b).
 
+Build: `Makefile` compiles `src/*.c` into `build/obj` and `build/test_obj` with `-MMD -MP`; the
+generated `.d` files are included so changing a shared header recompiles every affected object.
+`make clean` removes `build/` and the `mtrtool` binary.
+
 CLI:
 
 ```text
@@ -43,7 +47,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.1`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.2`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -59,8 +63,9 @@ mtrtool test-feishu [--config <path>] [--lang zh|en]
 - A missing default config file falls back to built-in defaults (environment overrides still apply); an explicit
   `--config` path that is missing or invalid reports an error and exits non-zero.
 - Parser: `[section]`, `key = value`, whole-line and safe trailing `#`/`;` comments, whitespace trimming, matching
-  single/double quotes, line-numbered errors, warnings for unknown keys/sections and for a config file with a non-empty
-  webhook/secret readable by group/others (permissions are never changed automatically).
+  single/double quotes, line-numbered errors, warnings for unknown keys/sections and for a config file whose own fields
+  contain a non-empty webhook/secret readable by group/others (checked via `fstat` of the opened file; permissions are
+  never changed automatically; environment-only credentials are not blamed on the file).
 - `MTRTOOL_FEISHU_WEBHOOK`, `MTRTOOL_FEISHU_SECRET`, and `MTRTOOL_STORAGE_DIR` (non-empty values) override config
   values with the same validation and apply even when the default config file is absent.
 
@@ -85,7 +90,7 @@ Defaults and validation:
 | `[report] daily_time` | `10:00` | strict local `HH:MM` 00:00–23:59 |
 | `[ui] default_range` | `1h` | `1h`/`24h`/`7d`; selects the TUI's initial history window |
 | `[alerts] enabled` | `false` | boolean |
-| `[alerts.feishu] webhook` | empty | http/https URL; validated when used |
+| `[alerts.feishu] webhook` | empty | `https://` URL only; validated when used |
 | `[alerts.feishu] secret` | empty | optional HMAC secret |
 | `[alerts.feishu] timeout_seconds` | `5` | positive integer |
 
@@ -117,7 +122,9 @@ Production overrides (non-empty values only):
 
 Test/compatibility only — **never set these in production**:
 
-- `MTRTOOL_CURL_PATH` — alternate curl executable (default `/usr/bin/curl`; tests point to a fake script).
+- `MTRTOOL_CURL_PATH` — alternate curl executable (default `/usr/bin/curl`; tests point to a fake script). While set,
+  the curl child also receives the test-only `FAKE_CURL_*` / `FAKE_OUT_FILE` / `FAKE_ERR_FILE` behavior switches; the
+  production child environment is limited to `PATH`, proxy variables and CA bundle variables.
 - Clock/scheduling injection: `MTRTOOL_TEST_NOW_EPOCH` (wall-clock base advancing with the monotonic clock for
   daemon/export/report), `MTRTOOL_TEST_REPORT_PREP_DELAY_MS` (slow async report preparation),
   `MTRTOOL_TEST_STATE_LOAD_DELAY_MS`, `MTRTOOL_TEST_STATE_LOAD_BARRIER`, `MTRTOOL_TEST_RECEIPT_DELAY_MS`,
@@ -126,7 +133,7 @@ Test/compatibility only — **never set these in production**:
   `MTRTOOL_TEST_APPEND_DIR_BARRIER`, `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`,
   `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`, `MTRTOOL_TEST_FINALIZE_BARRIER`, `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`,
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
-  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`.
+  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`.
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
@@ -177,18 +184,19 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (version 0.5.1):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (version 0.5.2):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
   green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.1` mark; help/about shows only `mtrtool 0.5.1`
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.2` mark; help/about shows only `mtrtool 0.5.2`
   (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
   buffers and repaints.
 - **Pages and keys:** `1` System (CPU %, memory used + %, swap used + %), `2` Network & GPU (public/internal TX, GPU util/memory/temp
   live charts or localized "No GPU detected" notice with explanation), `3` Disks (one Braille donut per mount + legend with mount, used/
-  total, %, device; >90% red, >85% yellow, stale `-- [陈旧]`; scrollable; 5 s auto + `f` async refresh), `4` Disk IO (read/write KB/s,
+  total, %, device; >90% red, >85% yellow, stale `-- [陈旧]`; scrollable; `[sampling] disk_usage_seconds` auto + `f` async refresh;
+  the status bar shows the configured period), `4` Disk IO (read/write KB/s,
   await ms, svctm ms, busy % for aggregate by default; `d` cycles aggregate/each physical disk; info panel with current selection,
   disk list and switch hint), `5` Services (PID, Service,
   Tasks, %CPU, Memory, Input/s, Output/s; `↑/↓` selects/scrolls; selected detail shows full name and cgroup path from
@@ -209,6 +217,9 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   warn/crit thresholds, lower bound 0. X-axis shows evenly spaced local time labels (1h/24h `HH:MM`, 7d `MM-DD`) under the plot. Each
   chart title shows the current value (semantic warn/crit colour) and optional `W.../C...` threshold annotation; the summary row shows
   min/max/avg; dashed neutral threshold lines are drawn at their exact scaled positions and only breaching data cells use yellow/red.
+  Help text and the mounts status bar reference configuration keys (`disk_usage_seconds`, `raw_interval_seconds`) instead of
+  hard-coded 5 s values. Axis/time tick calculations guard finite/range bounds before float-to-int conversions, so extreme
+  finite values cannot trigger undefined conversions or runaway tick counts.
   `charts.c` adds `braille_chart_render_scaled` (explicit Y range, gaps, threshold lines/flags) and `braille_donut_render` (thick used
   arc + thin free outer band).
 - **History loading and merging:** `ui_data.c` loads host history via `history_aggregate_host` for 1h/24h/7d (10/60/300 s buckets);
@@ -217,7 +228,9 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   NaN gap markers for live gaps >3× interval and transition gaps >1.5×bucket+live interval. The selected window reloads on startup, range
   change and every 5 s while a chart page is visible (not every second; paused reload is skipped), so 7d files are not rescanned at 1 Hz.
   States: storage disabled, unreadable, no history/daemon not running, insufficient history (<range), stale history; each maps to a
-  localized notice while live charts keep working. The notice is shown in status line 1 only on history-backed pages
+  localized notice while live charts keep working. Disk IO also tracks the selected disk's own read result (`disk_read_error`): a
+  readable Host with an unreadable selected-disk file shows a disk-specific notice instead of silently degrading, clears on switching
+  to aggregate/another disk and recovers on retry; aggregate mode keeps using the Host state. The notice is shown in status line 1 only on history-backed pages
   (`page_uses_history_notice`: 1 System, 2 Network & GPU, 4 Disk IO); pages 3 Disks and 5 Services are real-time only and keep their
   own hints (mounts hint, `sort.keys`) while the help overlay still shows the history notice. Transient `status_msg` messages
   (p/f/r) keep priority over the notice. GPU charts are live-only because the v0.4a record format has no GPU fields.
@@ -250,24 +263,30 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   writes `alert_sent`; failure logs a short redacted stderr line and writes `alert_send_failed` (never the full
   webhook/secret). Missing/invalid webhook is not a startup precondition: it warns and records send failures.
 - Feishu payload/signing (`src/feishu.c/.h`): `feishu_sign` computes
-  `Base64(HMAC-SHA256(key=secret, msg=timestamp + "\n" + secret))` via libcrypto EVP (NUL-terminated; errors on
-  empty/NULL args or undersized buffer). Payload is
+  `Base64(HMAC-SHA256(key=timestamp + "\n" + secret, msg=""))` via libcrypto EVP (Feishu custom-bot protocol;
+  NUL-terminated; errors on empty/NULL args or undersized buffer). Timestamps are Unix seconds (Feishu requires
+  within 3600 s). Payload is
   `{"msg_type":"text","content":{"text":"<escaped>"}}` with JSON escaping (`\u00XX` for control chars), UTF-8 preserved,
   hostname, localized rule name/level, event/note, value, threshold, duration, readable time and epoch timestamp. With
   a secret, top-level `timestamp` (Unix seconds) and `sign` are added; without a secret neither appears. Helper builders
   cover explicit timestamps and the localized test payload.
-- Webhook validation accepts only `http`/`https`, no whitespace/control chars, and an authority with hostname, dotted
+- Webhook validation accepts only `https://` (plain `http://` is rejected with a localized error), no whitespace/control chars, and an authority with hostname, dotted
   IPv4 or bracketed IPv6 literal plus optional port 1–65535 (rejects empty host, invalid labels/chars, userinfo `@`,
   bad IPv6/brackets/ports) with localized errors in daemon alerts, `report --send`, and `test-feishu`. Delivery
-  `fork`/`exec`s curl (`/usr/bin/curl`, test override `MTRTOOL_CURL_PATH`) with
-  `--silent --show-error --max-time <timeout> -X POST -H 'Content-Type: application/json' --data-binary @- <webhook>`
-  and JSON on stdin. stdout (response
-  body) and stderr (diagnostics) use separate nonblocking pipes, drained boundedly on every poll and after exit; success
-  uses stdout only while stderr is only for redacted failure diagnostics. Child fds/signals are reset before exec.
+  `fork`/`execve`s curl (`/usr/bin/curl`, test override `MTRTOOL_CURL_PATH`) with `-q` first (ignore `~/.curlrc`),
+  `--silent --show-error --globoff --proto =https --proto-redir =https --max-redirs 0 --max-time <timeout> -X POST
+  -H 'Content-Type: application/json' -K - --data-binary @/dev/fd/3 -w '\n%{http_code}'`. The webhook is passed only
+  in a curl config on stdin (`url = "..."`, quotes/backslashes escaped), the JSON payload through a dedicated
+  inherited pipe fd, and the child receives a minimal allow-listed environment (`PATH`, proxy and CA variables, plus
+  test-only fake-curl switches while `MTRTOOL_CURL_PATH` is set); credentials and `HOME` are never inherited. stdout
+  (response body + status suffix) and stderr (diagnostics) use separate nonblocking pipes, drained boundedly on
+  every poll and after exit; success uses stdout only while stderr is only for redacted failure diagnostics. Child
+  fds/signals are reset before exec; default TLS certificate/hostname verification is kept (no `-k`).
 - Success requires curl exit 0 **and** a complete valid UTF-8 JSON object on stdout whose **top-level** `code` or
-  `StatusCode` member is numeric `0`. Rejected: strings (`"0"`), nested values (`{"data":{"code":0}}`), malformed JSON,
+  `StatusCode` member is numeric `0`, **plus HTTP status 2xx**. Rejected: strings (`"0"`), nested values (`{"data":{"code":0}}`), malformed JSON,
   invalid UTF-8/unpaired `\u` surrogates, trailing garbage, empty stdout (even if stderr has JSON), stdout larger than
-  the 4095-byte capture cap (truncated), and stdout containing an embedded NUL. Timeout sends `SIGKILL` after
+  the 4095-byte capture cap (truncated), stdout containing an embedded NUL, missing/malformed HTTP status, and any
+  non-2xx status with a success-shaped body. Timeout sends `SIGKILL` after
   `timeout_seconds + 0.5 s` grace and reaps boundedly. Failure diagnostics use bounded snippets scrubbed of the full
   webhook/secret (`[redacted]`); full webhooks are never printed. `feishu_send_test` is synchronous: localized success
   on stdout/0, or localized redacted error (`error.runtime`) and exit 1.
@@ -325,8 +344,10 @@ created on demand with mode `0700`, files with `0600`:
 - Files roll over by **local date** (`YYYYMMDD` from the record epoch via `localtime_r`). Writes use `O_APPEND`/
   `O_CREAT`, write the header first for a new date file, write each record with one `write()` (no per-record fsync; OS
   page cache). Before appending, the writer takes `flock(LOCK_EX)` on the history file, validates the header, and
-  `ftruncate()`s a partial trailing record back to the last complete boundary (a file shorter than its header is
-  corrupt and never overwritten). Event appends and report archive writes call `fsync()`. Reads ignore a trailing
+  `ftruncate()`s a partial trailing record back to the last complete boundary. If a new (previously 0-byte) file's
+  header write fails partially (short write/ENOSPC), the writer keeps the lock and best-effort truncates the file back
+  to 0 so a later same-day retry can succeed; a pre-existing non-empty file shorter than its header stays corrupt and
+  is never overwritten. Event appends and report archive writes call `fsync()`. Reads ignore a trailing
   incomplete record and skip files with wrong magic/version/record_size (counted as corrupt/skipped); missing files mean
   no data. Out-of-order epochs (wall-clock rollback) append to their own local-date file and never overwrite bytes; reads
   filter/aggregate by epoch.

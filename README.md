@@ -7,7 +7,7 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 `/proc`, `/sys`, cgroup v2 and filesystem stats, and never kills processes or changes services.
 
 ## Current status
-- **Version 0.5.1:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
+- **Version 0.5.2:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
   merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts.
 - **Validated vs pending:** tests use fake curl, injected clocks and fixtures with no real network calls; real systemd install, 7-day retention,
   real Feishu delivery, real GPU hardware and long-running 7d history still need maintainer verification. See [docs/known-issues.md](docs/known-issues.md).
@@ -29,7 +29,7 @@ make test                  # build + run unit/integration/PTY tests (ASan+UBSan 
 ```
 
 Notes: `make test` runs from the repo root (fixtures `tests/fixtures/`, temp `build/test_tmp/`) and also builds `mtrtool`; `--help`/`--version`
-(`mtrtool 0.5.1`) need no TTY. Default `storage.dir=/var/lib/mtrtool` needs write access (use a temp `[storage] dir` or `enabled=false` for one-off
+(`mtrtool 0.5.2`) need no TTY. Default `storage.dir=/var/lib/mtrtool` needs write access (use a temp `[storage] dir` or `enabled=false` for one-off
 runs). Exit codes and `report.err.cancel_state`: see [docs/implementation.md](docs/implementation.md).
 
 TUI keys: `1`–`5` pages (System / Network & GPU / Disks / Disk IO / Services), `←/→` range 1h/24h/7d, `↑/↓` select/scroll, `l` language,
@@ -87,9 +87,11 @@ lines; the daemon evaluates enabled rules):
 Levels are OK / WARN / CRIT. A breach sustained for `for_seconds` enters FIRING (WARN/CRIT); CRIT escalation bypasses cooldown; recovery hysteresis is
 `value <= warn` (CRIT→WARN at `<= crit`); same-level repeats obey `cooldown_seconds`; disabled rules and non-finite values never fire or recover.
 
-Delivery uses one in-flight `fork`/`exec` of `/usr/bin/curl` (no libcurl). JSON `msg_type: "text"` payloads; optional signing is
-`Base64(HMAC-SHA256(secret, timestamp + "\n" + secret))` with top-level `timestamp`/`sign`. Success = curl exit 0 plus a complete UTF-8 JSON object on stdout
-with top-level numeric `code: 0` or `StatusCode: 0`; failures log short redacted reasons, never the full webhook/secret.
+Delivery requires `https://` and uses one in-flight `fork`/`execve` of `/usr/bin/curl` (no libcurl) with `-q` first, `--proto =https`,
+`--proto-redir =https`, `--max-redirs 0`; the URL is passed via curl config on stdin (`-K -`), payload via an inherited fd, and curl gets a
+minimal env (PATH/proxy/CA only). JSON `msg_type: "text"` payloads; optional signing is
+`Base64(HMAC-SHA256(key=timestamp + "\n" + secret, msg=""))` with top-level `timestamp`/`sign`. Success = curl exit 0, HTTP 2xx and a complete
+UTF-8 JSON object on stdout with top-level numeric `code: 0` or `StatusCode: 0`; failures log short redacted reasons, never the full webhook/secret.
 
 The daemon sends a daily 24 h text report at `daily_time` (10:00 local default, once per date, catch-up later same day), archived to
 `reports/report-YYYYMMDD-HHMM.txt` before sending. `mtrtool report` prints it with no side effects; `report --send` archives and sends it. Delivery uses
@@ -136,7 +138,7 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 
 ## Roadmap and documentation
 - **Next:** event-log enhancements, Docker container-name mapping, nftables/cloud-monitoring bandwidth definitions, multi-host support, Web UI (separate
-  design). Past releases: v0.1 skeleton, v0.2 collectors + 3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0/0.5.1);
+  design). Past releases: v0.1 skeleton, v0.2 collectors + 3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0/0.5.1/0.5.2);
   see [CHANGELOG.md](CHANGELOG.md).
 
 Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (approved v0.4 design, verbatim),

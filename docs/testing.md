@@ -23,6 +23,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 - The Makefile probes whether the toolchain supports `-fsanitize=address,undefined`; when supported, the test binary
   is built with ASan + UBSan and the full suite should pass with no sanitizer reports. When unsupported, it falls back
   to a plain build.
+- Both object trees use `-MMD -MP` and include generated `.d` files; changing a header is verified with
+  `make -n SANITIZE=0 -W src/metrics.h all` (affected objects recompile instead of reporting nothing to be done).
 - Test fixtures come from `tests/fixtures/`; temporary test data lives under `build/test_tmp/mtrtool_XXXXXX` inside the
   workspace. The suite prints a summary (`Total: N tests, N checks, N failures` / `RESULT: PASS|FAIL`) and exits
   non-zero on any failure.
@@ -38,7 +40,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 Never set these in production. The full list with implementation notes is in
 [`implementation.md`](implementation.md) §2.
 
-- `MTRTOOL_CURL_PATH` — override `/usr/bin/curl` with a fake script (tests/compatibility).
+- `MTRTOOL_CURL_PATH` — override `/usr/bin/curl` with a fake script (tests/compatibility); while set, the curl child
+  also receives `FAKE_CURL_*` / `FAKE_OUT_FILE` / `FAKE_ERR_FILE` behavior switches.
 - `MTRTOOL_TEST_NOW_EPOCH` — deterministic wall-clock base (advancing with the monotonic clock) for daily report,
   export, and report timing; `MTRTOOL_TEST_REPORT_PREP_DELAY_MS` — delay async report preparation.
 - Scheduling/barrier hooks: `MTRTOOL_TEST_STATE_LOAD_DELAY_MS`, `MTRTOOL_TEST_STATE_LOAD_BARRIER`,
@@ -47,7 +50,7 @@ Never set these in production. The full list with implementation notes is in
 - Fault hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`, `MTRTOOL_TEST_APPEND_DIR_BARRIER`,
   `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`, `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`,
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
-  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`.
+  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`.
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
@@ -62,7 +65,8 @@ does not replace the individual assertions.
 ### v0.1/v0.2 foundations and collectors
 
 - Configuration: defaults, full file, comments/quotes, errors, unknown keys/sections, environment overrides,
-  `config.example.ini` matching defaults, localized validation details with `path:line`.
+  `config.example.ini` matching defaults, localized validation details with `path:line`, and permission-warning
+  attribution (env-only credentials vs loose file credentials via `fstat`).
 - i18n zh/en keys, runtime `--lang` override, UTF-8 display width/truncation, formatting helpers, GPU memory
   formatting, locale helpers, Braille canvas/charts (empty, single-point, flat, NaN, timed axes, gaps, threshold splits,
   same-cell reference-line classification).
@@ -88,11 +92,15 @@ does not replace the individual assertions.
   exact `for_seconds` boundary, WARN/CRIT firing, hysteresis recovery (`<= warn`), escalation bypassing cooldown,
   same-level cooldown and re-notification, CRIT→WARN downgrade, CRIT recovery, duration/threshold/rule_index fields,
   zero-timestamp boundary, and input validation.
-- Feishu: `feishu_sign` known vectors and argument/buffer errors; payload JSON escaping and UTF-8; per-`cfg->language`
+- Feishu: `feishu_sign` Feishu custom-bot known vector (`fiWS2+...` for `1700000000`/`secret`, key = timestamp+"\n"+secret,
+  empty message) and argument/buffer errors; payload JSON escaping and UTF-8; per-`cfg->language`
   zh/en text independent of global i18n; signed vs unsigned top-level `timestamp`/`sign`; webhook URL host/port/scheme
   validation and rejection cases; redaction never logging the full webhook/secret.
-- Fake curl (`MTRTOOL_CURL_PATH`): verifies args/headers/URL/stdin JSON; success requires numeric top-level `code: 0`
-  or `StatusCode: 0`; rejects nonzero exit, non-JSON, empty response, string/nested values, malformed JSON/trailing
+- Fake curl (`MTRTOOL_CURL_PATH`): verifies `-q` first, `--globoff`, `--proto =https`, `--proto-redir =https`,
+  `--max-redirs 0`, payload `@/dev/fd/3`, URL only in curl config on stdin (never argv) and a minimal child env
+  (PATH/proxy/CA; no credentials/HOME); HTTPS-only validation/rejection; HTTP 2xx required (HTTP 500/302 with a
+  success-shaped body and missing status fail) across alert/test-feishu/daily-report entry points; success requires
+  numeric top-level `code: 0` or `StatusCode: 0`; rejects nonzero exit, non-JSON, empty response, string/nested values, malformed JSON/trailing
   garbage/invalid UTF-8, stderr-only JSON, output exceeding the 4095-byte capture cap, and embedded NUL; checks
   separate stdout/stderr bounded draining without deadlock; async busy/cancel/SIGKILL timeout and pid liveness; redacted
   failure snippets.
@@ -107,7 +115,8 @@ does not replace the individual assertions.
   fallback, localized zh/en validation details with `path:line`).
 - Storage codec/files: record encode/decode sizes, little-endian layout, NaN, header magic/version/size; append/range
   reads, cross-date rollover, corrupt skip, truncated-tail ignore, interrupted-tail repair (truncate then append and
-  decode), meta TSV escaping/dedup, event JSONL, state validation, lock behavior, out-of-order forensic appends,
+  decode), first-header short-write rollback (`MTRTOOL_TEST_HEADER_SHORT_WRITE`) with retry and pre-existing
+  short-header CORRUPT rejection, meta TSV escaping/dedup, event JSONL, state validation, lock behavior, out-of-order forensic appends,
   invalid-UTF-8 event sanitization and partial-tail repair.
 - Safety and retention: symlink subdir rejection in ensure/read/list/cleanup with external files untouched and meta
   preserved on incomplete history scan; strict retention filename matching (old valid disk deleted, unrelated/invalid
@@ -165,12 +174,13 @@ notes/PR history for every individual case):
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.1` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.2` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
   headroom, auto await including thresholds, empty-data axis; unit formatting (%/MB/Mbps/KB/s/ms/°C); local HH:MM and 7d MM-DD
-  time labels and evenly spaced ticks; UTF-8/CJK-safe ellipsis truncation; donut classes (>90% red, >85% yellow, stale,
+  time labels and evenly spaced ticks; extreme finite axis/time-tick inputs (no UB or runaway tick counts); help text
+  references `disk_usage_seconds`/`raw_interval_seconds` instead of 5 s literals; UTF-8/CJK-safe ellipsis truncation; donut classes (>90% red, >85% yellow, stale,
   unknown); Braille donut 0/50/100/NaN distinctness and density; scaled chart renderer explicit Y range, breach flags, threshold
   lines with no data, invalid Y range; Services sort key mapping/toggles; new i18n keys in zh/en.
 - Collector PID/refresh (`collectors_service_pid_and_refresh`): cgroup.procs first/min PID selection, malformed/zero/negative
@@ -179,7 +189,8 @@ notes/PR history for every individual case):
 - History/UI data (`ui_history_data`): seeded storage fixture verifies 1h/24h/7d bucket counts (361/1441/2017) and widths (10/60/
   300 s), record counts, avg/min/max per bucket, empty buckets as NaN gaps; OK/insufficient/stale/disabled/none/missing-dir
   states and localized notice keys; history+live merge with explicit NaN gap markers, non-decreasing timestamps, in-window
-  min/max/avg; live-only gap insertion; per-disk history load (single selected disk), missing-disk no fabrication;
+  min/max/avg; live-only gap insertion; per-disk history load (single selected disk), missing-disk no fabrication,
+  readable Host + unreadable selected disk -> disk notice, clear on switch/aggregate and recovery on retry;
   `default_range` mapping.
 - Services column sorting unit coverage (extended `metrics_sort_services`): all seven columns (`PID`, `Name`, `Tasks`,
   `%CPU`, `Memory`, `Input`, `Output`) ascending and descending, missing `PID == 0` / non-finite values last in both
@@ -187,13 +198,14 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `./mtrtool` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.1` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.2` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
   disk IO labels/info panel (no redundant color legend line) and `d` aggregate/disk cycling; page 5 headers, empty
   state, all sort keys `t/c/m/i/o/n/P` with asc/desc arrows, PID rows, long name `…` truncation and full selected name/cgroup
-  path detail, up/down selection; range `←/→` 1h/24h/7d and 7d default_range + 7d date X labels; live `l` zh/en switching;
+  path detail, up/down selection; non-default `disk_usage_seconds=10` shows `Refresh: 10s` (and no `Refresh: 5s`),
+  Disk IO selected-disk history read failure shows the disk notice and clears on aggregate/retry; range `←/→` 1h/24h/7d and 7d default_range + 7d date X labels; live `l` zh/en switching;
   help overlay logo/scroll/`l` language toggle/close; paused help boundary keys (top ↑/k, bottom ↓/j/PgDn) produce no PTY output
   while middle scroll/PgDn, `l`, and `?` close still work; history notice placement (none/insufficient/stale) appears on pages 1/2/4
   and is suppressed on pages 3/5 so mounts hint and `t 任务 c CPU ...` sort keys stay visible; pause freezes display clock and resume advances it; `r` message and

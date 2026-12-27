@@ -4,6 +4,29 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.2 — 2026-12-27
+
+Security hardening and review fixes for Feishu delivery, build dependencies, storage and TUI.
+中文简述：飞书签名/投递加固、构建头文件依赖、历史文件短写回滚、Disk IO 单盘状态与 TUI 文案/边界修复、死代码清理。
+
+- Fixed Feishu custom-bot signing to `Base64(HMAC-SHA256(key=timestamp + "\n" + secret, msg=""))` with an independent
+  known vector (`1700000000`/`secret` -> `fiWS2+gh28DOydAv7hzONH/mDn9+b1Y4Y5ivXWXy8vA=`), and updated payload/fake-curl tests.
+- Feishu now accepts only `https://` (localized reject for `http://`); curl runs with `-q` first, `--globoff`,
+  `--proto =https`, `--proto-redir =https`, `--max-redirs 0`, `-K -` config on stdin (URL never in argv), payload on a
+  dedicated fd, a minimal allow-listed environment, and delivery requires HTTP 2xx plus the existing business JSON
+  success fields. Added fake-curl coverage for argv/env/config, HTTP 500/302/missing status, and all three send paths.
+- Config permission warnings now use `fstat` of the opened file and only warn when the file's own fields carry
+  credentials (env-only credentials + no-credential config no longer warn).
+- Makefile compiles both object trees with `-MMD -MP` and includes `.d` files so header edits recompile affected objects.
+- Storage rolls back a new history file's partial header write (short-write/ENOSPC injection) to 0 while locked so the
+  same-day retry succeeds; pre-existing short non-empty files remain `STORAGE_ERR_CORRUPT`.
+- Disk IO records selected-disk history read failures separately from Host state (localized notice, clears on
+  switch/aggregate/retry); TUI mount refresh/help text follows `disk_usage_seconds`/`raw_interval_seconds`; UI tick
+  calculations guard extreme finite inputs against float-to-int UB.
+- Removed dead v0.1 collector wrappers, `report_async_retry_state`/redundant report fields, unused service/UI/storage
+  fields and macros, and unused i18n entries; bumped version to 0.5.2 and updated READMEs, implementation/testing docs
+  and tests.
+
 ## v0.5.1 — 2026-12-27
 
 TUI polish for v0.4b (no daemon/storage/report/export behavior changes).

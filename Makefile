@@ -1,5 +1,6 @@
 CC ?= gcc
 CFLAGS = -std=c11 -Os -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc -ffunction-sections -fdata-sections
+DEPFLAGS = -MMD -MP
 LDFLAGS = -Wl,--gc-sections
 LDLIBS = -lncursesw -lcrypto -lm
 
@@ -26,7 +27,7 @@ mtrtool: $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS) -Wl,-s $(LDLIBS)
 
 build/obj/%.o: src/%.c | build/obj
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 build/obj:
 	mkdir -p $@
@@ -35,10 +36,10 @@ $(TEST_BIN): $(TEST_OBJS)
 	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) $(TEST_OBJS) -o $@ $(LDFLAGS) $(LDLIBS)
 
 build/test_obj/%.o: src/%.c | build/test_obj
-	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 build/test_obj/test_unit.o: tests/test_unit.c | build/test_obj
-	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(TEST_SAN_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 build/test_obj:
 	mkdir -p $@
@@ -48,3 +49,5 @@ test: $(TEST_BIN) mtrtool
 
 clean:
 	rm -rf build mtrtool
+
+-include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)

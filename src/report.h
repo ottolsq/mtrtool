@@ -118,7 +118,6 @@ typedef struct {
  */
 typedef struct {
     int in_flight;
-    int state_retry;
     int lock_held;       /* report.lock is held (main-held fd or legacy holder) */
     int lock_fd;         /* main process-owned report.lock fd (SCM_RIGHTS) */
     int lock_sock;       /* parent end of prep-worker lock-fd transfer socket */
@@ -129,10 +128,6 @@ typedef struct {
     int attempt_num;
     int64_t attempt_ts;
     uint64_t attempt_token;
-    int prev_attempt;
-    int64_t prev_started_ts;
-    int64_t prev_updated_ts;
-    storage_lock_t lock;
     storage_state_t state;
     int state_dirty;
     uint64_t state_generation;
@@ -148,7 +143,6 @@ typedef struct {
     int64_t now_epoch;
     char today_date[16];
     char archive_path[STORAGE_PATH_MAX];
-    int64_t last_state_error_epoch;
     int phase;            /* internal async preparation/send/finalize phase */
     void *prep;           /* internal report preparation child state */
     void *finalize;       /* internal async finalize-persistence child */
@@ -174,17 +168,10 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
 /* Advance an in-flight async report send without blocking. Returns 1 when
  * the attempt completed during this call (res filled), 0 while still in
  * flight. On delivered-success + state-save failure res.state_save_failed is
- * set and ctx->state_retry remains active for report_async_retry_state(). */
+ * set and ctx->state_dirty remains set for the background state saver. */
 int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                       int64_t now_epoch, report_async_t *ctx,
                       report_attempt_result_t *res);
-
-/* Retry persisting state after a delivered report whose state save failed
- * (never resends the report). Returns 1 when state was saved (res->sent=1,
- * archive path filled), 0 while still failing. */
-int report_async_retry_state(const config_t *cfg, i18n_lang_t lang,
-                             int64_t now_epoch, report_async_t *ctx,
-                             report_attempt_result_t *res);
 
 /* Cancel (SIGKILL/reap) any in-flight report send and release the report
  * lock. Durable delivery/failure state is persisted (waiting for the async
