@@ -65,6 +65,23 @@ extern "C" {
 #define STORAGE_SERVICE_NAME_MAX 128
 #define STORAGE_DATE_LEN 9
 
+/*
+ * Resource limits for line-oriented text inputs (meta TSV, event JSONL, state
+ * key=value). A physical line longer than the limit is rejected/skipped as a
+ * whole (never silently truncated into a valid-looking prefix); it is not
+ * parsed and does not grow allocations without bound beyond the getline read.
+ */
+#define STORAGE_LINE_MAX 32768
+#define STORAGE_STATE_LINE_MAX 16384
+
+/*
+ * Bounded wait for history/event writer flock() acquisition (milliseconds).
+ * On timeout or signal interruption the append is skipped and returns
+ * STORAGE_ERR_LOCKED without modifying the existing file, so sampling and
+ * shutdown are never blocked by an externally held lock.
+ */
+#define STORAGE_APPEND_LOCK_WAIT_MS 200
+
 #define STORAGE_HOST_RECORD_SIZE 144
 #define STORAGE_DISK_RECORD_SIZE 48
 #define STORAGE_MOUNT_RECORD_SIZE 44

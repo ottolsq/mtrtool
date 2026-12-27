@@ -9,12 +9,24 @@
 #     /etc/mtrtool/feishu.env (root:root 0600). systemd reads EnvironmentFile
 #     as root before dropping privileges, so User=ubuntu does not need access.
 #   - StateDirectory=mtrtool creates /var/lib/mtrtool owned by User/Group.
+#   - Hardening: ProtectSystem=strict makes the filesystem read-only except
+#     /var/lib/mtrtool (StateDirectory plus explicit ReadWritePaths);
+#     PrivateDevices is intentionally NOT enabled because NVIDIA GPU counters
+#     read /dev/nvidia* and /sys/class/drm is left exposed. ProtectHome=true
+#     is safe (the daemon only reads /proc, /sys, /etc/mtrtool and the storage
+#     root; nvidia-smi/mount helper do not need home).
+#   - KillMode=mixed: systemctl stop sends SIGTERM only to the main daemon
+#     (children are parent-death armed and the daemon shut-down budget
+#     finishes report/event persistence); forced stop/restart escalates to a
+#     cgroup-wide SIGKILL cleanup. See docs/known-issues.md and
+#     docs/implementation.md.
 #   - Install commands (run by the maintainer, not by the agent):
 #       sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
 #       sudo install -d -o root -g ubuntu -m 0750 /etc/mtrtool
 #       sudo install -o root -g ubuntu -m 0640 config.ini /etc/mtrtool/config.ini
 #       sudo install -m 0644 systemd/mtrtool.service /etc/systemd/system/mtrtool.service
 #       sudo systemctl daemon-reload
+#       (reinstall after unit changes: repeat the install + daemon-reload)
 #       sudo systemctl enable --now mtrtool.service
 #     Logs: journalctl -u mtrtool.service -f
 [Unit]
@@ -28,14 +40,34 @@ Group=ubuntu
 ExecStart=/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini
 Restart=always
 RestartSec=5
-# systemctl stop must signal only the main daemon: the daemon supervises its
-# short-lived report/curl/probe children so report.lock and delivery-proof/
-# failure-state persistence stay controllable until shutdown releases them.
-KillMode=process
+# Normal stop sends SIGTERM only to the main daemon so it can finish its
+# bounded shutdown/report persistence; forced stop also signals the whole
+# cgroup. Child probes/curl are additionally armed with PR_SET_PDEATHSIG.
+KillMode=mixed
 StateDirectory=mtrtool
+StateDirectoryMode=0700
+UMask=0077
 Nice=10
 MemoryMax=64M
 EnvironmentFile=-/etc/mtrtool/feishu.env
+# Sandboxing (state lives only under /var/lib/mtrtool; no setuid/caps/raw
+# devices, no home access, no module/kernel-tunable/cgroup writes).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mtrtool
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=no
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

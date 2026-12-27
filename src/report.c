@@ -158,8 +158,13 @@ static void fmt_uptime(double seconds, char *out, size_t outsz) {
 }
 
 static double read_uptime_seconds(void) {
-    FILE *fp = fopen("/proc/uptime", "rb");
-    if (!fp) return NAN;
+    int fd = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NAN;
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        close(fd);
+        return NAN;
+    }
     char buf[128];
     double up = NAN;
     if (fgets(buf, sizeof(buf), fp) != NULL) {
@@ -174,9 +179,14 @@ static double read_uptime_seconds(void) {
 static void hostname_str(char *out, size_t outsz) {
     if (!out || outsz == 0) return;
     char tmp[256];
+    char clean[256 * 3 + 1];
     if (gethostname(tmp, sizeof(tmp) - 1) == 0) {
         tmp[sizeof(tmp) - 1] = '\0';
-        snprintf(out, outsz, "%s", tmp);
+        util_sanitize_display(tmp, clean, sizeof(clean));
+        size_t n = strlen(clean);
+        if (n >= outsz) n = outsz - 1;
+        memcpy(out, clean, n);
+        out[n] = '\0';
     } else {
         snprintf(out, outsz, "unknown");
     }
@@ -743,8 +753,8 @@ int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         if (storage_meta_lookup_service(cfg->storage_dir, top_services[i].hash,
                                         &sm) > 0 &&
             sm.name[0] != '\0') {
-            snprintf(top_services[i].name, sizeof(top_services[i].name), "%s",
-                     sm.name);
+            util_sanitize_display(sm.name, top_services[i].name,
+                                  sizeof(top_services[i].name));
         }
     }
     if (top_service_count > 1) {
@@ -870,13 +880,18 @@ int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
               mount_entry_cmp);
         for (size_t i = 0; i < mounts.count; i++) {
             mount_entry_t *me = &mounts.items[i];
-            char label[STORAGE_MOUNT_KEY_MAX + STORAGE_MOUNT_LABEL_MAX + 8];
+            char raw_label[STORAGE_MOUNT_KEY_MAX + STORAGE_MOUNT_LABEL_MAX +
+                           8];
             if (me->mount[0] != '\0' && strcmp(me->mount, me->key) != 0) {
-                snprintf(label, sizeof(label), "%s (%s)", me->mount, me->key);
+                snprintf(raw_label, sizeof(raw_label), "%s (%s)", me->mount,
+                         me->key);
             } else {
-                snprintf(label, sizeof(label), "%s",
+                snprintf(raw_label, sizeof(raw_label), "%s",
                          me->key[0] ? me->key : me->hash);
             }
+            char label[(STORAGE_MOUNT_KEY_MAX + STORAGE_MOUNT_LABEL_MAX + 8) *
+                           3 + 1];
+            util_sanitize_display(raw_label, label, sizeof(label));
             char cur_pct[32], used_str[32], total_str[32], peak_str[32];
             fmt_num_unit(cur_pct, sizeof(cur_pct),
                          me->has_current ? me->cur_use_pct : NAN, "%.1f", "%");
@@ -1228,7 +1243,7 @@ static int storage_write_atomic_in(const char *storage_dir,
     static unsigned long seq = 0;
     char tmp[256];
     int fd = -1;
-    const char *forced = getenv("MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME");
+    const char *forced = util_test_env("MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME");
     for (int attempt = 0; attempt < 128; attempt++) {
         if (attempt == 0 && forced && forced[0] != '\0') {
             if (snprintf(tmp, sizeof(tmp), "%s", forced) >=
@@ -1849,7 +1864,7 @@ static int report_receipt_write(const config_t *cfg, const char *today_date,
         return STORAGE_ERR_INVALID;
     }
     {
-        const char *bdir = getenv("MTRTOOL_TEST_RECEIPT_BARRIER");
+        const char *bdir = util_test_env("MTRTOOL_TEST_RECEIPT_BARRIER");
         if (bdir && *bdir) {
             char ready[STORAGE_PATH_MAX];
             int rn = snprintf(ready, sizeof(ready), "%s/started", bdir);
@@ -1859,7 +1874,7 @@ static int report_receipt_write(const config_t *cfg, const char *today_date,
                 if (bfd >= 0) close(bfd);
             }
         }
-        const char *dms = getenv("MTRTOOL_TEST_RECEIPT_DELAY_MS");
+        const char *dms = util_test_env("MTRTOOL_TEST_RECEIPT_DELAY_MS");
         long ms = dms && *dms ? strtol(dms, NULL, 10) : 0;
         if (ms < 0) ms = 0;
         if (ms > 30000) ms = 30000;
@@ -2143,8 +2158,9 @@ static int report_record_read_at(int dirfd, const char *name,
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? REPORT_REC_NONE : REPORT_REC_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        st.st_size > REPORT_RECORD_MAX_BYTES) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || (st.st_mode & (mode_t)0022) != 0 ||
+        st.st_size <= 0 || st.st_size > REPORT_RECORD_MAX_BYTES) {
         close(fd);
         return REPORT_REC_CORRUPT;
     }
@@ -2256,7 +2272,7 @@ static int report_record_write(const config_t *cfg,
     }
     if (rc != STORAGE_OK) (void)unlinkat(dfd, tmp, 0);
     if (rc == STORAGE_OK) {
-        const char *fe = getenv("MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO");
+        const char *fe = util_test_env("MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO");
         int ferc = 0;
         if (fe && *fe) {
             errno = atoi(fe);
@@ -2603,7 +2619,7 @@ static int report_save_state_checked(const config_t *cfg, i18n_lang_t lang,
 /* Test-only signal: confirms finalize reached the point after receipt/state
  * were persisted (success) or before the failure event append. */
 static void report_finalize_test_barrier(void) {
-    const char *dir = getenv("MTRTOOL_TEST_FINALIZE_BARRIER");
+    const char *dir = util_test_env("MTRTOOL_TEST_FINALIZE_BARRIER");
     if (!dir || dir[0] == '\0') return;
     char path[STORAGE_PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/ready", dir);
@@ -3644,7 +3660,7 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         report_state_save_error_event(cfg, lang, now_epoch,
                                       "state load: failed");
     }
-    const char *delay = getenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS");
+    const char *delay = util_test_env("MTRTOOL_TEST_REPORT_PREP_DELAY_MS");
     if (delay && *delay) {
         long ms = strtol(delay, NULL, 10);
         if (ms > 0) {
@@ -3783,7 +3799,7 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         }
     }
     if (msg.rc == STORAGE_OK && !msg.intent_failed) {
-        const char *ib = getenv("MTRTOOL_TEST_PREP_INTENT_BARRIER");
+        const char *ib = util_test_env("MTRTOOL_TEST_PREP_INTENT_BARRIER");
         if (ib && *ib) {
             char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
             int rn = snprintf(ready, sizeof(ready), "%s/ready", ib);
@@ -4186,7 +4202,7 @@ static void report_finalize_reap_kill(report_finalize_t *fz) {
 }
 
 static int report_test_fail_launch_once(void) {
-    const char *e = getenv("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
+    const char *e = util_test_env("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
     static int used = 0;
     if (!e || e[0] == '\0') {
         used = 0;

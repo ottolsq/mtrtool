@@ -2,7 +2,7 @@
 
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
 (`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign) and
-TUI polish and review fixes (version 0.5.2).
+TUI polish and review fixes (version 0.5.3).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -47,7 +47,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.2`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.3`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -120,7 +120,10 @@ Production overrides (non-empty values only):
 - `MTRTOOL_FEISHU_WEBHOOK`, `MTRTOOL_FEISHU_SECRET` — override `[alerts.feishu] webhook`/`secret`.
 - `MTRTOOL_STORAGE_DIR` — overrides `[storage] dir` with the same absolute-path validation.
 
-Test/compatibility only — **never set these in production**:
+Test/compatibility only — **compiled out of production binaries**. The Makefile builds the instrumented test
+objects and `build/mtrtool_test` with `-DMTRTOOL_TEST_HOOKS`; `util_test_env()` returns `NULL` for every hook name in
+the production `./mtrtool` (built without that macro), so setting any variable below is ignored by production. Never
+rely on them in production:
 
 - `MTRTOOL_CURL_PATH` — alternate curl executable (default `/usr/bin/curl`; tests point to a fake script). While set,
   the curl child also receives the test-only `FAKE_CURL_*` / `FAKE_OUT_FILE` / `FAKE_ERR_FILE` behavior switches; the
@@ -137,6 +140,46 @@ Test/compatibility only — **never set these in production**:
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
+
+### v0.5.3 security and hardening batch
+
+- **Display sanitization:** `util_sanitize_display()` (shared in `src/util.c`) replaces C0/C1 controls (ESC, newline,
+  tab, CR, DEL), Unicode bidi controls (U+202A–U+202E, U+2066–U+2069, U+200E/U+200F/U+061C), line/paragraph
+  separators and invalid UTF-8 with visible `?`/space/U+FFFD while preserving printable UTF-8 (including wide CJK).
+  Applied to TUI text drawing (`draw_text_screen`/`draw_right_screen`), collector display copies (service names,
+  mount label/device/fstype), report generation (host, mount label, service names), Feishu hostname text, event
+  message/extra fields and CSV text fields. Raw identities (mount key, cgroup path, hashes) stay unsanitized for
+  lookup/storage; TUI never receives raw ESC/bidi sequences.
+- **CSV formula mitigation:** text CSV fields whose first non-whitespace byte is `=`, `+`, `-` or `@` are prefixed
+  with `'` after display sanitization; RFC4180 comma/quote quoting is preserved and numeric columns are unchanged.
+- **Input limits:** config lines > `CONFIG_LINE_MAX` (16 KiB) or containing embedded NUL are rejected with a
+  `path:line` error; duplicate sections/keys keep documented last-value-wins semantics; string values remain bounded
+  by `CONFIG_STR_MAX`. Meta TSV and event JSONL lines > `STORAGE_LINE_MAX` (32 KiB) and state lines >
+  `STORAGE_STATE_LINE_MAX` (16 KiB) are skipped whole (never truncated into a valid-looking prefix); embedded NUL
+  lines are skipped. `/proc/mounts` lines > 32 KiB, `/proc/diskstats`/`/proc/net/dev` lines > 16 KiB, cgroup
+  `io.stat` lines > 16 KiB are rejected as a whole; device/interface names must match `[A-Za-z0-9._-]` and fit their
+  fixed buffers (no silent truncation before sysfs path joins). `cgroup.procs` reads are bounded at 64 KiB and the
+  leader PID is the smallest valid PID in that bounded prefix (approximate semantics; incomplete trailing token
+  ignored), documented in code/docs.
+- **Storage file safety & bounded locks:** existing history/events/meta/state/report-state files must be regular,
+  single-link (`st_nlink == 1`), owned by the current euid and not group/other writable (`mode & 0022 == 0`), checked
+  on the opened fd/dirfd; rejections leave the file untouched. History/event `flock(LOCK_EX)` waits are bounded by
+  `STORAGE_APPEND_LOCK_WAIT_MS` (200 ms, nonblocking + poll); timeout or signal interruption skips that append and
+  returns `STORAGE_ERR_LOCKED` without modifying existing data, recording a daemon `storage_error` event/throttled
+  diagnostic. Lock-file polling also stops on EINTR/timeout instead of retrying forever. Report lock wait semantics
+  are unchanged (bounded waits already; item 34 state machine not rewritten).
+- **Subprocess lifecycle:** mount-probe helper, NVIDIA query and curl children call `PR_SET_PDEATHSIG(SIGKILL)` and
+  verify `getppid()` after the race window; all pipe ends are `CLOEXEC`; children close every unnecessary fd
+  (`close_range` when available, bounded fallback loop up to 65536) while curl keeps fd 3 for the payload and
+  fd 0 for its stdin config. Report/event children already had parent-death/fd sanitization. `/proc/mounts` probing
+  and event helpers avoid leaked/looping FDs on failed launches.
+- **systemd unit:** `KillMode=mixed` (normal stop signals the main daemon only; forced stop cleans the cgroup),
+  `NoNewPrivileges`, empty `CapabilityBoundingSet`/`AmbientCapabilities`, `UMask=0077`,
+  `StateDirectoryMode=0700`, `ProtectSystem=strict` + `ReadWritePaths=/var/lib/mtrtool`, `ProtectHome=true`,
+  `PrivateTmp=true`, kernel tunables/modules/cgroup protections, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+  AF_NETLINK`, `RestrictRealtime`, `LockPersonality`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`;
+  `PrivateDevices` is deliberately not enabled (GPU `/dev/nvidia*` and `/sys/class/drm` access). Real service
+  start/stop remains maintainer-verified; `systemd-analyze verify` is checked offline.
 
 ## 3. Collectors, metrics, and TUI
 
@@ -184,11 +227,11 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (version 0.5.2):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (version 0.5.3):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
   green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.2` mark; help/about shows only `mtrtool 0.5.2`
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.3` mark; help/about shows only `mtrtool 0.5.3`
   (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
@@ -343,7 +386,7 @@ created on demand with mode `0700`, files with `0600`:
   ≈ 760,340 B/day (≈ 0.73 MiB), each active service ≈ 760,340 B/day (≈ 0.73 MiB).
 - Files roll over by **local date** (`YYYYMMDD` from the record epoch via `localtime_r`). Writes use `O_APPEND`/
   `O_CREAT`, write the header first for a new date file, write each record with one `write()` (no per-record fsync; OS
-  page cache). Before appending, the writer takes `flock(LOCK_EX)` on the history file, validates the header, and
+  page cache). Before appending, the writer takes `flock(LOCK_EX)` with the bounded 200 ms wait on the history file, validates the header, and
   `ftruncate()`s a partial trailing record back to the last complete boundary. If a new (previously 0-byte) file's
   header write fails partially (short write/ENOSPC), the writer keeps the lock and best-effort truncates the file back
   to 0 so a later same-day retry can succeed; a pre-existing non-empty file shorter than its header stays corrupt and
@@ -368,7 +411,7 @@ created on demand with mode `0700`, files with `0600`:
   `meta/` dirfd stays open across reference scanning and atomic metadata replacement so swapping `meta/` for a symlink
   mid-cleanup cannot write outside the storage root. All append/read paths use validated dirfds and regular-file checks:
   history/event appends open with `openat(O_NOFOLLOW|O_DIRECTORY)` then `openat(O_NOFOLLOW|O_NONBLOCK)`, verify regular
-  file via `fstat`, then `flock(LOCK_EX)`/repair/write on that fd; flock failure aborts before tail inspection/repair.
+  file via `fstat` (regular, single link, owner euid, `mode & 0022 == 0`), then bounded `flock(LOCK_EX)`/repair/write on that fd; flock failure or timeout aborts before tail inspection/repair and returns `STORAGE_ERR_LOCKED` (or I/O error) without touching data.
   State/history/events/meta reads open with `O_NOFOLLOW|O_NONBLOCK` and require a regular file before reading, rejecting
   FIFOs/symlinks without blocking. State/meta/archive/receipt updates use exclusive dirfd temp names
   (`openat(O_CREAT|O_EXCL|O_NOFOLLOW, 0600)`; collision retries a new unique name), `fsync`, `renameat`, and directory
@@ -388,7 +431,8 @@ created on demand with mode `0700`, files with `0600`:
   `sampling_gap`, `clock_jump`, `storage_error`, `cleanup`. `report_sent` carries explicit `report_date` (report local
   date) while `ts`/`time` are delivery completion time, so a report started before midnight stays reconciled to its
   starting date. Invalid UTF-8/truncated multibyte strings are replaced with U+FFFD. Event log appends serialize on
-  `flock(LOCK_EX)`, repair a partial trailing line to the last newline before appending, flush/fsync, and readers skip
+  bounded `flock(LOCK_EX)` (200 ms; timeout/interrupt skips the append/returns `STORAGE_ERR_LOCKED` without repair),
+  repair a partial trailing line to the last newline before appending, flush/fsync, and readers skip
   an unterminated trailing fragment. `report_sent` reconciliation requires a complete top-level JSON object with strict
   token/value parsing (no trailing garbage or duplicate required keys), string `type`/`time`/`level`/`message`,
   non-negative integer `ts`, and a calendar-valid `report_date` when present; malformed, embedded-NUL, wrong-type or
@@ -540,8 +584,10 @@ mtrtool export [--config <path>] [--lang zh|en] --range 1h|24h|7d \
   relative path (up to 4095 bytes, matching persistence/meta) or 16-hex hash; `--name` with `host` is rejected. With no
   `--name`, all series of the type are exported into the single `--out` CSV in ascending series-name order, with the
   identifying columns on every row. Missing meta falls back to the supplied hash/key.
-- CSV quoting doubles quotes when fields contain comma, double quote, CR or LF (mount keys/names and service paths/
-  names included); numeric formatting is locale-independent (`.` even under comma-decimal locales). Export opens and
+- CSV text fields are display-sanitized (no C0/C1 controls, ESC, CR/LF/tab or bidi marks) and dangerous
+  spreadsheet formula prefixes (`=`, `+`, `-`, `@`, including after leading whitespace) are neutralized with a
+  leading `'`; comma/quote RFC4180 quoting is preserved and numeric columns are unchanged. Numeric formatting is
+  locale-independent (`.` even under comma-decimal locales). Export opens and
   holds the actual output parent dirfd before alias validation and checks aliases without converting that fd back to a
   path string: it compares the held parent's `fstat` dev/ino against the storage root and a dirfd traversal
   (`openat(..., O_NOFOLLOW)`) of every directory in the storage tree, validates the destination entry via

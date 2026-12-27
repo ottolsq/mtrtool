@@ -7,7 +7,7 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 `/proc`, `/sys`, cgroup v2 and filesystem stats, and never kills processes or changes services.
 
 ## Current status
-- **Version 0.5.2:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
+- **Version 0.5.3:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
   merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts.
 - **Validated vs pending:** tests use fake curl, injected clocks and fixtures with no real network calls; real systemd install, 7-day retention,
   real Feishu delivery, real GPU hardware and long-running 7d history still need maintainer verification. See [docs/known-issues.md](docs/known-issues.md).
@@ -19,7 +19,7 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 
 ```sh
 make                       # build ./mtrtool (stripped release binary, -Os)
-make test                  # build + run unit/integration/PTY tests (ASan+UBSan when available)
+make test                  # test build + unit/integration/PTY tests (ASan+UBSan+float-cast-overflow when available)
 ./mtrtool                  # TUI (requires a real TTY and TERM != dumb); `--lang en|zh` overrides language
 ./mtrtool daemon --config ~/.config/mtrtool/config.ini   # persistent daemon; `watch` is an alias
 ./mtrtool test-feishu --config ~/.config/mtrtool/config.ini
@@ -28,14 +28,13 @@ make test                  # build + run unit/integration/PTY tests (ASan+UBSan 
 ./mtrtool export --range 1h --type host --out host.csv           # export raw history CSV
 ```
 
-Notes: `make test` runs from the repo root (fixtures `tests/fixtures/`, temp `build/test_tmp/`) and also builds `mtrtool`; `--help`/`--version`
-(`mtrtool 0.5.2`) need no TTY. Default `storage.dir=/var/lib/mtrtool` needs write access (use a temp `[storage] dir` or `enabled=false` for one-off
-runs). Exit codes and `report.err.cancel_state`: see [docs/implementation.md](docs/implementation.md).
+Notes: `make test` runs from repo root (fixtures `tests/fixtures/`, temp `build/test_tmp/`) and builds `build/mtrtool_test`
+(`-DMTRTOOL_TEST_HOOKS`) plus production `./mtrtool`; `--help`/`--version` (`mtrtool 0.5.3`) need no TTY. Default `storage.dir` needs
+write access (temp `[storage] dir` or `enabled=false`); exit codes: [docs/implementation.md](docs/implementation.md).
 
 TUI keys: `1`–`5` pages (System / Network & GPU / Disks / Disk IO / Services), `←/→` range 1h/24h/7d, `↑/↓` select/scroll, `l` language,
-`p` pause, `r` reset live rings, `f` refresh mounts, `d` Disk IO aggregate/disk, `?` scrollable help, `q` quit; Services sort keys
-`t/c/m/i/o/n/P` (Tasks/%CPU/Memory/Input/Output/Name/PID, same key toggles asc/desc; `p` stays pause). The startup splash shows only the
-ANSI Shadow logo and version line and is dismissed by any key or after ~2 s.
+`p` pause, `r` reset live rings, `f` refresh mounts, `d` Disk IO aggregate/disk, `?` help, `q` quit; Services sort keys `t/c/m/i/o/n/P`
+(Tasks/%CPU/Memory/Input/Output/Name/PID, same key toggles asc/desc; `p` pause). Splash: ANSI Shadow logo+version only, any key or ~2 s.
 
 ## Configuration
 - User path: `~/.config/mtrtool/config.ini` (or `--config <path>`); the systemd service uses `/etc/mtrtool/config.ini`. Precedence: CLI >
@@ -65,10 +64,10 @@ timeout_seconds = 5
   `event_retention_days=30`, `report_retention_days=30`; `[report] enabled=true`, `daily_time=10:00` (local `HH:MM`); `[ui] default_range=1h`
   (`1h`/`24h`/`7d`; selects the TUI's initial history window); `[alerts] enabled=false`; `[alerts.feishu]` `webhook`, `secret`,
   `timeout_seconds=5`; `[rules.*]` (`cpu`, `memory`, `swap`, `disk`, `io_busy`, `await`) `enabled/warn/crit/for_seconds/cooldown_seconds`.
-- Environment: `MTRTOOL_FEISHU_WEBHOOK`, `MTRTOOL_FEISHU_SECRET`, `MTRTOOL_STORAGE_DIR` (non-empty values override config and apply when the
-  default config is absent). Test-only variables include `MTRTOOL_CURL_PATH`, `MTRTOOL_TEST_NOW_EPOCH` and collector path overrides; full
-  lists in [docs/testing.md](docs/testing.md) and [docs/implementation.md](docs/implementation.md).
-- Never commit real webhooks/secrets; a group/other-readable config with a webhook/secret prints a warning (permissions are not changed).
+- Environment: `MTRTOOL_FEISHU_WEBHOOK`, `MTRTOOL_FEISHU_SECRET`, `MTRTOOL_STORAGE_DIR` (non-empty override config/default fallback); test hooks
+  (`MTRTOOL_CURL_PATH`, `MTRTOOL_TEST_*`, collector path overrides) compile only into `build/mtrtool_test` and are ignored in production.
+- Never commit real webhooks/secrets; a group/other-readable config with a webhook/secret warns (permissions unchanged). External names are
+  display-sanitized (controls/ESC/bidi) in TUI/report/Feishu/events/CSV; CSV formula-leading text gets `'`; inputs have line limits; duplicate keys last-wins.
 
 ## Feishu alerts and daily report
 Enable alerts: set `[alerts] enabled = true`, provide the webhook/secret (environment or a `0600` config), keep at least one `[rules.*] enabled = true`, test
@@ -98,8 +97,9 @@ The daemon sends a daily 24 h text report at `daily_time` (10:00 local default, 
 per-date records in `report-state/YYYY-MM-DD`; see [docs/implementation.md](docs/implementation.md) for the state machine/recovery.
 
 ## History storage and TUI history views
-- Root defaults to `/var/lib/mtrtool` (absolute; `MTRTOOL_STORAGE_DIR` overrides; dirs `0700`, files `0600`); `[storage] enabled=false` disables storage while
-  the daemon still collects/alerts. `daemon`/`watch` hold a single-instance lock; `report --send` uses `report.lock`.
+- Root defaults to `/var/lib/mtrtool` (absolute; `MTRTOOL_STORAGE_DIR` overrides; dirs `0700`, files `0600`); `[storage] enabled=false` skips storage
+  while collection/alerts continue. Single-instance `lock`; `report.lock`; history/event `flock` waits bounded 200 ms (skip write on timeout/interrupt);
+  data files must be regular, single-link, owner-owned and non-group/other-writable.
 - Persisted: 5 s raw samples in `history/*.bin` (7 days default), JSONL events in `events/events-YYYYMMDD.log` and report archives in
   `reports/report-YYYYMMDD-HHMM.txt` (30 days each). Cleanup runs at daemon startup + hourly (`(today - file_date) > retention_days` deletes).
 - Only raw samples are written; the TUI aggregates on read (1h→10 s, 24h→60 s, 7d→300 s buckets, avg/min/max; empty buckets stay gaps), refreshes
@@ -110,9 +110,11 @@ per-date records in `report-state/YYYY-MM-DD`; see [docs/implementation.md](docs
   [docs/architecture-v0.4.md](docs/architecture-v0.4.md).
 
 ## systemd system service
-[`systemd/mtrtool.service`](systemd/mtrtool.service) is an example system unit (not installed by the repo). It runs
-`/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini` as `User=ubuntu`, with `StateDirectory=mtrtool` (creates `/var/lib/mtrtool`, owned
-`ubuntu:ubuntu`), `Restart=always`, `KillMode=process`, `MemoryMax=64M`, `Nice=10`, and `EnvironmentFile=-/etc/mtrtool/feishu.env`. Maintainer steps:
+[`systemd/mtrtool.service`](systemd/mtrtool.service) is an example unit (not installed): `User=ubuntu` runs
+`/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini`; `StateDirectory=mtrtool` (`/var/lib/mtrtool`), `Restart=always`,
+`KillMode=mixed` (SIGTERM main, cgroup cleanup on force), `MemoryMax=64M`, `Nice=10`, `EnvironmentFile=-/etc/mtrtool/feishu.env`, and sandboxing
+(`NoNewPrivileges`, empty caps, `ProtectSystem=strict` + `ReadWritePaths=/var/lib/mtrtool`, `ProtectHome`, `PrivateTmp`, `UMask=0077`, kernel/cgroup/
+address-family/W^X/native-arch; no `PrivateDevices`). Steps:
 
 1. Build and install: `make && sudo install -m 0755 mtrtool /usr/local/bin/mtrtool`.
 2. Prepare config: `sudo install -d -o root -g ubuntu -m 0750 /etc/mtrtool` and
@@ -122,7 +124,7 @@ per-date records in `report-state/YYYY-MM-DD`; see [docs/implementation.md](docs
    systemd reads it as root before dropping privileges.
 4. Test delivery: `mtrtool test-feishu --config /etc/mtrtool/config.ini` (add `--lang en` or `zh` if needed).
 5. Install/start: `sudo install -m 0644 systemd/mtrtool.service /etc/systemd/system/mtrtool.service`;
-   `sudo systemctl daemon-reload && sudo systemctl enable --now mtrtool.service`.
+   `sudo systemctl daemon-reload && sudo systemctl enable --now mtrtool.service` (reinstall unit + `daemon-reload` after updates).
 6. Check: `sudo systemctl status mtrtool.service`; `journalctl -u mtrtool.service -f`. Startup logs `mtrtool daemon started: host=... rules=N storage=<dir>` and
    writes `daemon_start`; SIGINT/SIGTERM/SIGHUP stop with exit 0.
 
@@ -131,20 +133,18 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 (intermediate dev format, superseded before merge) means an unconfirmed send; reconcile manually. See [docs/implementation.md](docs/implementation.md).
 
 ## Known limitations
-- Not yet validated by the maintainer: real systemd install/enable/stop/journalctl, a real 7-day retention run, real Feishu webhook delivery, real GPU
-  hardware, real 7d history volume, and real host clock rollback/midnight rollover (tests use injected clocks, fixtures, fake curl and synthetic PTY files).
-- GPU history is not persisted (live-only); no sampling backfill while the daemon is stopped; known review limitations accepted at v0.4a merge
-  (4 P1 + 16 P2 + 5 P3) are documented in [docs/known-issues.md](docs/known-issues.md).
+- Not yet validated: real systemd install/enable/stop/journalctl/sandbox, 7-day retention run, real Feishu webhook, real GPU, real 7d history,
+  real host clock rollback/midnight rollover (tests use injected clocks/fixtures/fake curl/PTY). GPU history is live-only; no backfill while stopped;
+  accepted v0.4a review limits (4 P1 + 16 P2 + 5 P3): [docs/known-issues.md](docs/known-issues.md).
 
 ## Roadmap and documentation
-- **Next:** event-log enhancements, Docker container-name mapping, nftables/cloud-monitoring bandwidth definitions, multi-host support, Web UI (separate
-  design). Past releases: v0.1 skeleton, v0.2 collectors + 3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0/0.5.1/0.5.2);
-  see [CHANGELOG.md](CHANGELOG.md).
+- **Next:** event-log enhancements, Docker name mapping, nftables/cloud bandwidth, multi-host, Web UI (separate design). Past: v0.1 skeleton,
+  v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0/0.5.1/0.5.2/0.5.3); see [CHANGELOG.md](CHANGELOG.md).
 
-Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (approved v0.4 design, verbatim),
-[implementation.md](docs/implementation.md) (storage, daemon, report state machine, export/report, TUI, env hooks), [testing.md](docs/testing.md) (tests,
-integration/PTY, test-only env), [known-issues.md](docs/known-issues.md) (v0.4a merge-time limitations), [CHANGELOG.md](CHANGELOG.md),
-[`config.example.ini`](config.example.ini), [`systemd/mtrtool.service`](systemd/mtrtool.service).
+Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (v0.4 design, verbatim),
+[implementation.md](docs/implementation.md) (storage/daemon/report/export/TUI/env hooks), [testing.md](docs/testing.md) (tests/PTY/env),
+[known-issues.md](docs/known-issues.md), [CHANGELOG.md](CHANGELOG.md), [`config.example.ini`](config.example.ini),
+[`systemd/mtrtool.service`](systemd/mtrtool.service).
 
 ## License
 MIT License, see [`LICENSE`](LICENSE) (`Copyright (c) 2026 ottolsq`).

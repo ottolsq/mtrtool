@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -114,6 +115,43 @@ double util_parse_double_c(const char *s, char **endptr);
 /* Convert a local civil time to epoch seconds via mktime(); returns -1 on
  * invalid fields. */
 int64_t util_epoch_from_local(int y, int m, int d, int hh, int mm, int ss);
+
+/*
+ * Sanitize text derived from external/system names (mount paths, service and
+ * device names, fstype, hostnames) for display and text outputs (TUI, report,
+ * Feishu text, events, CSV). C0/C1 control characters (including ESC, newline,
+ * tab, CR), DEL, Unicode bidi control characters (U+202A..U+202E,
+ * U+2066..U+2069, U+200E/U+200F/U+061C), line/paragraph separators and invalid
+ * UTF-8 cannot pass through raw: tab/newline/CR become spaces, other controls
+ * and bidi marks become '?', invalid UTF-8 bytes become U+FFFD, and valid
+ * printable UTF-8 (including wide CJK characters) is copied unchanged.
+ * Always NUL-terminates when outsz > 0. Returns bytes written excluding NUL.
+ * Never use the sanitized copy as an identity (storage/hash/path matching
+ * must keep the original bytes).
+ */
+size_t util_sanitize_display(const char *src, char *out, size_t outsz);
+
+/*
+ * Return the environment value for a test-only hook variable, or NULL when
+ * the binary was built without -DMTRTOOL_TEST_HOOKS (production builds ignore
+ * MTRTOOL_TEST_*, MTRTOOL_CURL_PATH, MTRTOOL_NVIDIA_SMI_PATH,
+ * MTRTOOL_MOUNT_PROBE_HELPER and all collector path overrides).
+ */
+const char *util_test_env(const char *name);
+
+/*
+ * Child-process helpers for fork/exec users:
+ *  - util_child_arm_parent_death(parent_pid): set PR_SET_PDEATHSIG=SIGKILL and
+ *    return 0 when getppid() still equals parent_pid (handles the race where
+ *    the parent died before prctl); returns -1 otherwise.
+ *  - util_close_fds_from(first): close every fd >= first (close_range when
+ *    available, otherwise a bounded loop up to min(_SC_OPEN_MAX, 65536)).
+ */
+int util_child_arm_parent_death(pid_t parent_pid);
+void util_close_fds_from(int first);
+
+/* Set FD_CLOEXEC on fd; returns 0 on success, -1 on fcntl error. */
+int util_set_cloexec(int fd);
 
 #ifdef __cplusplus
 }

@@ -18,6 +18,7 @@ extern "C" {
 #define CONFIG_STR_MAX 512
 #define CONFIG_MAX_INTERFACES 16
 #define CONFIG_INTERFACE_NAME_MAX 32
+#define CONFIG_LINE_MAX 16384
 
 /* History range selector for [ui] default_range and `mtrtool export`. */
 typedef enum {

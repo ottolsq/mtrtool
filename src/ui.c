@@ -23,7 +23,7 @@
 #include "util.h"
 
 /*
- * ncursesw TUI (v0.4b / version 0.5.2).
+ * ncursesw TUI (v0.4b / version 0.5.3).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)
@@ -173,8 +173,12 @@ static void draw_text_screen(int row, int col, int max_w, const char *text,
     }
     if (max_w > COLS - col) max_w = COLS - col;
     if (max_w <= 0) return;
+    /* Defense in depth: never pass control/bidi/ESC sequences from any
+     * external name to ncurses/terminal; display copies are sanitized here. */
+    char safe[4096];
+    util_sanitize_display(text, safe, sizeof(safe));
     char tmp[2048];
-    utf8_truncate_to_width(text, (size_t)max_w, tmp, sizeof(tmp));
+    utf8_truncate_to_width(safe, (size_t)max_w, tmp, sizeof(tmp));
     if (tmp[0] == '\0') return;
     attrset(attr);
     mvaddnstr(row, col, tmp, (int)strlen(tmp));
@@ -195,8 +199,10 @@ static void draw_right_screen(int row, int right_exclusive, int max_w,
     if (right_exclusive <= 0 || max_w <= 0 || !text) return;
     if (right_exclusive > COLS) right_exclusive = COLS;
     if (max_w > right_exclusive) max_w = right_exclusive;
+    char safe[2048];
+    util_sanitize_display(text, safe, sizeof(safe));
     char tmp[1024];
-    utf8_truncate_to_width(text, (size_t)max_w, tmp, sizeof(tmp));
+    utf8_truncate_to_width(safe, (size_t)max_w, tmp, sizeof(tmp));
     int w = (int)utf8_display_width(tmp);
     if (w <= 0) return;
     int col = right_exclusive - w;
@@ -1653,7 +1659,9 @@ static void draw_logo_row(ui_state_t *st, int row, int col, int mask_row,
         if (c >= 0xF0) clen = 4;
         else if (c >= 0xE0) clen = 3;
         else if (c >= 0xC0) clen = 2;
-        for (size_t k = 0; k < clen && p[k]; k++) p++;
+        size_t k = 0;
+        while (k < clen && p[k] != '\0') k++;
+        p += k;
         mi++;
         /* group consecutive same-class chars into one draw call */
         int first_col = col_used;
@@ -1671,7 +1679,9 @@ static void draw_logo_row(ui_state_t *st, int row, int col, int mask_row,
             if (nc >= 0xF0) nlen = 4;
             else if (nc >= 0xE0) nlen = 3;
             else if (nc >= 0xC0) nlen = 2;
-            for (size_t k = 0; k < nlen && p[k]; k++) p++;
+            size_t nk = 0;
+            while (nk < nlen && p[nk] != '\0') nk++;
+            p += nk;
             mi++;
             count++;
         }

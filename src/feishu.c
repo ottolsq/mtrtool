@@ -20,6 +20,7 @@
 #include <openssl/hmac.h>
 
 #include "i18n.h"
+#include "util.h"
 
 /*
  * Feishu webhook delivery (v0.3).
@@ -110,9 +111,11 @@ static void copy_str_n(char *dst, size_t dstsz, const char *src) {
 static void get_hostname_buf(char *out, size_t outsz) {
     if (!out || outsz == 0) return;
     char tmp[256];
+    char clean[256 * 3 + 1];
     if (gethostname(tmp, sizeof(tmp)) == 0 && tmp[0] != '\0') {
         tmp[sizeof(tmp) - 1] = '\0';
-        copy_str_n(out, outsz, tmp);
+        util_sanitize_display(tmp, clean, sizeof(clean));
+        copy_str_n(out, outsz, clean);
     } else {
         copy_str_n(out, outsz, "unknown");
     }
@@ -439,7 +442,9 @@ static int build_alert_text(const feishu_alert_t *alert, const config_t *cfg,
 
     char host[128];
     if (alert->hostname[0] != '\0') {
-        copy_str_n(host, sizeof(host), alert->hostname);
+        char raw_host[128];
+        copy_str_n(raw_host, sizeof(raw_host), alert->hostname);
+        util_sanitize_display(raw_host, host, sizeof(host));
     } else {
         get_hostname_buf(host, sizeof(host));
     }
@@ -656,7 +661,128 @@ static void set_cloexec_fd(int fd) {
     if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
-/* Scrub secret/webhook substrings from src into dst. */
+#define FEISHU_SCRUB_MIN_FRAGMENT 6
+#define FEISHU_SCRUB_CAND_MAX 1600
+
+static void feishu_percent_encode(const char *src, char *out, size_t outsz) {
+    if (!out || outsz == 0) return;
+    size_t o = 0;
+    out[0] = '\0';
+    if (!src) return;
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        unsigned char c = *p;
+        int unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                         c == '.' || c == '~';
+        if (unreserved) {
+            if (o + 2 > outsz) break;
+            out[o++] = (char)c;
+        } else {
+            if (o + 4 > outsz) break;
+            static const char hex[] = "0123456789ABCDEF";
+            out[o++] = '%';
+            out[o++] = hex[(c >> 4) & 0x0f];
+            out[o++] = hex[c & 0x0f];
+        }
+    }
+    out[o] = '\0';
+}
+
+static int feishu_hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static size_t feishu_percent_decode(const char *src, size_t len, char *out,
+                                    size_t outsz) {
+    if (!out || outsz == 0) return 0;
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < outsz; i++) {
+        if (src[i] == '%' && i + 2 < len) {
+            int hi = feishu_hex_val((unsigned char)src[i + 1]);
+            int lo = feishu_hex_val((unsigned char)src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out[o++] = (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        out[o++] = src[i];
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static int feishu_scrub_word_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '%' ||
+           c == '+' || c == '~';
+}
+
+/*
+ * Collect sensitive token candidates: the secret, the webhook path/query
+ * (after scheme://host), and percent-encoded variants of both. Hostnames are
+ * intentionally excluded so diagnostics can still show the endpoint host.
+ */
+static size_t feishu_collect_scrub_candidates(
+    const char *secret, const char *webhook,
+    char cand[][FEISHU_SCRUB_CAND_MAX], size_t max_cand) {
+    size_t n = 0;
+    if (n < max_cand && secret && secret[0] != '\0') {
+        snprintf(cand[n], FEISHU_SCRUB_CAND_MAX, "%s", secret);
+        n++;
+        if (n < max_cand) {
+            feishu_percent_encode(secret, cand[n], FEISHU_SCRUB_CAND_MAX);
+            if (cand[n][0] != '\0') n++;
+        }
+    }
+    const char *path = NULL;
+    if (webhook && webhook[0] != '\0') {
+        const char *rest = strstr(webhook, "://");
+        rest = rest ? rest + 3 : webhook;
+        while (*rest && *rest != '/' && *rest != '?' && *rest != '#') rest++;
+        if (*rest != '\0') path = rest;
+        if (path && n < max_cand) {
+            snprintf(cand[n], FEISHU_SCRUB_CAND_MAX, "%s", path);
+            n++;
+            if (n < max_cand) {
+                feishu_percent_encode(path, cand[n],
+                                      FEISHU_SCRUB_CAND_MAX);
+                if (cand[n][0] != '\0') n++;
+            }
+        }
+    }
+    return n;
+}
+
+/*
+ * True when a token-character run is a full or partial sensitive token: match
+ * raw substrings (catches truncated URL/token fragments) and percent-decoded
+ * substrings (catches percent-encoded or mixed-encoding tokens).
+ */
+static int feishu_scrub_fragment_matches(
+    const char *run, size_t runlen,
+    char cand[][FEISHU_SCRUB_CAND_MAX], size_t cand_count) {
+    if (!run || runlen < FEISHU_SCRUB_MIN_FRAGMENT) return 0;
+    char tmp[FEISHU_SCRUB_CAND_MAX];
+    if (runlen >= sizeof(tmp)) return 0;
+    memcpy(tmp, run, runlen);
+    tmp[runlen] = '\0';
+    for (size_t i = 0; i < cand_count; i++) {
+        if (cand[i][0] != '\0' && strstr(cand[i], tmp) != NULL) return 1;
+    }
+    char dec[FEISHU_SCRUB_CAND_MAX];
+    size_t dlen = feishu_percent_decode(tmp, runlen, dec, sizeof(dec));
+    if (dlen < FEISHU_SCRUB_MIN_FRAGMENT || dlen >= sizeof(dec)) return 0;
+    for (size_t i = 0; i < cand_count; i++) {
+        if (cand[i][0] != '\0' && strstr(cand[i], dec) != NULL) return 1;
+    }
+    return 0;
+}
+
+/* Scrub secret/webhook substrings and token fragments from src into dst. */
 static void scrub_into(const char *src, const char *secret, const char *webhook,
                        const char *replacement, char *dst, size_t dstsz) {
     if (!dst || dstsz == 0) return;
@@ -666,9 +792,20 @@ static void scrub_into(const char *src, const char *secret, const char *webhook,
     size_t wlen = webhook ? strlen(webhook) : 0;
     const char *repl = replacement ? replacement : "";
     size_t rlen = strlen(repl);
+    char cand[6][FEISHU_SCRUB_CAND_MAX];
+    memset(cand, 0, sizeof(cand));
+    size_t cand_count =
+        feishu_collect_scrub_candidates(secret, webhook, cand, 6);
     size_t o = 0;
     const char *p = src;
     while (*p && o + 1 < dstsz) {
+        if (rlen > 0 && strncmp(p, repl, rlen) == 0) {
+            size_t take = rlen < dstsz - 1 - o ? rlen : dstsz - 1 - o;
+            memcpy(dst + o, repl, take);
+            o += take;
+            p += rlen;
+            continue;
+        }
         if (slen > 0 && strncmp(p, secret, slen) == 0) {
             size_t take = rlen < dstsz - 1 - o ? rlen : dstsz - 1 - o;
             memcpy(dst + o, repl, take);
@@ -681,6 +818,23 @@ static void scrub_into(const char *src, const char *secret, const char *webhook,
             memcpy(dst + o, repl, take);
             o += take;
             p += wlen;
+            continue;
+        }
+        if (feishu_scrub_word_char((unsigned char)*p)) {
+            const char *start = p;
+            while (*p && feishu_scrub_word_char((unsigned char)*p)) p++;
+            size_t runlen = (size_t)(p - start);
+            if (feishu_scrub_fragment_matches(start, runlen, cand,
+                                              cand_count)) {
+                size_t take = rlen < dstsz - 1 - o ? rlen : dstsz - 1 - o;
+                memcpy(dst + o, repl, take);
+                o += take;
+            } else {
+                size_t take = runlen;
+                if (take > dstsz - 1 - o) take = dstsz - 1 - o;
+                memcpy(dst + o, start, take);
+                o += take;
+            }
             continue;
         }
         dst[o++] = *p++;
@@ -1367,7 +1521,7 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
         set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.payload_buffer");
         return MTRTOOL_ERR_BUFFER;
     }
-    const char *env_curl = getenv("MTRTOOL_CURL_PATH");
+    const char *env_curl = util_test_env("MTRTOOL_CURL_PATH");
     if (!env_curl || env_curl[0] == '\0') env_curl = "/usr/bin/curl";
     char curl_path[1024];
     if (strlen(env_curl) >= sizeof(curl_path)) {
@@ -1397,7 +1551,7 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     int saved_errno = 0;
     int curl_overridden = 0;
     {
-        const char *override = getenv("MTRTOOL_CURL_PATH");
+        const char *override = util_test_env("MTRTOOL_CURL_PATH");
         if (override && override[0] != '\0') curl_overridden = 1;
     }
     if (pipe(cfgpipe) != 0) {
@@ -1448,12 +1602,14 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
         saved_errno = ENOMEM;
         goto launch_failed;
     }
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         saved_errno = errno;
         goto launch_failed;
     }
     if (pid == 0) {
+        if (util_child_arm_parent_death(parent_pid) != 0) _exit(127);
         struct sigaction dfl;
         memset(&dfl, 0, sizeof(dfl));
         dfl.sa_handler = SIG_DFL;
@@ -1470,10 +1626,9 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
         int fdfl = fcntl(3, F_GETFD, 0);
         if (fdfl >= 0) (void)fcntl(3, F_SETFD, fdfl & ~FD_CLOEXEC);
         /* Do not leak any parent descriptors (collector helper pipes, config
-         * or test files) into curl. */
-        long max_fd = sysconf(_SC_OPEN_MAX);
-        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
-        for (int fd = 4; fd < (int)max_fd; fd++) close(fd);
+         * or test files) into curl: close every fd >= 4 (including above the
+         * old 4096 cap) while preserving fd 3 (payload). */
+        util_close_fds_from(4);
         execve(curl_path, argv, envp);
         _exit(127);
     }

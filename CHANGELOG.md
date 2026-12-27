@@ -4,6 +4,39 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.3 — 2026-12-27
+
+Second review-fix batch: output/input safety, filesystem/lock hardening, subprocess lifecycle, systemd sandboxing and
+compile-time test-hook gating. 中文简述：外部名称清洗与 CSV 公式中和、输入上限、诊断脱敏扩展、历史/事件文件与有界锁、
+子进程 parent-death/FD 卫生、systemd 加固、测试覆盖项编译期隔离。
+
+- Added shared `util_sanitize_display()` (C0/C1 controls, ESC, CR/LF/tab, Unicode bidi controls, invalid UTF-8
+  replaced visibly; printable UTF-8 preserved) and applied it to TUI drawing, collector display copies, report text,
+  Feishu hostnames, event JSONL and CSV text fields while keeping raw storage/hash/path identities unchanged.
+- CSV export neutralizes spreadsheet formulas (`= + - @` after optional leading whitespace) with a leading `'`,
+  preserves RFC4180 comma/quote quoting and leaves numeric columns unchanged.
+- Added explicit input limits: config lines 16 KiB + embedded NUL rejection (last-value-wins duplicates documented),
+  meta/event lines 32 KiB, state lines 16 KiB, `/proc/mounts` 32 KiB, diskstats/net-dev/io.stat 16 KiB, device and
+  interface name allowlist/no silent truncation, and a 64 KiB bounded `cgroup.procs` prefix with approximate minimum
+  PID semantics.
+- Extended Feishu diagnostic scrubbing to truncated URL token prefixes, percent-encoded/mixed tokens, path/secret
+  fragments and body echoes (still `[redacted]`).
+- Hardened storage file opens to require regular files with `st_nlink == 1`, owner == current euid and
+  `mode & 0022 == 0` for history/events/meta/state/report-state; history/event `flock` waits are bounded at 200 ms
+  with timeout/EINTR skip semantics (no modifying data, diagnostics recorded) so sampling and shutdown stay
+  responsive.
+- Armed mount-probe/NVIDIA/curl children with `PR_SET_PDEATHSIG` + parent-race check, `CLOEXEC` pipes and full fd
+  cleanup (`close_range` or bounded fallback; curl keeps fd 3 payload and stdin config).
+- Hardened `systemd/mtrtool.service`: `KillMode=mixed`, `NoNewPrivileges`, empty capability sets, `UMask=0077`,
+  `StateDirectoryMode=0700`, `ProtectSystem=strict` + `ReadWritePaths=/var/lib/mtrtool`, `ProtectHome`, `PrivateTmp`,
+  kernel/cgroup protections, address-family/real-time/personality/W^X/native-arch restrictions (no `PrivateDevices`).
+- Test-only environment hooks and path overrides are compiled only with `-DMTRTOOL_TEST_HOOKS` into
+  `build/mtrtool_test`; production `./mtrtool` ignores them (verified by a new `production_hooks_ignored` test).
+  Added regression tests for display sanitization (unit/CSV/Feishu/events/PTY raw output), formula injection, input
+  limits, hard-link/mode rejection, bounded locks + daemon sampling/shutdown, parent-death/FD hygiene, diagnostic
+  fragment redaction, and `-fsanitize=float-cast-overflow`. Bumped version to 0.5.3; updated READMEs,
+  implementation/testing/known-issues docs and `config.example.ini` where needed.
+
 ## v0.5.2 — 2026-12-27
 
 Security hardening and review fixes for Feishu delivery, build dependencies, storage and TUI.

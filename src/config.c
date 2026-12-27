@@ -628,9 +628,29 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
     int lineno = 0;
     section_id_t section = SEC_NONE;
 
+    /*
+     * Duplicate sections and duplicate keys use last-value-wins semantics:
+     * a later assignment overwrites the earlier value. Lines longer than
+     * CONFIG_LINE_MAX and lines containing an embedded NUL byte are rejected
+     * as a whole (never silently truncated). String values are additionally
+     * bounded by CONFIG_STR_MAX in set_string_field()/env overrides.
+     */
     while ((nread = getline(&line, &cap, fp)) != -1) {
-        (void)nread;
         lineno++;
+        if ((size_t)nread > CONFIG_LINE_MAX) {
+            set_error(errbuf, errbuf_sz,
+                      "%s:%d: line is too long (max %d bytes)", path, lineno,
+                      CONFIG_LINE_MAX);
+            free(line);
+            return -1;
+        }
+        if (memchr(line, '\0', (size_t)nread) != NULL) {
+            set_error(errbuf, errbuf_sz,
+                      "%s:%d: line contains an embedded NUL byte", path,
+                      lineno);
+            free(line);
+            return -1;
+        }
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
             line[--len] = '\0';

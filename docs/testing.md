@@ -18,18 +18,23 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 - `make` compiles with `gcc -std=c11 -Os -Wall -Wextra -Werror` (production build is linked with `-Wl,-s` and
   size-optimized) and links only `-lncursesw -lcrypto -lm`. It should build with zero warnings and no new runtime
   dependencies.
-- `make test` builds `build/test_unit` and also builds `mtrtool`, because the suite runs subprocess integration tests
-  for `daemon`/`watch`, `export`, `report`, and `test-feishu` against the built binary.
-- The Makefile probes whether the toolchain supports `-fsanitize=address,undefined`; when supported, the test binary
-  is built with ASan + UBSan and the full suite should pass with no sanitizer reports. When unsupported, it falls back
-  to a plain build.
+- `make` alone builds only the production `./mtrtool` from `build/obj` (no test hooks). `make test` builds
+  `build/test_unit` (ASan+UBSan instrumented test runner), `build/mtrtool_test` (the subprocess/PTY test binary,
+  compiled with `-DMTRTOOL_TEST_HOOKS`) and the production `./mtrtool` (needed only by the hook-gating regression test
+  that asserts production ignores test env overrides). The suite runs subprocess integration tests for
+  `daemon`/`watch`, `export`, `report`, and `test-feishu` against `MTRTOOL_TEST_BIN` (`build/mtrtool_test`), never
+  against a hook-enabled binary named `mtrtool`.
+- The Makefile probes whether the toolchain supports
+  `-fsanitize=address,undefined,float-cast-overflow`; when supported, test objects and `build/mtrtool_test` are built
+  with those sanitizers (`-fno-omit-frame-pointer -g`) and the full suite should pass with no sanitizer reports.
+  When unsupported, it falls back to a plain build.
 - Both object trees use `-MMD -MP` and include generated `.d` files; changing a header is verified with
   `make -n SANITIZE=0 -W src/metrics.h all` (affected objects recompile instead of reporting nothing to be done).
 - Test fixtures come from `tests/fixtures/`; temporary test data lives under `build/test_tmp/mtrtool_XXXXXX` inside the
   workspace. The suite prints a summary (`Total: N tests, N checks, N failures` / `RESULT: PASS|FAIL`) and exits
   non-zero on any failure.
-- v0.4b adds pure UI/logo/axis/donut/history tests and an automated PTY integration suite (`ui_pty`) that drives the built
-  `./mtrtool` through a real PTY with a small terminal emulator and fixture cgroup/mount/disk/history data.
+- v0.4b adds pure UI/logo/axis/donut/history tests and an automated PTY integration suite (`ui_pty`) that drives
+  `build/mtrtool_test` through a real PTY with a small terminal emulator and fixture cgroup/mount/disk/history data.
 - The suite uses only workspace temporary directories, fake curl scripts (`MTRTOOL_CURL_PATH`), injected clocks
   (`MTRTOOL_TEST_NOW_EPOCH`), and fixture files. It never writes `/var/lib` or `/etc`, never installs services, and
   never contacts real Feishu or network endpoints. Legacy v0.3 `watch` tests were updated for the v0.4a daemon
@@ -37,7 +42,9 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 
 ## 2. Test-only environment
 
-Never set these in production. The full list with implementation notes is in
+Never set these in production. They are compiled out of the production binary: only test objects/
+`build/mtrtool_test` are built with `-DMTRTOOL_TEST_HOOKS`, and `util_test_env()` returns NULL in production builds
+(verified by the `production_hooks_ignored` test). The full list with implementation notes is in
 [`implementation.md`](implementation.md) §2.
 
 - `MTRTOOL_CURL_PATH` — override `/usr/bin/curl` with a fake script (tests/compatibility); while set, the curl child
@@ -54,8 +61,8 @@ Never set these in production. The full list with implementation notes is in
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
-- Test binary only (never read by `mtrtool`): `MTRTOOL_TEST_ONLY` — substring filter selecting `run_test` groups for
-  faster local iteration; unset runs the full suite.
+- Test runner only (not compiled into `mtrtool` or `build/mtrtool_test`): `MTRTOOL_TEST_ONLY` — substring filter
+  selecting `run_test` groups for faster local iteration; unset runs the full suite.
 
 ## 3. Coverage summary
 
@@ -171,10 +178,35 @@ notes/PR history for every individual case):
   4095-byte service path contract; 85 v0.4a test groups (89 total including the v0.4b groups below) all passing under
   ASan+UBSan when the toolchain supports it.
 
+### Second security/hardening batch (v0.5.3)
+
+- Display/input safety: `util_sanitize_display` C0/C1/ESC/CR/LF/tab/bidi/invalid-UTF8 and idempotence/truncation cases;
+  hostile service/mount names with ESC/tab/newline/CR/U+202E in report text, Feishu payloads, event JSONL and CSV
+  exports stay safe while meta raw identity is preserved; PTY hostile-name test (`ui_hostile_names_pty`) asserts raw
+  terminal output never contains injected OSC ESC sequences or U+202E bytes while the sanitized names render.
+- CSV formula injection: leading `=`, `+`, `-`, `@` and leading-space formula fields are prefixed with `'` for mount
+  keys/labels and service paths/names; normal comma/quote escaping and numeric columns stay unchanged.
+- Input limits: overlong/NUL config lines rejected; duplicate sections/keys last-wins; over-CONFIG_STR_MAX values
+  rejected; overlong/NUL event/meta/state lines skipped without crashing while valid rows still load; overlong
+  `/proc/mounts`, `/proc/diskstats`, `/proc/net/dev`, cgroup `io.stat` lines and invalid/long device/interface names
+  rejected; cgroup `io.stat` truncation yields unavailable rates.
+- File safety/locks: hard-linked or group/other-writable history, events, meta, state and report-state files are
+  rejected without modifying existing data; bounded history/event flock skips the write (`STORAGE_ERR_LOCKED`) within
+  the wait budget; SIGALRM EINTR returns immediately; daemon integration holds the host history lock and verifies
+  sampling continues (storage_error event), host file is untouched, and SIGTERM exits within budget.
+- Subprocess lifecycle: mount-probe, NVIDIA and curl helpers exit when their parent is SIGKILLed (parent-death signal);
+  non-CLOEXEC parent sentinel fds do not reach curl/mount helpers, curl still receives fd 3 payload, and repeated sends
+  leave the parent fd count unchanged.
+- Feishu diagnostics: truncated URL token prefix, percent-encoded/mixed-encoded token, standalone secret fragment and
+  body-echoed token fragments are redacted to `[redacted]`; fake curl logs/argv/env checks remain unchanged.
+- Production gating: `production_hooks_ignored` asserts `./mtrtool` ignores `MTRTOOL_TEST_NOW_EPOCH` (report uses real
+  clock, test binary uses injected clock), ignores `MTRTOOL_CURL_PATH` (fake marker absent) and ignores collector
+  path/helper overrides in a production TUI PTY run (fixture service/mount/disk names absent).
+
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.2` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.3` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -196,9 +228,9 @@ notes/PR history for every individual case):
   `%CPU`, `Memory`, `Input`, `Output`) ascending and descending, missing `PID == 0` / non-finite values last in both
   directions, deterministic name + cgroup-identity tie-break, invalid-column fallback, and a 2,000-row monotonicity
   sanity run.
-- PTY integration (`ui_pty`): spawns `./mtrtool` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
+- PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.2` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.3` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -215,7 +247,7 @@ notes/PR history for every individual case):
 
 ## 4. PTY and integration verification
 
-- **Automated integration:** `make test` runs the built `mtrtool` as a subprocess for CLI help/version, `test-feishu`,
+- **Automated integration:** `make test` runs the built `build/mtrtool_test` (`MTRTOOL_TEST_BIN`) as a subprocess for CLI help/version, `test-feishu`,
   `daemon`/`watch`, `export`, and `report`, using fake curl, fixture cgroup/mount/disk trees, injected clocks, and
   barrier/fault hooks. Tests assert exit codes, localized stdout/stderr, event JSONL contents, record files/meta, lock
   behavior, no residual curl children, and no secret leakage. They do not write `/etc` or `/var/lib` and do not contact
@@ -232,6 +264,8 @@ notes/PR history for every individual case):
 ## 5. Not verified / follow-up
 
 - Real systemd system service installation, enable/start/stop and `journalctl` inspection on the maintainer host.
+- Real systemd sandbox/hardening behavior (the unit is checked with `systemd-analyze verify` offline; `KillMode=mixed`
+  and the filesystem/namespace restrictions need maintainer install validation).
 - A real 7-day raw retention run and real Feishu webhook delivery of alerts/daily reports (tests use
   `https://example.invalid/...` and fake curl; no real request is made).
 - Real GPU hardware charts (tests exercise the absent-GPU notice and unit-level GPU collectors; GPU history is not persisted

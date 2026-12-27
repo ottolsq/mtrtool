@@ -101,3 +101,22 @@
   次之。
 - 本次文档整理未修改任何代码或测试，也未重新验证这些审查结论；验证状态以各轮审查记录和现有测试为准。
 - 文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
+
+## 7. v0.5.3 第二批加固处理情况
+
+以下无编号条目对应 GPT P2/P3 第二批审查，已在分支 `ottolsq/mtrtool-review-fixes`（0.5.3）处理或标注取舍：
+
+- **已处理：** 外部名称显示清洗（TUI/日报/飞书/事件/CSV）；CSV 公式注入中和；config 内嵌 NUL/超长行拒绝与重复节/
+  键后值覆盖文档化；meta/state/event/mounts/diskstats/net-dev/cgroup io.stat 行与名称上限；cgroup.procs 有界 64 KiB
+  前缀最小 PID 近似语义；诊断脱敏扩展到截断 token/百分号编码/片段；history/events/meta/state/report-state 普通文件+
+  单硬链接+owner+非 group/other 写检查；history/event 写锁 200 ms 有界等待（超时/EINTR 跳过写入并记录诊断，原有
+  数据不变）；curl/mount helper/nvidia-smi 的 parent-death 与 FD 卫生（CLOEXEC、close_range/有界关闭、保留 curl
+  fd 3）；systemd unit 加固与 `KillMode=mixed`；`MTRTOOL_TEST_*`、`MTRTOOL_CURL_PATH`、`MTRTOOL_*_PATH/ROOT` 测试
+  覆盖项的编译期 `MTRTOOL_TEST_HOOKS` gating（生产二进制忽略）。
+- **保留/未改：** 日报状态机（含 item 34 并发/取消/跨日状态机与锁交接）整体语义未重写；日报 `report.lock` 仍保留
+  既有有界等待（超时/关停预算）语义，仅共享事件锁的 append 采用统一的 200 ms 有界等待（事件锁长期被占时诊断事件
+  可能失败，但不会阻塞采样/退出，交付证明仍由 receipt/state 持久化优先保证）。第 4 节原 P2 #11（systemd
+  `KillMode=process` 与子进程残留）已由本轮 `KillMode=mixed` + parent-death signal 处理，保留原记录作为历史。
+- **仍需维护者真实验证：** 真实 systemd 安装/启动/停止/`systemctl status`/`journalctl` 与沙箱限制兼容性（尤其
+  `ProtectSystem=strict`/`ProtectHome`/`ProtectControlGroups`/`MemoryDenyWriteExecute` 对挂载探测与 nvidia-smi 的
+  影响）、真实飞书/TLS 投递、真实 GPU 硬件、真实 7 天数据量与长时间 TUI 运行。
