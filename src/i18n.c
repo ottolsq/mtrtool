@@ -356,8 +356,6 @@ static const i18n_entry_t k_entries[] = {
     {"diskio.showing_fmt", "当前展示: %s", "Showing: %s"},
     {"diskio.aggregate", "聚合（全部磁盘）", "Aggregate (all disks)"},
     {"diskio.disks_fmt", "物理盘: %s", "Disks: %s"},
-    {"diskio.legend_values", "绿 正常 / 黄 警告 / 红 严重",
-     "green ok / yellow warn / red crit"},
     {"diskio.switch_hint", "d 切换磁盘（聚合或单盘）",
      "d cycles Aggregate / single disk"},
     {"chart.no_data", "无数据", "No data"},

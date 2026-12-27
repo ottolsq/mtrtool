@@ -18711,6 +18711,14 @@ static void test_ui_pty(void) {
     CHECK(pty_wait_text(&t, "IO Busy", 800));
     CHECK(pty_wait_text(&t, "Aggregate", 800));
     CHECK(pty_wait_text(&t, "100%", 800));
+    pty_drain(&t, 100);
+    {
+        char screen[32768];
+        pty_grid_text(&t, screen, sizeof(screen));
+        CHECK(strstr(screen, "green ok / yellow warn / red crit") == NULL);
+        CHECK(strstr(screen, "Showing:") != NULL);
+        CHECK(strstr(screen, "d cycles Aggregate / single disk") != NULL);
+    }
     pty_send_str(&t, "d");
     CHECK(pty_wait_text(&t, "Disk: vda", 1200));
     pty_send_str(&t, "d");

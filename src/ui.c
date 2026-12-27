@@ -1012,7 +1012,7 @@ static void draw_page_diskio(ui_state_t *st, rect_t content) {
         rect_t cell = {x0, y0, x1 - x0, y1 - y0};
         draw_panel_title(st, cell, i18n_get("diskio.legend"), UI_COLOR_GREEN,
                          NULL, UI_COLOR_GREEN, NULL);
-        char lines[5][192];
+        char lines[4][192];
         int n = 0;
         char sel[128];
         if (d) snprintf(sel, sizeof(sel), "%s", d->name);
@@ -1035,7 +1035,6 @@ static void draw_page_diskio(ui_state_t *st, rect_t content) {
             snprintf(lines[n++], 192, "%s", dlist);
         }
         snprintf(lines[n++], 192, "%s", i18n_get("diskio.switch_hint"));
-        snprintf(lines[n++], 192, "%s", i18n_get("diskio.legend_values"));
         for (int i = 0; i < n && i < cell.h - 2; i++) {
             draw_text_screen(cell.y + 1 + i, cell.x + 1, cell.w - 2, lines[i],
                              i == 0 ? cp_attr(st, UI_COLOR_GREEN, A_BOLD)

@@ -189,7 +189,7 @@ notes/PR history for every individual case):
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
-  disk IO labels/legend and `d` aggregate/disk cycling; page 5 headers, empty
+  disk IO labels/info panel (no redundant color legend line) and `d` aggregate/disk cycling; page 5 headers, empty
   state, all sort keys `t/c/m/i/o/n/P` with asc/desc arrows, PID rows, long name `…` truncation and full selected name/cgroup
   path detail, up/down selection; range `←/→` 1h/24h/7d and 7d default_range + 7d date X labels; live `l` zh/en switching;
   help overlay logo/scroll/`l` language toggle/close; paused help boundary keys (top ↑/k, bottom ↓/j/PgDn) produce no PTY output

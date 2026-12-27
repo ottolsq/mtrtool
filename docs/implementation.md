@@ -189,7 +189,8 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
 - **Pages and keys:** `1` System (CPU %, memory used + %, swap used + %), `2` Network & GPU (public/internal TX, GPU util/memory/temp
   live charts or localized "No GPU detected" notice with explanation), `3` Disks (one Braille donut per mount + legend with mount, used/
   total, %, device; >90% red, >85% yellow, stale `-- [陈旧]`; scrollable; 5 s auto + `f` async refresh), `4` Disk IO (read/write KB/s,
-  await ms, svctm ms, busy % for aggregate by default; `d` cycles aggregate/each physical disk; legend panel), `5` Services (PID, Service,
+  await ms, svctm ms, busy % for aggregate by default; `d` cycles aggregate/each physical disk; info panel with current selection,
+  disk list and switch hint), `5` Services (PID, Service,
   Tasks, %CPU, Memory, Input/s, Output/s; `↑/↓` selects/scrolls; selected detail shows full name and cgroup path from
   `collectors_ctx_service_path`; long names truncated with U+2026). `←/→` cycles 1h/24h/7d (initial from `[ui] default_range`); `l`
   toggles zh/en live (including inside help); `p` pause/resume (freezes display/sampling/history reload, no fake Δt spikes); `r` clears

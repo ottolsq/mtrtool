@@ -17,6 +17,8 @@ TUI polish for v0.4b (no daemon/storage/report/export behavior changes).
 - History status notices are shown in status line 1 only on history-backed pages (1 System, 2 Network & GPU, 4 Disk IO) via
   `page_uses_history_notice()`; pages 3 Disks and 5 Services keep their own hints (mounts status, `sort.keys`) even when history is
   unavailable/none/insufficient/stale, while transient status messages keep priority and the help overlay still shows the history note.
+- Removed the redundant "green ok / yellow warn / red crit" (`diskio.legend_values`) line from the page 4 Disk IO info panel; the panel
+  keeps the current selection, disk list and `d` switch hint, and the layout is unchanged.
 - Updated unit/PTY tests (no-repaint boundary checks via PTY raw output, tagline absence, page notice placement in none/insufficient/stale
   states, 80×24 and 120×30), README/README.zh-CN, implementation/testing docs, `help.about` and version references to 0.5.1.
 
