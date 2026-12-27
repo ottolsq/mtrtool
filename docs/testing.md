@@ -165,7 +165,8 @@ notes/PR history for every individual case):
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, zh/en taglines; five page titles in both languages; config range mapping/cycling/seconds/buckets;
+  truncation failure, retired tagline absent from zh/en `help.about`, `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
+  five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
   headroom, auto await including thresholds, empty-data axis; unit formatting (%/MB/Mbps/KB/s/ms/°C); local HH:MM and 7d MM-DD
   time labels and evenly spaced ticks; UTF-8/CJK-safe ellipsis truncation; donut classes (>90% red, >85% yellow, stale,
@@ -184,13 +185,16 @@ notes/PR history for every individual case):
   directions, deterministic name + cgroup-identity tie-break, invalid-column fallback, and a 2,000-row monotonicity
   sanity run.
 - PTY integration (`ui_pty`): spawns `./mtrtool` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
-  injected clock. Verifies splash logo/tagline/any-key dismiss; header/footer; pages 1–5 titles and labels; page 1 fixed axes,
-  summaries and no-history notice; page 2 network + no-GPU notice; page 3 Braille donut/legend 50% then `f` manual refresh
+  injected clock. Verifies splash logo/version/no tagline/any-key dismiss; help overlay no tagline and still shows history notice;
+  header/footer; pages 1–5 titles and labels; page 1 fixed axes,
+  summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
-  disk IO labels/legend and `d` aggregate/disk cycling; page 5 headers, empty
+  disk IO labels/info panel (no redundant color legend line) and `d` aggregate/disk cycling; page 5 headers, empty
   state, all sort keys `t/c/m/i/o/n/P` with asc/desc arrows, PID rows, long name `…` truncation and full selected name/cgroup
   path detail, up/down selection; range `←/→` 1h/24h/7d and 7d default_range + 7d date X labels; live `l` zh/en switching;
-  help overlay logo/scroll/`l` language toggle/close; pause freezes display clock and resume advances it; `r` message and
+  help overlay logo/scroll/`l` language toggle/close; paused help boundary keys (top ↑/k, bottom ↓/j/PgDn) produce no PTY output
+  while middle scroll/PgDn, `l`, and `?` close still work; history notice placement (none/insufficient/stale) appears on pages 1/2/4
+  and is suppressed on pages 3/5 so mounts hint and `t 任务 c CPU ...` sort keys stay visible; pause freezes display clock and resume advances it; `r` message and
   history storage file unchanged; `f` while paused message; `q`/SIGINT/SIGTERM exit 0 and terminal/cursor restore sequences;
   `TERM=dumb`, missing terminfo and non-TTY localized errors. Layout checks confirm no line exceeds 80 columns and UTF-8 stays
   valid.
@@ -203,9 +207,10 @@ notes/PR history for every individual case):
   behavior, no residual curl children, and no secret leakage. They do not write `/etc` or `/var/lib` and do not contact
   the network.
 - **TUI PTY automated:** `test_ui_pty` now drives the curses TUI through a PTY at 80×24 and 120×30 (fixtures for cgroup/
-  mounts/diskstats/history, `MTRTOOL_TEST_NOW_EPOCH`, temp storage dirs), asserting splash dismissal, 5 pages, ranges,
-  services sorting/truncation/detail, donut + `f` refresh, GPU notice, axis/summary text, history notices/default_range,
-  pause freeze, `r`, help scrolling/language, `q`/SIGINT/SIGTERM restore, and `TERM=dumb`/missing terminfo/non-TTY errors.
+  mounts/diskstats/history, `MTRTOOL_TEST_NOW_EPOCH`, temp storage dirs), asserting splash/logo without tagline, 5 pages, ranges,
+  services sorting/truncation/detail, donut + `f` refresh, GPU notice, axis/summary text, history notice placement and default_range,
+  pause freeze, `r`, help scrolling/language and no-repaint boundaries, `q`/SIGINT/SIGTERM restore, and `TERM=dumb`/missing
+  terminfo/non-TTY errors.
 - **Real terminal checks still useful:** a real interactive terminal (not PTY emulator) for visual polish, real systemd
   install, real 7d data volume, real GPU hardware and real Feishu delivery.
 

@@ -50,14 +50,6 @@ size_t logo_render_plain(char *out, size_t outsz) {
     return pos;
 }
 
-const char *logo_tagline(i18n_lang_t lang) {
-    if (lang == I18N_LANG_EN) {
-        return "Lightweight host monitor \xC2\xB7 history \xC2\xB7 daily health report";
-    }
-    return "\xE8\xBD\xBB\xE9\x87\x8F\xE5\x8D\x95\xE6\x9C\xBA\xE7\xBB\x88\xE7\xAB\xAF\xE7\x9B\x91\xE6\x8E\xA7"
-           " \xC2\xB7 \xE5\x8E\x86\xE5\x8F\xB2\xE5\x9B\x9E\xE7\x9C\x8B \xC2\xB7 \xE6\xAF\x8F\xE6\x97\xA5\xE4\xBD\x93\xE6\xA3\x80";
-}
-
 void logo_count_cells(const logo_t *logo, int *main_cells, int *shadow_cells,
                       int *space_cells) {
     int m = 0, s = 0, sp = 0;

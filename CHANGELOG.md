@@ -4,6 +4,24 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.1 — 2026-12-27
+
+TUI polish for v0.4b (no daemon/storage/report/export behavior changes).
+中文简述：TUI 小修——移除启动页/帮助标语、帮助滚动边界不重绘、历史状态提示只显示在依赖历史的页面。
+
+- Removed the splash/help tagline (and `logo_tagline()`), including the `help.about` slogan while keeping the version/v0.4b
+  redesign note; the ANSI Shadow logo, version and dismiss hint remain on the splash, and no tagline text is rendered in either language.
+- Help overlay scrolling now clamps against the actual `max_scroll` recorded by `draw_help`; pressing ↑/k/j/↓/PgUp/PgDn at the top or
+  bottom boundary leaves scroll unchanged and no longer marks dirty or calls `clearok`, eliminating repaint/flicker while middle
+  scrolling, PgUp/PgDn, `l` language switching and `?` close keep working.
+- History status notices are shown in status line 1 only on history-backed pages (1 System, 2 Network & GPU, 4 Disk IO) via
+  `page_uses_history_notice()`; pages 3 Disks and 5 Services keep their own hints (mounts status, `sort.keys`) even when history is
+  unavailable/none/insufficient/stale, while transient status messages keep priority and the help overlay still shows the history note.
+- Removed the redundant "green ok / yellow warn / red crit" (`diskio.legend_values`) line from the page 4 Disk IO info panel; the panel
+  keeps the current selection, disk list and `d` switch hint, and the layout is unchanged.
+- Updated unit/PTY tests (no-repaint boundary checks via PTY raw output, tagline absence, page notice placement in none/insufficient/stale
+  states, 80×24 and 120×30), README/README.zh-CN, implementation/testing docs, `help.about` and version references to 0.5.1.
+
 ## v0.5.0 (v0.4b) — 2026-12-27
 
 Five-page TUI redesign with history views, ANSI Shadow logo, axes, mount donuts and Services PID/sorting.

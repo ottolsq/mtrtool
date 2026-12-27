@@ -3,8 +3,6 @@
 
 #include <stddef.h>
 
-#include "i18n.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,9 +37,6 @@ const logo_t *logo_get(void);
 /* Plain-text rendering: rows separated by '\n' with no trailing newline.
  * Returns the number of bytes written (excluding NUL), or 0 on error. */
 size_t logo_render_plain(char *out, size_t outsz);
-
-/* Localized one-line tagline shown below the splash/help logo. */
-const char *logo_tagline(i18n_lang_t lang);
 
 /* Count main/shadow/space cells in the logo mask for tests and layout. */
 void logo_count_cells(const logo_t *logo, int *main_cells, int *shadow_cells,
