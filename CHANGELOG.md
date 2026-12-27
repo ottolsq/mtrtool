@@ -4,6 +4,10 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+Documentation update (2026-12-27, no new version): expanded [docs/known-issues.md](docs/known-issues.md) into a consolidated
+known-issues and technical-debt list for 0.5.1 (v0.4a review items, runtime observations, verification status, backlog and process debt),
+and synced the README descriptions.
+
 ## v0.5.1 — 2026-12-27
 
 TUI polish for v0.4b (no daemon/storage/report/export behavior changes).
