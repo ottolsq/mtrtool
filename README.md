@@ -9,8 +9,8 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 ## Current status
 - **Version 0.5.3:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
   merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts.
-- **Validated vs pending:** tests use fake curl, injected clocks and fixtures with no real network calls; real systemd install, 7-day retention,
-  real Feishu delivery, real GPU hardware and long-running 7d history still need maintainer verification. See [docs/known-issues.md](docs/known-issues.md).
+- **Validated vs pending:** tests use fake curl, injected clocks and fixtures; systemd service (since 2026-12-23) and daily Feishu reports
+  (12-26 rate-limit retry) are verified; 7-day retention, alerts, GPU/TTY and long 7d history remain pending. See [docs/known-issues.md](docs/known-issues.md).
 
 ## Requirements and quick start
 - Ubuntu 24.04; build with `gcc` (13.3 tested) + `make`; headers `libncurses-dev` and `libssl-dev`.
@@ -133,18 +133,17 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 (intermediate dev format, superseded before merge) means an unconfirmed send; reconcile manually. See [docs/implementation.md](docs/implementation.md).
 
 ## Known limitations
-- Not yet validated: real systemd install/enable/stop/journalctl/sandbox, 7-day retention run, real Feishu webhook, real GPU, real 7d history,
-  real host clock rollback/midnight rollover (tests use injected clocks/fixtures/fake curl/PTY). GPU history is live-only; no backfill while stopped;
-  accepted v0.4a review limits (4 P1 + 16 P2 + 5 P3): [docs/known-issues.md](docs/known-issues.md).
+- Verified since 2026-12-23: systemd service and daily Feishu delivery (12-26 rate-limit retry); pending: 7-day retention, real alerts, GPU,
+  real TTY, 7d history, clock rollback/midnight and the new 0.5.3 systemd sandbox. GPU history is live-only; no backfill while stopped;
+  known issues/tech debt (4 P1 + 16 P2 + 5 P3, runtime notes, backlog, 0.5.2/0.5.3 fixed items): [docs/known-issues.md](docs/known-issues.md).
 
 ## Roadmap and documentation
 - **Next:** event-log enhancements, Docker name mapping, nftables/cloud bandwidth, multi-host, Web UI (separate design). Past: v0.1 skeleton,
   v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0/0.5.1/0.5.2/0.5.3); see [CHANGELOG.md](CHANGELOG.md).
 
-Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (v0.4 design, verbatim),
-[implementation.md](docs/implementation.md) (storage/daemon/report/export/TUI/env hooks), [testing.md](docs/testing.md) (tests/PTY/env),
-[known-issues.md](docs/known-issues.md), [CHANGELOG.md](CHANGELOG.md), [`config.example.ini`](config.example.ini),
-[`systemd/mtrtool.service`](systemd/mtrtool.service).
+Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (v0.4 design),
+[implementation.md](docs/implementation.md) (storage/daemon/report/export/TUI/env), [testing.md](docs/testing.md) (tests/PTY/env),
+[known-issues.md](docs/known-issues.md), [CHANGELOG.md](CHANGELOG.md), [`config.example.ini`](config.example.ini), [systemd](systemd/mtrtool.service).
 
 ## License
 MIT License, see [`LICENSE`](LICENSE) (`Copyright (c) 2026 ottolsq`).

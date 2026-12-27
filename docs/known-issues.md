@@ -1,17 +1,39 @@
-# mtrtool v0.4a 已知未解决 / 豁免审查问题
+# mtrtool 已知问题与技术债
+
+- 记录日期：2026-12-27
+- 适用版本：0.5.3（PR #11 分支，合并 `main` 39b0a438482736cfd0a45aeee7fb6035d32cbc07；PR #10 文档基线 0.5.1）
+- 来源：v0.4a 审查遗留取自 `/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`
+  （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-27 对当前维护者主机的核对；其余缺口来自代码/文档盘点与路线图取舍。
+- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）的修复与取舍见第 7 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
+- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；`docs/architecture*.md` 保持逐字未改；版本号 0.5.3。
+- 安全说明：文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
+
+## 总览
+
+| 分类 | 条目概况 | 性质 | 建议优先级 |
+|---|---|---|---|
+| 1. v0.4a 审查遗留 | 4 P1 未修；16 P2 + 5 P3 中部分在 0.5.3 修复/缓解，其余未修 | 已确认代码缺陷（v0.4a merge 时接受为已知限制） | 最高：优先简化日报状态机 |
+| 2. 部署与运行观察 | 6 项（2026-12-27 核对） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
+| 3. 真实环境未验证项 | 已验证 2 类；仍未验证 5 类 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
+| 4. 功能与架构缺口 | OOM 快照、事件 TUI、GPU 历史等 | backlog/有意取舍，非缺陷 | 低到中：按路线图 |
+| 5. 工程质量与流程债 | 无 CI、README 护栏、大文件等 | 工程流程债 | 中：防膨胀与回归 |
+
+## 1. v0.4a 审查遗留（代码缺陷，最高优先）
 
 - 记录日期：2026-12-23
 - 对应版本：v0.4a（PR #5，合并到 `main` 的提交 `1a0beb4680c67398f755f38d03487c38f9381079`）
-- 来源：`/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`（本地审查记录，未入库）
 - 处置：以下条目在 v0.4a 合并时由维护者决定不再修复，**merge 时已接受为已知限制**，留待后续跟进。
+- 状态（2026-12-27 核对，0.5.3 PR #11 更新）：4 个 P1 与未标注的 P2/P3 仍未修复；第 1.5 节中标注 0.5.3 的条目已修复或缓解（详见第 7 节）；本文仅汇总，不重新验证这些审查结论。
 - 影响范围：限于极端日报状态机场景（在途取消、跨日/时钟回拨、并发与关停持久化、崩溃/慢 fsync、旧存储复用）、存储
   边界（符号链接/目录身份替换、损坏或畸形记录、锁 fd 传递、大服务快照资源）与测试细节；正常采集、告警、历史读写、
   `export` 与日报主流程不在这些条目范围内。
-- 行号来自对应审查快照（候选 head 见各节），后续提交可能移动代码位置；以条目描述为准，行号仅作定位参考。
+- 行号说明：行号来自对应审查快照（候选 head 见各节），后续提交（含 v0.4b/0.5.x TUI 改动）可能移动代码位置；以条目描述为准，行号仅作定位参考，可能漂移。
+- 集中度与建议：这些遗留项集中在 `src/report.c`（约 5,621 行，占 `src/*.c` 约 24.5k 行的近四分之一）的日报状态机
+  （取消/未知状态、跨日、关停持久化、重试与锁 fd 传递）及存储/守护边界。建议优先简化日报状态机，再处理存储边界与测试细节。
 - 历史说明：第 9 轮评审发现并随后修复了 5 个 P1 + 5 个新 P2；此前已记录的 1 个 P2（原 P2 #6，手动 `report --send`
   在保存失败状态前追加 `report_failed`）被第 9 轮按日期键控重构自然消除，故不计入下表。
 
-## 汇总
+### 1.1 汇总
 
 | 来源 | P1 | P2 | P3 |
 |---|---|---|---|
@@ -21,7 +43,7 @@
 
 即：最终未解决为第 10 轮新增的 4 P1 + 6 P2 + 2 P3，加上此前保留豁免的 10 P2 + 3 P3；合计 4 P1 + 16 P2 + 5 P3。
 
-## 1. 最终第 10 轮未解决 P1（4 项，merge 时已接受为已知限制）
+### 1.2 最终第 10 轮未解决 P1（4 项，merge 时已接受为已知限制）
 
 审查对象：第 9 轮日期键控状态机重构后的 head `bd2e0f131acde3cb386d4a234997d1a8231a3c3e`。以下 4 项未被后续提交修复：
 
@@ -38,7 +60,7 @@
    （`a5e9326`）使用的 `report.pending`；若旧 daemon 以 `status=attempt` 退出且飞书可能已接收，新版本会重发。需要迁移
    或对该日期拒发直到人工处理。
 
-## 2. 第 10 轮新增 P2（6 项，merge 时已接受为已知限制）
+### 1.3 第 10 轮新增 P2（6 项，merge 时已接受为已知限制）
 
 1. **手动 `report --send` 退避起点取错。** 使用调用开始时间而非失败完成时间，慢失败后冷却期被提前。
 2. **关停兜底时间戳取错。** 写入 later shutdown time，而不是已捕获的失败完成时刻。
@@ -49,29 +71,33 @@
    （手动路径不受影响）。
 6. **损坏扫描报错文件名错误。** 报错显示今天的文件名，而非真正失败的条目。
 
-## 3. 第 10 轮新增 P3（2 项，merge 时已接受为已知限制）
+### 1.4 第 10 轮新增 P3（2 项，merge 时已接受为已知限制）
 
 1. **数据记录解析拒绝非规范十进制字段**（如 `version=01` 或补零字段）。
 2. **新回归测试 wait 时长缺陷**（多处使用以秒计的差点，可达约 83 分钟），应限制等待时间。
 
-## 4. 更早已豁免 P2（10 项，merge 时已接受为已知限制）
+### 1.5 更早已豁免 P2（10 项，merge 时已接受为已知限制）
 
 以下条目来自第 7–8 轮评审（PR #5 合并前记录的 11 个 P2 中，原 P2 #6 已被第 9 轮重构消除，剩余 10 项）：
 
-1. **（原 P2 #1）`src/report.c:3350-3356`** — 正常运行时 `report_finalize_step()` 在 durable state 已确认后仍等待诊断
+1. **（原 P2 #1，0.5.3 部分缓解）`src/report.c:3350-3356`** — 正常运行时 `report_finalize_step()` 在 durable state 已确认后仍等待诊断
    事件 append 完成才释放 in_flight/`report.lock`；事件锁长期被占时后续日报无法开始、手动发送等锁超时。建议把诊断
-   事件 append 与 report lock 解耦（独立重试或丢弃）。
-2. **（原 P2 #2）`src/daemon.c:1336-1345`** — 启动当天事件日志已被锁时，同步启动事件 append 在 `flock(LOCK_EX)` 等待
+   事件 append 与 report lock 解耦（独立重试或丢弃）。0.5.3 已将诊断事件/历史/事件写锁统一为 200 ms 有界等待
+   （超时/EINTR 跳过写入并返回 `STORAGE_ERR_LOCKED`，不再无限阻塞），但尚未完全与 report lock 解耦，保留。
+2. **（原 P2 #2，0.5.3 已修复/缓解）`src/daemon.c:1336-1345`** — 启动当天事件日志已被锁时，同步启动事件 append 在 `flock(LOCK_EX)` 等待
    且 `storage_event_append()` 对 EINTR 重试，stop 信号无法中断启动等待并持有实例锁；应保留启动失败检查但限定/可中断
-   锁等待，让显式停止能干净退出。
+   锁等待，让显式停止能干净退出。0.5.3 已改为 200 ms 有界等待（EINTR 立即返回，超时返回错误），启动事件失败会快速
+   报错释放实例锁，显式停止可及时响应；有界等待/诊断事件测试已覆盖。
 3. **（原 P2 #3）`src/history.c:736-739`** — 导出别名检查先固定输出父目录，之后才打开配置的 storage 路径；若 storage
    根在此期间被替换，检查比对错误根而读取来自新根，可能覆盖原目录存储文件。应把检查与历史读取绑定到同一已验证 storage
    身份并覆盖根替换测试。
-4. **（原 P2 #4）`src/storage.c:2711-2721`** — 事件读取用 `nread` 拒绝内嵌 NUL，但合法 JSON 对象后跟非 NUL 垃圾后缀的
+4. **（原 P2 #4，0.5.3 仅加行上限，未完全修复）`src/storage.c:2711-2721`** — 事件读取用 `nread` 拒绝内嵌 NUL，但合法 JSON 对象后跟非 NUL 垃圾后缀的
    换行终止行仍会交给 `event_line_cb()`（`src/report.c:497` 只抽 ts/type），畸形 alert/sampling_gap 行仍影响日报统计；
-   应校验完整 JSON 对象后再计数并加无 NUL 垃圾后缀测试。
-5. **（原 P2 #5）`src/storage.c:2809-2818`** — `storage_state_load()` 丢弃 `nread`，按 C 字符串解析状态行；含合法日期
-   后接 NUL 的损坏水位可通过日历检查并持续抑制日报。应在解析前拒绝内嵌 NUL 并加二进制 state 回归测试。
+   应校验完整 JSON 对象后再计数并加无 NUL 垃圾后缀测试。0.5.3 增加了超长行整体跳过与内嵌 NUL 跳过，但垃圾后缀完整
+   JSON 校验仍未实现，保留。
+5. **（原 P2 #5，0.5.3 已修复）`src/storage.c:2809-2818`** — `storage_state_load()` 丢弃 `nread`，按 C 字符串解析状态行；含合法日期
+   后接 NUL 的损坏水位可通过日历检查并持续抑制日报。应在解析前拒绝内嵌 NUL 并加二进制 state 回归测试。0.5.3 已在解析前
+   按 `nread` 跳过内嵌 NUL/超长行，并新增二进制 state 回归测试；原始状态行身份字段保持严格校验。
 6. **（原 P2 #7）`src/daemon.c:1516-1524`** — 当 `interval_seconds=30`、`raw_interval_seconds=5` 时，20 秒停顿可能在
    下一次采集到期前结束；该历史 tick 走 no-new-sample 分支并重置 `last_healthy_mono`，不检查超时，停顿未报
    `sampling_gap`；空 tick 推进健康基线前也要检查循环停顿。
@@ -82,11 +108,13 @@
    信 `pm->lock_held`，可能无 `report.lock` 启动 curl，并发 `report --send` 可重复投递；需确认收到锁 fd 后才继续。
 9. **（原 P2 #10）`src/report.c:3922-3925`** — 关停 3 秒时若 live finalizer 仍在写，daemon 会同步启动第二次持久化写入，
    慢 fsync 可阻塞关停超出预算；应继续只轮询 worker，把回退持久化放后台。
-10. **（原 P2 #11）`systemd/mtrtool.service:34`** — `KillMode=process` 在 daemon 异常被 kill 时不清理仍在运行的 curl/
+10. **（原 P2 #11，0.5.3 已修复）`systemd/mtrtool.service:34`** — `KillMode=process` 在 daemon 异常被 kill 时不清理仍在运行的 curl/
     mount probe/NVIDIA probe（未设 parent-death signal），探针可残留、in-flight POST 可在跟踪进程退出后继续；建议
-    `KillMode=mixed`（主进程只收 SIGTERM，强制停止仍 cgroup-wide SIGKILL）。
+    `KillMode=mixed`（主进程只收 SIGTERM，强制停止仍 cgroup-wide SIGKILL）。运行现状见第 2 节。0.5.3 已将 unit 改为
+    `KillMode=mixed` 并增加沙箱项，同时为 curl/mount helper/nvidia-smi 设置 `PR_SET_PDEATHSIG` + parent race 检查与
+    FD 卫生；需维护者重装 unit 后实机验证。
 
-## 5. 更早已豁免 P3（3 项，merge 时已接受为已知限制）
+### 1.6 更早已豁免 P3（3 项，merge 时已接受为已知限制）
 
 1. **（原 P3 #1）`tests/test_unit.c:15570-15576`** — 启动事件失败测试只匹配中英文片段，未断言完整本地化诊断行，错误
    前缀/额外诊断仍可通过。
@@ -95,16 +123,127 @@
 3. **（原 P3 #3）`tests/test_unit.c:15854-15856`** — missing-event 测试若事件日志未创建，循环等待以秒计差点 33 分钟；
    应限制为 2 秒。
 
-## 6. 后续跟进
+## 2. 部署与运行观察（2026-12-27 核对，非代码缺陷）
 
-- 上述条目留待后续版本按优先级逐项评估；其中日报取消/未知状态与跨日状态机相关项优先级最高，存储边界与测试细节项
-  次之。
-- 本次文档整理未修改任何代码或测试，也未重新验证这些审查结论；验证状态以各轮审查记录和现有测试为准。
+来源：2026-12-27 对维护者主机部署、systemd 日志与 `/var/lib/mtrtool` 的只读核对；状态均为运行观察/运维建议，不是新代码缺陷。
+
+1. **运行版本落后于仓库：已安装二进制与 systemd daemon 仍为 0.4.0。**
+   - 现状：`/usr/local/bin/mtrtool --version` 为 0.4.0（安装时间 2026-12-23 13:39），systemd daemon 自 2026-12-23 13:42 起运行；
+     本地/远端仓库 `main` 已到 0.5.1（含 v0.4b 五页 TUI 等改动），PR #11 分支为 0.5.2/0.5.3 修复版。
+   - 建议：需要时由维护者手动安装并重启（本次文档任务不执行）：
+     ```sh
+     make
+     sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
+     sudo systemctl restart mtrtool.service
+     /usr/local/bin/mtrtool --version   # 合并 PR #11 后期望 0.5.3
+     ```
+2. **`systemd/mtrtool.service` 的 `KillMode=process`（对应第 1.5 节第 10 条；0.5.3 已修改 unit，待重装验证）。**
+   - 现状：unit 仍为 `KillMode=process`。daemon 异常被 kill 时可能残留 curl、挂载探测与 `nvidia-smi` 子进程（未设 parent-death signal），
+     极端情况下 in-flight POST 仍可能继续。0.5.3 分支已将 unit 改为 `KillMode=mixed`，并增加 `NoNewPrivileges` 等沙箱项；
+     curl/mount helper/nvidia-smi 已增加 `PR_SET_PDEATHSIG` 与 FD 卫生，但主机上部署的旧 unit 尚未替换。
+   - 建议：维护者重装新 unit 并 `daemon-reload` 后，实测正常 stop 与强制 stop 下的日报/告警数据一致性与沙箱兼容性。
+3. **`MemoryMax=64M` 已接近/触顶。**
+   - 现状：2026-12-27 核对 cgroup `MemoryCurrent≈30.7MB`、`MemoryPeak=64MB`（进程 RSS≈6.7MB；差额主要是 cgroup 计入的 page cache）；
+     `MemoryPeak` 已触及 64M 限额，高负载或大目录缓存下可能触发回收/限额。
+   - 建议：继续观察内存峰值与 journal 中的 OOM/回收迹象，按实际稳态占用评估上调限额或保持现状。
+4. **飞书限频真实发生，重试机制有效。**
+   - 现状：2026-12-26 10:00 首次发送返回 `code=11232 frequency limited`（记录为 `report_failed`，`report-state` 中该日 `attempt=2`）；
+     10:05 自动重试成功并归档 `reports/report-20261226-1005.txt`，状态 `delivered`。
+   - 0.5.2/0.5.3 已加固飞书签名、HTTPS-only、curl 参数/最小环境/HTTP 2xx、URL 非 argv 与诊断脱敏（见第 7 节）；限频重试策略保持。
+   - 建议：可评估为发送重试增加指数退避 + 抖动，并考虑对限频/连续失败发出明确告警或日志标记；当前机制已满足“失败可重试并最终送达”。
+5. **配置权限警告反复出现。**
+   - 现状：`/etc/mtrtool/config.ini` 为 `root:ubuntu 0640`（含 webhook/secret），每次启动或命令运行都会打印 group 可读警告；
+     程序不会自动改权限。
+   - 0.5.2 已修正权限判断为实际打开 fd 的 `fstat` 且仅当文件自身字段含凭据时告警（纯环境变量凭据不再误报）；0640 含凭据
+     配置仍会告警，属于预期提示。
+   - 建议：可将密钥迁移到 `/etc/mtrtool/feishu.env`（`root:root 0600`，systemd `EnvironmentFile` 读取）并收紧/清理 `config.ini` 中的敏感项；
+     或评估仅在检测到非空 webhook/secret 且权限过宽时告警、调整提示频率与文案。
+6. **7 天留存尚未实际到点，稳态占用待观察。**
+   - 现状：最早历史文件为 `20261223`，首次真实清理预计在 2026-12-30 左右（按 `(today - file_date) > retention_days` 的边界，实际触发日可能在 12-30 或之后）；
+     当前 `/var/lib/mtrtool` 约 134MB，覆盖 12-23 起约 4 天数据（约 33MB/天）。
+   - 建议：待首次清理后核对已删除文件、events/reports/meta 留存与磁盘占用，确认 7 天稳态符合预期。
+
+## 3. 真实环境未验证项
+
+### 3.1 已真实验证（2026-12-27 更新）
+
+- **systemd 服务安装/启停/日志**：2026-12-23 起以 `/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini` 运行；
+  systemd 状态 active，journal 中可见启动、清理与日报日志，历史/事件/报告持续落盘。
+- **每日 10:00 报告真实飞书投递**：2026-12-23～12-27 每日报告均成功投递（12-23 为启动后补发，12-24～12-27 为 10:00；12-26 限频后 10:05 重试成功），
+  `report-state/` 均为 `delivered`，归档文件存在。
+- **仍未发生**：真实告警（WARN/CRIT）触发并投递尚未发生；告警路径目前仍仅由自动化测试（fake curl/注入时钟）覆盖。
+- README 同步：旧版 README 曾把真实 systemd 安装与飞书投递列为“未验证”，PR #10 已按本节核对结果更新；PR #11 合并后保留该
+  已验证表述，同时注明 0.5.3 新 systemd 沙箱项需重装后实机验证、真实告警/GPU/TTY/7d 留存仍待验证。
+
+### 3.2 仍未验证
+
+- **真实 GPU 硬件（NVIDIA/AMD）与 GPU 历史**：尚未在真实 GPU 主机验证采集/展示；且 v0.4a 存储格式无 GPU 字段，GPU 图仅显示本次运行的实时数据。
+- **真实物理终端/SSH 下的 TUI 最终观感**：PTY 集成测试使用合成终端输出，尚未记录维护者在真实 TTY/SSH 客户端下的最终视觉验收。
+- **真实 7 天留存清理与长时间 7d 历史**：留存清理尚未到点（见第 2 节），也尚无长时间真实 7d 历史数据量与 TUI 7d 视图观感验证。
+- **Ubuntu 26 / 新内核兼容性**：当前构建与运行验证基于 Ubuntu 24.04（gcc 13.3、内核/库为当前主机版本），更高版本系统未验证。
+- **其他硬件/文件系统/容器环境**：多磁盘/网络文件系统/容器 cgroup 差异、其他主机配置下的行为未验证。
+- **真实主机时钟回拨/极端跨日场景**：跨午夜正常运行已发生，但时钟回拨与在途取消/跨日状态机极端场景仍仅由注入时钟测试覆盖。
+- **0.5.3 systemd 沙箱与 KillMode=mixed**：离线 `systemd-analyze verify` 已通过（仅既有无关 `tat_agent` 提示），但新 unit 的
+  `ProtectSystem=strict`/`ProtectHome`/`PrivateTmp`/`ProtectControlGroups`/`MemoryDenyWriteExecute` 等限制与强制停止清理仍需
+  维护者实机安装验证；PR #11 的 Feishu/curl/GPU 路径仍只用 fake curl/fixtures/注入时钟验证。
+
+## 4. 功能与架构缺口（backlog/取舍，非缺陷）
+
+以下为当前版本有意未实现或取舍项，供后续排期参考，**不是已确认缺陷**：
+
+- **OOM/压力现场快照缺失**：尚无 PSI（`pressure/`）、Top 进程与 Top cgroup 的高压现场快照；OOM 前后只能依赖历史指标与事件推断。
+- **事件可观测性不足**：事件仅 JSONL 落盘（`events/events-YYYYMMDD.log`），TUI 无事件页/告警标记，需人工查看日志或 `export`。
+- **服务历史已落盘但服务页仅实时**：服务元数据/历史已持久化，服务页目前只展示实时状态，未提供历史趋势或已消失服务回看。
+- **GPU 历史未落盘**：v0.4a 存储格式无 GPU 字段，GPU 图仅本次运行实时；新增需存储格式版本/迁移与采集接线。
+- **Docker cgroup 名未映射容器名**：容器指标只显示 cgroup 标识，缺少到容器名/镜像的映射。
+- **带宽口径按接口而非公网/内网拆分**：默认按 `eth0`/`tailscale0` 等接口统计，非精确公网/内网流量拆分（需 nftables 或云监控数据源）。
+- **配置无热加载，无 `mtrtool doctor` 自检**：修改配置需重启 daemon；缺少环境/权限/存储/依赖的一站式诊断命令。
+- **告警仅飞书 webhook 单通道**：没有邮件/钉钉/通用 webhook/本地通知等备用通道。
+- **单机定位，无多机/Web UI**：单主机终端工具是有意取舍；多机汇总与 Web UI 留待另行设计。
+
+## 5. 工程质量与流程债
+
+- **无 CI**：仓库无 `.github/workflows`，仅有本地 `make test`；改动依赖维护者/agent 手工执行，缺少自动化的跨提交回归与文档检查。
+- **README 无长度/格式护栏**：README 已两次膨胀、两次精简，说明缺少硬约束；建议增加 `make check-docs` 或测试断言，限制 README 行数/字节数与最大行宽，并检查文档链接。
+- **大文件维护成本**：`src/` 约 24.5k 行（`src/*.c` 实测 24,512 行，另有头文件约 2.6k 行），其中 `report.c` 5,621、`storage.c` 3,455、`collectors.c` 3,283、`ui.c` 2,332；
+  测试约 19.5k 行（`tests/test_unit.c` 实测 19,463 行）。状态机与存储/UI 逻辑集中，评审与修改成本高，后续可考虑按职责拆分（尤其是 `report.c`）。
+- **架构文档未覆盖 0.5.x TUI 细节**：`docs/architecture.md` 与 `docs/architecture-v0.4.md` 按约定保持逐字不变，因此未描述 v0.4b/0.5.x 五页 TUI 细节；
+  当前实现细节记录在 `docs/implementation.md`，测试说明在 `docs/testing.md`。
+- **README 旧表述历史**：旧版 README 中的“真实 systemd／飞书投递未验证”等表述已按第 3 节与本次同步更新；历史 PR 或文档片段如仍出现，以第 3 节为准。
+
+## 6. 后续跟进与优先级建议
+
+- **最高优先（代码缺陷）**：先评估并简化 `src/report.c` 的日报状态机（尤其是 4 个 P1：超时/无响应归类、prep 退出覆盖记录、关停锁 fd 竞态、旧 storage 复用），
+  消除跨日/在途取消/关停持久化的重复投递或拒发风险；再处理 storage/daemon 边界与锁 fd、大服务快照等 P2。
+- **运行与运维（近期可做）**：合并 PR #11 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.3，
+  重装加固后的 unit 并重启；`KillMode=mixed` 与 parent-death 已实现待实机验证；持续观察 `MemoryMax=64M` 与峰值；
+  将 webhook 迁移到 0600 的 `feishu.env` 或调整权限警告；
+  评估发送退避加抖动/限频告警；在 2026-12-30 左右核对首次 7 天留存清理结果与稳态磁盘占用。
+- **真实验证（维护者）**：真实 GPU 硬件采集；真实 WARN/CRIT 告警触发与投递；真实物理终端/SSH 下的 TUI 观感；
+  长时间 7d 历史与留存；Ubuntu 26/新内核与其他文件系统/容器环境；真实主机时钟回拨/极端跨日场景。
+- **Backlog（非缺陷，按需排期）**：OOM/压力现场快照、TUI 事件页/告警标记、服务页历史、GPU 历史（含存储格式版本/迁移）、
+  Docker 容器名映射、精确公网/内网带宽口径、配置热加载与 `mtrtool doctor`、多告警通道、多机/Web UI（另行设计）。
+- **工程质量**：为仓库引入 CI（至少 `make test` 与文档检查）；增加 README 长度/格式护栏（如 `make check-docs` 或测试断言）；
+  评估拆分 `report.c` 等大文件，并在不破坏“架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
+- 上述 v0.4a 审查遗留条目留待后续版本按优先级逐项评估；其中日报取消/未知状态与跨日状态机相关项优先级最高，存储边界与测试细节项次之。
+- PR #10 文档整理未修改任何代码或测试；PR #11 的 0.5.2/0.5.3 修复项与本地验证见第 7 节，未标注的 v0.4a 审查项未重新验证。
 - 文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
-## 7. v0.5.3 第二批加固处理情况
+## 7. PR #11（0.5.2 / 0.5.3）修复说明、取舍与验证
 
-以下无编号条目对应 GPT P2/P3 第二批审查，已在分支 `ottolsq/mtrtool-review-fixes`（0.5.3）处理或标注取舍：
+以下为分支 `ottolsq/mtrtool-review-fixes` 在 0.5.1 基础上完成的两批修复；未标注项保持第 1–6 节记录，未做 GPT/codex 审查。
+
+### 7.1 v0.5.2（第一批）
+
+- **已修复：** Feishu 签名改为协议要求的 `Base64(HMAC-SHA256(key=timestamp + "\n" + secret, msg=""))` 并加独立向量；
+  webhook 仅接受 `https://`，curl 首参 `-q`、`--globoff`、`--proto =https`、`--proto-redir =https`、`--max-redirs 0`，
+  URL 经 stdin curl 配置（不再进 argv）、载荷专用 fd、最小白名单环境，成功需 HTTP 2xx + 业务成功 JSON；错误日志脱敏。
+- **已修复：** config 权限警告改用实际打开文件的 `fstat`，且仅当文件自身字段含凭据时告警（纯环境变量凭据不误报）；
+  Makefile 两套对象树补 `-MMD -MP` 与 `.d` 依赖；历史文件首次 header 短写（ENOSPC 注入）在持锁时回滚到 0 以便重试；
+  Disk IO 单盘历史读取失败状态独立显示；TUI 周期文案跟随 `disk_usage_seconds`/`raw_interval_seconds`；UI tick 计算
+  防极端浮点转 int UB；删除无调用 collector 包装、报告冗余字段/入口与未使用宏/i18n 条目。
+
+### 7.2 v0.5.3（第二批）
 
 - **已处理：** 外部名称显示清洗（TUI/日报/飞书/事件/CSV）；CSV 公式注入中和；config 内嵌 NUL/超长行拒绝与重复节/
   键后值覆盖文档化；meta/state/event/mounts/diskstats/net-dev/cgroup io.stat 行与名称上限；cgroup.procs 有界 64 KiB
@@ -115,8 +254,24 @@
   覆盖项的编译期 `MTRTOOL_TEST_HOOKS` gating（生产二进制忽略）。
 - **保留/未改：** 日报状态机（含 item 34 并发/取消/跨日状态机与锁交接）整体语义未重写；日报 `report.lock` 仍保留
   既有有界等待（超时/关停预算）语义，仅共享事件锁的 append 采用统一的 200 ms 有界等待（事件锁长期被占时诊断事件
-  可能失败，但不会阻塞采样/退出，交付证明仍由 receipt/state 持久化优先保证）。第 4 节原 P2 #11（systemd
+  可能失败，但不会阻塞采样/退出，交付证明仍由 receipt/state 持久化优先保证）。第 1.5 节原 P2 #11（systemd
   `KillMode=process` 与子进程残留）已由本轮 `KillMode=mixed` + parent-death signal 处理，保留原记录作为历史。
-- **仍需维护者真实验证：** 真实 systemd 安装/启动/停止/`systemctl status`/`journalctl` 与沙箱限制兼容性（尤其
-  `ProtectSystem=strict`/`ProtectHome`/`ProtectControlGroups`/`MemoryDenyWriteExecute` 对挂载探测与 nvidia-smi 的
-  影响）、真实飞书/TLS 投递、真实 GPU 硬件、真实 7 天数据量与长时间 TUI 运行。
+
+### 7.3 仍未修复 / 保留项（摘要）
+
+- 第 1.2 节 4 个 P1 日报状态机项、第 1.3 节 6 个 P2、第 1.4 节 2 个 P3、第 1.6 节 3 个 P3 仍未修复；
+  第 1.5 节中仅 P2 #2/#5/#10 已修复、P2 #1 部分缓解，其余 P2（导出根身份、事件 JSON 垃圾后缀、sampling gap、
+  服务 meta RSS、MSG_CTRUNC、关停兜底持久化）仍未修复；第 1.5 节保留原记录作为历史。
+- 0.5.3 仅新增事件行长/NUL 上限，未实现完整 JSON 对象校验；日报状态机未重写；历史/事件锁超时策略为跳过写入并
+  返回 `STORAGE_ERR_LOCKED`，事件锁长期被占时诊断事件可能失败但不阻塞采样/退出。
+
+### 7.4 验证与未验证
+
+- **本地验证（最终提交、干净工作区重跑）：** `make clean && make` 零警告；`ASAN_OPTIONS=detect_leaks=1
+  UBSAN_OPTIONS=print_stacktrace=1 make test` 全量通过（含 0.5.2/0.5.3 新增安全/边界/子进程/PTY/测试 hook gating 用例），
+  无 sanitizer 报告；`systemd-analyze verify systemd/mtrtool.service` 仅既有无关 `tat_agent` 提示；README 行数/字节/行宽
+  预算通过；`docs/architecture*.md` 未改。
+- **仍需维护者真实验证：** 新 systemd unit 安装/启停/沙箱兼容性（尤其 `ProtectSystem=strict`/`ProtectHome`/`PrivateTmp`/
+  `ProtectControlGroups`/`MemoryDenyWriteExecute`/`KillMode=mixed` 对挂载探测与 nvidia-smi 的影响）；PR #11 改动后的
+  Feishu 签名/HTTPS/curl 路径在真实端点的复验（既有每日报告真实投递已按第 3.1 节验证）；真实告警触发、真实 GPU 硬件、
+  真实 7 天留存/7d 历史、真实物理终端 TUI 与主机时钟回拨/极端跨日场景。

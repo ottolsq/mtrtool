@@ -258,16 +258,20 @@ notes/PR history for every individual case):
   services sorting/truncation/detail, donut + `f` refresh, GPU notice, axis/summary text, history notice placement and default_range,
   pause freeze, `r`, help scrolling/language and no-repaint boundaries, `q`/SIGINT/SIGTERM restore, and `TERM=dumb`/missing
   terminfo/non-TTY errors.
-- **Real terminal checks still useful:** a real interactive terminal (not PTY emulator) for visual polish, real systemd
-  install, real 7d data volume, real GPU hardware and real Feishu delivery.
+- **Real terminal checks still useful:** a real interactive terminal (not PTY emulator) for visual polish, installing and
+  stopping the new 0.5.3 hardened systemd unit, real 7d data volume, real GPU hardware, real WARN/CRIT alert delivery and
+  PR #11 Feishu endpoint changes (host daily report delivery verified per [`known-issues.md`](known-issues.md) §3.1).
 
 ## 5. Not verified / follow-up
 
-- Real systemd system service installation, enable/start/stop and `journalctl` inspection on the maintainer host.
-- Real systemd sandbox/hardening behavior (the unit is checked with `systemd-analyze verify` offline; `KillMode=mixed`
-  and the filesystem/namespace restrictions need maintainer install validation).
-- A real 7-day raw retention run and real Feishu webhook delivery of alerts/daily reports (tests use
-  `https://example.invalid/...` and fake curl; no real request is made).
+- Real systemd service operation (`enable/start/stop`, journal) was verified on the maintainer host since 2026-12-23 per
+  [`known-issues.md`](known-issues.md) §3.1; the new 0.5.3 sandbox/hardening unit (`KillMode=mixed`, `ProtectSystem=strict`,
+  `ProtectHome`, `PrivateTmp`, `ProtectControlGroups`, `MemoryDenyWriteExecute`, etc.) is only offline
+  `systemd-analyze verify`-checked here and needs maintainer reinstall/validation.
+- Daily Feishu report delivery was verified on the maintainer host since 2026-12-23 (including the 12-26 rate-limit retry);
+  PR #11 Feishu signature/HTTPS-only/curl/env/redaction changes and real WARN/CRIT alert delivery still need real-endpoint
+  validation (tests use `https://example.invalid/...` and fake curl; no real request is made).
+- A real 7-day raw retention run is still pending (retention has not reached its first elapsed boundary on the host).
 - Real GPU hardware charts (tests exercise the absent-GPU notice and unit-level GPU collectors; GPU history is not persisted
   by the v0.4a record format, so GPU charts are live-only).
 - Real long-running 7d history volume in a physical terminal (history tests use seeded storage fixtures; PTY performance uses

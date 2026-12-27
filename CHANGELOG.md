@@ -59,6 +59,10 @@ Security hardening and review fixes for Feishu delivery, build dependencies, sto
 - Removed dead v0.1 collector wrappers, `report_async_retry_state`/redundant report fields, unused service/UI/storage
   fields and macros, and unused i18n entries; bumped version to 0.5.2 and updated READMEs, implementation/testing docs
   and tests.
+Documentation update (2026-12-27, no new version; merged via PR #10): expanded [docs/known-issues.md](docs/known-issues.md)
+into a consolidated known-issues and technical-debt list for 0.5.1 (v0.4a review items, runtime observations, verification
+status, backlog and process debt), synced the README descriptions; merged into the 0.5.2/0.5.3 branch with fixed-item status
+for the PR #11 hardening batches.
 
 ## v0.5.1 — 2026-12-27
 

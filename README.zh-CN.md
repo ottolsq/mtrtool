@@ -8,8 +8,8 @@
 ## 当前状态
 - **版本 0.5.3：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
   服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警。
-- **已验证与待验证：** 测试使用 fake curl、注入时钟与 fixtures，不访问真实网络；真实 systemd 安装、7 天留存、真实飞书投递、
-  真实 GPU 硬件与长时间 7d 历史仍需维护者验证。详见 [docs/known-issues.md](docs/known-issues.md)。
+- **已验证与待验证：** 测试使用 fake curl、注入时钟与 fixtures；systemd 服务与每日飞书投递已真实验证（2026-12-23 起）；
+  7 天留存、真实告警/GPU/TTY 与 7d 历史仍待验证，12-26 限频重试成功。详见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 依赖与快速开始
 - Ubuntu 24.04；构建工具 `gcc`（本机 13.3 验证）+ `make`；头文件/库 `libncurses-dev`、`libssl-dev`。
@@ -121,9 +121,9 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
    按需编辑 `language`、`[storage]`、`[report]`、`[alerts]` 与阈值。
 3. 可选密钥文件：`/etc/mtrtool/feishu.env`（`root:root 0600`，用 `umask 077` 写入），内容为
    `MTRTOOL_FEISHU_WEBHOOK=...` 与可选的 `MTRTOOL_FEISHU_SECRET=...`；systemd 以 root 读取后再降权。
-4. 先验证发送：`mtrtool test-feishu --config /etc/mtrtool/config.ini`（可加 `--lang en|zh`）。
+4. 先验证发送：`mtrtool test-feishu --config /etc/mtrtool/config.ini`（可加 `--lang`）。
 5. 安装并启动：`sudo install -m 0644 systemd/mtrtool.service /etc/systemd/system/mtrtool.service`，然后
-   `sudo systemctl daemon-reload && sudo systemctl enable --now mtrtool.service`（更新后重装并 `daemon-reload`）。
+   `sudo systemctl daemon-reload && sudo systemctl enable --now mtrtool.service`（重装并 `daemon-reload`）。
 6. 查看状态/日志：`sudo systemctl status mtrtool.service`、`journalctl -u mtrtool.service -f`。启动日志为
    `mtrtool daemon started: host=... rules=N storage=<dir>` 并写 `daemon_start` 事件；SIGINT/SIGTERM/SIGHUP 优雅停止并退出 0。
 
@@ -132,16 +132,18 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 记录取代）表示未确认发送，请人工核对处理。详见 [docs/implementation.md](docs/implementation.md)。
 
 ## 已知限制
-- 尚未真实验证：systemd 安装/启停/journalctl/沙箱兼容性、7 天留存、真实飞书投递、真实 GPU、真实 7d 历史数据量、主机时钟回退/
-  跨午夜（测试用注入时钟/fixtures/fake curl/合成 PTY）。GPU 历史仅实时；停止期间不补采；v0.4a 已接受限制见 [docs/known-issues.md](docs/known-issues.md)。
+- 已验证（2026-12-23 起）：systemd 服务与每日飞书报告投递（12-26 限频重试）；待验证：7 天留存、真实告警、GPU、真实 TTY、
+  7d 历史、时钟回退/跨午夜及 0.5.3 systemd 沙箱。GPU 历史仅实时；停止期间不补采；已知问题/技术债
+  （4 P1+16 P2+5 P3、运行观察、backlog、0.5.2/0.5.3 修复项）见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 路线图与文档
 - **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、
   v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0/0.5.1/0.5.2/0.5.3）；详见 [CHANGELOG.md](CHANGELOG.md)。
 
-文档索引：[architecture.md](docs/architecture.md)（v0.2/v0.3，未改动）、[architecture-v0.4.md](docs/architecture-v0.4.md)（v0.4 设计）、
+文档索引：[architecture.md](docs/architecture.md)（v0.2/v0.3）、[architecture-v0.4.md](docs/architecture-v0.4.md)（v0.4 设计）、
 [implementation.md](docs/implementation.md)（存储/daemon/日报/export/TUI/env）、[testing.md](docs/testing.md)（测试/PTY/env）、
-[known-issues.md](docs/known-issues.md)、[CHANGELOG.md](CHANGELOG.md)、[`config.example.ini`](config.example.ini)、[systemd](systemd/mtrtool.service)。
+[known-issues.md](docs/known-issues.md)（已知问题与技术债）、[CHANGELOG.md](CHANGELOG.md)、[`config.example.ini`](config.example.ini)、
+[systemd](systemd/mtrtool.service)。
 
 ## 许可证
 MIT License，见 [`LICENSE`](LICENSE)（`Copyright (c) 2026 ottolsq`）。

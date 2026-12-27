@@ -648,9 +648,10 @@ interval, fake curl, 38-service cgroup fixture, and one memory alert fired/sent:
   one mount 196 B, 38 service files × 240 B), meta 2,696 bytes (1 mount row 36 B + 38 service rows 2,660 B), events 797
   bytes (5 valid JSONL lines), reports 0 (report disabled), plus the small `lock` and `report.lock` files. Normal/
   report-disabled paths leave no `report-state/` directory; it appears only after a report attempt.
-- Real systemd installation, real Feishu webhook delivery, a real 7-day retention run, and real host clock
-  jump/midnight rollover were not verified by the development host; details and follow-ups are in
-  [`known-issues.md`](known-issues.md) and [`testing.md`](testing.md).
+- PR #10 host verification (since 2026-12-23) covered systemd service operation and daily Feishu report delivery
+  (12-26 rate-limit retry succeeded). The new 0.5.3 hardened unit/sandbox, PR #11 Feishu changes, real WARN/CRIT
+  alert delivery, a real 7-day retention run, and real host clock jump/midnight rollover still need maintainer
+  validation; details and follow-ups are in [`known-issues.md`](known-issues.md) and [`testing.md`](testing.md).
 
 ### v0.4b TUI measurements
 
