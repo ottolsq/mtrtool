@@ -1,8 +1,8 @@
 # mtrtool implementation notes
 
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
-(`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign) and
-TUI polish and review fixes (version 0.5.3).
+(`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign),
+TUI polish and review fixes (0.5.3), and daily report state-machine hardening (0.5.4).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -47,7 +47,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.3`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.4`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -131,12 +131,16 @@ rely on them in production:
 - Clock/scheduling injection: `MTRTOOL_TEST_NOW_EPOCH` (wall-clock base advancing with the monotonic clock for
   daemon/export/report), `MTRTOOL_TEST_REPORT_PREP_DELAY_MS` (slow async report preparation),
   `MTRTOOL_TEST_STATE_LOAD_DELAY_MS`, `MTRTOOL_TEST_STATE_LOAD_BARRIER`, `MTRTOOL_TEST_RECEIPT_DELAY_MS`,
-  `MTRTOOL_TEST_RECEIPT_BARRIER`, `MTRTOOL_TEST_PREP_INTENT_BARRIER`.
+  `MTRTOOL_TEST_RECEIPT_BARRIER`, `MTRTOOL_TEST_PREP_INTENT_BARRIER`,
+  `MTRTOOL_TEST_PREP_STATE_LOAD_DELAY_MS`, `MTRTOOL_TEST_PREP_STATE_LOAD_BARRIER` (preparation-worker-only slow
+  state load), `MTRTOOL_TEST_PREP_LOCK_FD_DELAY_MS` (delay lock-fd transfer), `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER`
+  (prep worker exits after taking the lock without sending a usable header).
 - Fault/barrier hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`,
   `MTRTOOL_TEST_APPEND_DIR_BARRIER`, `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`,
   `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`, `MTRTOOL_TEST_FINALIZE_BARRIER`, `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`,
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
-  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`.
+  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_ROOT_FSYNC_ERRNO`, `MTRTOOL_TEST_LOCK_FD_TRUNCATE`,
+  `MTRTOOL_TEST_PREP_SKIP_LOCK_FD`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`.
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
@@ -180,6 +184,38 @@ rely on them in production:
   AF_NETLINK`, `RestrictRealtime`, `LockPersonality`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`;
   `PrivateDevices` is deliberately not enabled (GPU `/dev/nvidia*` and `/sys/class/drm` access). Real service
   start/stop remains maintainer-verified; `systemd-analyze verify` is checked offline.
+
+### v0.5.4 daily report state-machine hardening batch
+
+- **Delivery failure classification:** Feishu async/sync outcomes are classified before recording state. Only
+  definite non-delivery (validation/launch failure, connection/URL/TLS setup failure, explicit non-2xx HTTP
+  response, or a complete JSON body with numeric non-zero `code`/`StatusCode`) records retryable `failed`.
+  Timeouts, signals/cancels, interrupted transfers, empty/truncated/missing-status/malformed/unparseable responses
+  record `unknown` and are never auto-retried, consistently across daemon normal poll, shutdown poll/cancel, and
+  manual `report --send` (`feishu_last_failure_definite()`).
+- **Prep failure conservative merge:** a prep worker exiting before a usable header no longer overwrites the date
+  record. The finalizer preserves existing `delivered`/`unknown`/`intent` and newer `failed` attempts (no downgrade,
+  no retry-state/event pollution); only absent/same-or-older failed dates become retryable `failed`.
+- **Shutdown lock-fd/intent race:** prep cancel kills the worker and loops until reaped while continuously draining
+  the `SCM_RIGHTS` socket; the matching-token intent is rolled back under `report.lock` (restoring prior failed
+  metadata or removing the fresh intent) regardless of whether the fd arrived. Missing/truncated lock-fd transfer
+  (`MSG_CTRUNC`) refuses to send and restores retryable state.
+- **Legacy `report.pending` migration:** the decision path reads the old single-slot file: `status=attempt` /
+  `delivered` migrate to `unknown` / `delivered` date records, `status=failed` migrates to a `failed` record
+  (keeping attempt/backoff), malformed content conservatively marks today `unknown`; the legacy file is removed
+  only after the durable record write. Manual recovery by removing the date record remains available.
+- **Scheduling/persistence fixes:** legacy `state`/`report.receipt`/`report_sent` proof backfills delivered records
+  for all proven dates including prior dates (fixing the `REPORT_REC_NONE` branch); `unknown`/`intent` suppression
+  is keyed by the affected report date and paced monotonically (clock rollback no longer suppresses other dates);
+  corrupt-scan diagnostics report actual corrupt entry name(s), not today's filename; canonical decimal record
+  fields reject leading zeros.
+- **Durability/shutdown budget:** `storage_ensure_dirs()` re-fsyncs the storage root on persistence paths (and
+  parent dirs on component creation); diagnostic event appends run after the durable result is published and the
+  finalizer child is detached/reaped off the `report.lock` path so a held event lock cannot delay lock release or
+  later reports; shutdown fallback keeps the captured failure completion timestamp; manual sync failure backoff
+  uses send completion time (bounded monotonic elapsed from attempt start); a live finalizer is only polled during
+  shutdown (never raced by a second parent write) and the bounded 3 s budget then exits 1 leaving the last durable
+  record consistent for recovery.
 
 ## 3. Collectors, metrics, and TUI
 
@@ -227,11 +263,11 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (version 0.5.3):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (version 0.5.4):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
   green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.3` mark; help/about shows only `mtrtool 0.5.3`
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.4` mark; help/about shows only `mtrtool 0.5.4`
   (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
@@ -416,7 +452,10 @@ created on demand with mode `0700`, files with `0600`:
   FIFOs/symlinks without blocking. State/meta/archive/receipt updates use exclusive dirfd temp names
   (`openat(O_CREAT|O_EXCL|O_NOFOLLOW, 0600)`; collision retries a new unique name), `fsync`, `renameat`, and directory
   fsync, replacing a final symlink entry without following its target. The storage root is normalized and walked
-  component-by-component from `/` with `openat(O_DIRECTORY|O_NOFOLLOW)`; `mkdirat` runs on the validated parent dirfd.
+  component-by-component from `/` with `openat(O_DIRECTORY|O_NOFOLLOW)`; `mkdirat` runs on the validated parent dirfd
+  and its parent directory is fsynced after creation. `storage_ensure_dirs()` re-fsyncs the storage root on every
+  persistence/retry path (even when root/subdirs already exist) so created/replaced child entries are durable; a
+  root fsync failure returns `STORAGE_ERR_IO` and aborts the write without sending.
   Lock acquisition registers the validated root dirfd + dev/ino in an active-root binding tied to lock lifetime
   (refcounted across locks, never evicted); later root opens revalidate the no-symlink walk and dev/ino identity and use
   a dup of the pinned fd (fork children revalidate/compare identity). Replacing an ancestor with a symlink or another
@@ -496,35 +535,49 @@ created on demand with mode `0700`, files with `0600`:
   `prev_attempt`/`prev_started_ts`/`prev_updated_ts` for restoring prior failed metadata on pre-send cancellation.
   Every write is a full-byte temp-file write + file `fsync` + `renameat` + strict directory `fsync` (errors such as
   `EINVAL`/`EROFS`/`EBADF` are never ignored); a failed write refuses to start curl and records an error. Parsing is
-  strict: exact canonical field order, no duplicate/unknown fields, final newline required, and truncated/trailing-
-  garbage/embedded-NUL records rejected and treated conservatively as corrupt/unreadable (daemon/manual send refused
-  with a localized manual-repair hint; never overwritten/deleted automatically).
+  strict: exact canonical field order, canonical decimal integers (single `0` accepted, leading zeros such as `01`
+  rejected), no duplicate/unknown fields, final newline required, and truncated/trailing-garbage/embedded-NUL
+  records rejected and treated conservatively as corrupt/unreadable (daemon/manual send refused with a localized
+  manual-repair hint naming the actual corrupt `report-state` entry/entries; never overwritten/deleted automatically).
 - Status semantics:
   - **intent**: pre-send intent written after report archive and before Feishu/curl; carries per-attempt `token` and
-    prior `prev_*` metadata. **unknown** records an ambiguous canceled in-flight send/unknown outcome. Both mean that
-    report date is never auto-resent and never manually resent by `report --send` across restarts, clock rollbacks or
-    day changes.
-  - **failed**: explicit/confirmed not-delivered failures store per-date attempt count and `updated_ts` = failure
-    completion time (not attempt/prep start). Enforces 5-minute (300 s) backoff and max 3 attempts per report date
-    independently; clock rollback still obeys elapsed backoff/remaining attempts.
+    prior `prev_*` metadata. **unknown** records an ambiguous canceled in-flight send or any outcome whose delivery
+    cannot be proven or disproven (curl timeout, signal/cancel, interrupted transfer, empty/truncated/missing-status/
+    malformed/unparseable response). Both mean that report date is never auto-resent and never manually resent by
+    `report --send` across restarts, clock rollbacks or day changes; daemon suppression is keyed to that report date
+    with monotonic pacing so clock rollback does not suppress other dates. Manual requests remain usable per date.
+  - **failed**: explicit/confirmed not-delivered failures (validation/launch failure, connection/URL/TLS setup
+    failure, explicit non-2xx HTTP response, or complete JSON with numeric non-zero `code`/`StatusCode`) store
+    per-date attempt count and `updated_ts` = failure completion time (not attempt/prep start; manual sync failure
+    uses bounded monotonic send duration; shutdown fallback preserves the captured completion time). Enforces
+    5-minute (300 s) backoff and max 3 attempts per report date independently; clock rollback still obeys elapsed
+    backoff/remaining attempts.
   - **delivered**: durable delivery proof independent of the legacy state watermark; old date records are retained and
     never overwritten/deleted by another date's send/failure, so D+1 writes only D+1 and a clock rollback to D still
     sees D's record. Reconciliation backfills the state watermark from delivered records.
 - Delivery flow: report text is archived to `reports/report-YYYYMMDD-HHMM.txt` (0600, fsynced atomic rename) before the
   intent record and before contacting Feishu. Success finalization writes the strict delivered record first, then
   best-effort legacy `report.receipt`/state watermark (`state` fields `last_report_date`, `pending_report_date`,
-  `report_fail_count`, `report_last_attempt_epoch`), reports the durable stage to the parent, and then attempts the
-  possibly blocking `report_sent` event append; failure finalization writes the strict failed record with completion
-  timestamp before `report_failed`/state cache. If the date-record store is unavailable until the bounded shutdown retry
-  budget expires, shutdown exits 1 leaving the durable intent/unknown record rather than relying on memory; recovery
-  restart/manual refuses resend with localized hints. Delivery succeeded but legacy watermark save failed: report
-  printed as delivered-state-failed and exit 1; later reconciliation repairs state and still refuses resend.
-- Cancellation: preparation-phase cancel before curl (phase PREP receives SIGTERM/SIGINT) kills/reaps the prep child
-  under the main-held lock, removes only this attempt's matching-token intent (or restores the previous failed
-  record/backoff metadata without consuming an attempt), releases the lock and does not block same-day restart/manual
-  catch-up. In-flight send cancellation with no captured response records `unknown` (never `failed`, never removed), so
-  it cannot be auto-retried. Synchronous shutdown fallback when the finalizer cannot launch/dies performs the same
-  `delivered`/`failed`/`unknown` transitions before legacy state/receipt updates.
+  `report_fail_count`, `report_last_attempt_epoch`), publishes the durable result to the parent, and only then
+  attempts the diagnostic `report_sent` event append in the detached finalizer child; failure finalization writes
+  the strict failed record with completion timestamp before legacy state/`report_failed` event. A held event lock
+  therefore never delays `report.lock` release or the next day's report; the child is reaped by maintenance/cancel
+  and may be killed on shutdown without losing durable proof. If the date-record store is unavailable until the
+  bounded shutdown retry budget expires, shutdown exits 1 leaving the last durable intent/unknown/failed/delivered
+  record rather than relying on memory; recovery restart/manual refuses resend with localized hints. Delivery
+  succeeded but legacy watermark save failed: report printed as delivered-state-failed and exit 1; later
+  reconciliation repairs state and still refuses resend.
+- Cancellation: preparation-phase cancel before curl (phase PREP receives SIGTERM/SIGINT) kills the prep child,
+  loops until it is reaped while draining any late lock fd, and rolls back only this attempt's matching-token intent
+  under `report.lock` (removing it or restoring previous failed/backoff metadata without consuming an attempt) even
+  when the fd arrived in the kill gap or was never transferred; it then releases the lock and does not block
+  same-day restart/manual catch-up. A prep child reporting `lock_held` without a confirmed parent-received lock fd
+  aborts safely (no curl) and restores retryable state. In-flight send cancellation with no captured response
+  records `unknown` (never `failed`, never removed), so it cannot be auto-retried; completed definite failures are
+  `failed`, completed uncertain failures are `unknown`. Synchronous shutdown fallback when the finalizer cannot
+  launch/dies performs the same `delivered`/`failed`/`unknown` transitions before legacy state/receipt updates,
+  preserving the captured failure completion timestamp and never starting a second write while a live finalizer is
+  still running (bounded polling; timeout kills the worker and exits 1 with the last durable record intact).
 - Scheduling is a cheap local cache/time check in the sampling loop: before `daily_time`/while cached state says not
   due, `report_async_begin()` performs no storage I/O (no `report.lock` open/PID write, no state load/merge, no
   receipt/event/date-record scan). Once locally due, it launches an async preparation child that opens/writes PID
@@ -537,29 +590,33 @@ created on demand with mode `0700`, files with `0600`:
   phase is asynchronous; all completion outcomes transition the date record in the async finalize worker (or sync
   fallback at shutdown) while the parent retains `report.lock` and polls non-blocking read/`waitpid(WNOHANG)`. The
   shutdown/cancel path polls an already-completed-but-unpolled send first and uses current wall time as completion
-  timestamp (keeping `report_date` as the scheduled date for cross-midnight placement); `daemon_stop` is written by a
-  bounded child. No-data 24 h skips write `report_skipped`, leave record/state untouched, and report exit 1.
+  timestamp at that detection point (keeping `report_date` as the scheduled date for cross-midnight placement);
+  fallback finalization of an already captured outcome keeps that earlier completion timestamp. `daemon_stop` is
+  written by a bounded child. No-data 24 h skips write `report_skipped`, leave record/state untouched, and report
+  exit 1.
 - Manual `report --send`: takes `report.lock`, re-reads state fresh, reconciles receipt/events and date records,
   refuses same-date resend/intent/unknown/failed backoff/cap with localized errors (exit 1), archives then sends via
   Feishu, records durable proof, and prints localized success (exit 0) or redacted failure (exit 1). Manual send
-  ignores `report.enabled` (explicit user request), and a failure records retry state for the daemon. The daemon daily
-  report and `report` share `report_generate()`.
+  ignores `report.enabled` (explicit user request), and a definite failure records retry state for the daemon using
+  failure completion time; uncertain failures record `unknown`. The daemon daily report and `report` share
+  `report_generate()`.
 - **Manual operator handling (daemon and `report --send` hints):** verify Feishu first. If the report was
   **delivered**, do NOT delete `<dir>/report-state/YYYY-MM-DD` — keep the record; only with the daemon stopped and no
   concurrent send may the delivered watermark be persisted. If confirmed **not delivered**, ensure no concurrent send
   and then manually remove that date record to allow a retry. Corrupt/unreadable records use the same conservative
   branch with inspect/repair instructions. Legacy `state` fields, `report.receipt`, and `report_sent` events remain for
-  compatibility and are reconciled/backfilled from date records. An earlier intermediate `report.pending` single-slot
-  format (development round 8) was superseded by date-keyed records before merge; if such a file is found from an older
-  run, treat it as an unconfirmed send and reconcile manually.
+  compatibility and are reconciled into date records (delivered proof backfills the proven dates, including prior
+  dates). An earlier intermediate `report.pending` single-slot format (development round 8, version a5e9326) is
+  migrated by the decision path: `attempt`/`delivered` become `unknown`/`delivered` records, `failed` becomes a
+  `failed` record, malformed content conservatively blocks today as `unknown`; manual per-date recovery remains.
 - Mount comparison requires full current/previous 24 h windows and internally checks coverage against the **effective
   persisted mount cadence** `max(raw_interval_seconds, disk_usage_seconds)`: probes may run every `disk_usage_seconds`,
   but history persists at most one mount row per raw tick. Expected samples (~90% of expected), bounded max gaps (≤3×
   cadence), and coverage near both window edges are required for both windows; sparse/large-gap windows produce "no
   comparison".
-- Known remaining edge cases in this state machine (for example ambiguous curl timeout treated as retryable, prep-child
-  failure overwrite races, lock-fd transfer races, legacy `report.pending` reuse) are listed in
-  [`known-issues.md`](known-issues.md); they are not fixed in v0.4a.
+- Historical review limitations in this state machine (round-10 4 P1 / 6 P2 / 2 P3 and report-related older P2/P3)
+  were fixed in v0.5.4; remaining non-report or out-of-scope items (historical export root race, event JSON trailing
+  garbage, daemon sampling gap, large service meta batch) are tracked in [`known-issues.md`](known-issues.md).
 
 ## 8. `mtrtool export` semantics
 

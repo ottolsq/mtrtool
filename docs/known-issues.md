@@ -1,18 +1,18 @@
 # mtrtool 已知问题与技术债
 
-- 记录日期：2026-12-27
-- 适用版本：0.5.3（PR #11 分支，合并 `main` 39b0a438482736cfd0a45aeee7fb6035d32cbc07；PR #10 文档基线 0.5.1）
+- 记录日期：2026-12-28
+- 适用版本：0.5.4（第三批修复分支，基于 `main` `a144012a482b5378b9f8efd517e622498873df67`，0.5.3 PR #11 已合并）
 - 来源：v0.4a 审查遗留取自 `/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`
   （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-27 对当前维护者主机的核对；其余缺口来自代码/文档盘点与路线图取舍。
-- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）的修复与取舍见第 7 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
-- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；`docs/architecture*.md` 保持逐字未改；版本号 0.5.3。
+- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批修复见第 8 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
+- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.4。
 - 安全说明：文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
 ## 总览
 
 | 分类 | 条目概况 | 性质 | 建议优先级 |
 |---|---|---|---|
-| 1. v0.4a 审查遗留 | 4 P1 未修；16 P2 + 5 P3 中部分在 0.5.3 修复/缓解，其余未修 | 已确认代码缺陷（v0.4a merge 时接受为已知限制） | 最高：优先简化日报状态机 |
+| 1. v0.4a 审查遗留 | 0.5.4 修复全部 4 P1、10 个 report/测试相关 P2 与 5 个 P3；剩余 4 个非 report/范围外 P2 未修 | 已确认代码缺陷（v0.4a merge 时接受为已知限制） | 中：剩余 4 项按需处理；日报状态机已加固 |
 | 2. 部署与运行观察 | 6 项（2026-12-27 核对） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
 | 3. 真实环境未验证项 | 已验证 2 类；仍未验证 5 类 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
 | 4. 功能与架构缺口 | OOM 快照、事件 TUI、GPU 历史等 | backlog/有意取舍，非缺陷 | 低到中：按路线图 |
@@ -23,7 +23,7 @@
 - 记录日期：2026-12-23
 - 对应版本：v0.4a（PR #5，合并到 `main` 的提交 `1a0beb4680c67398f755f38d03487c38f9381079`）
 - 处置：以下条目在 v0.4a 合并时由维护者决定不再修复，**merge 时已接受为已知限制**，留待后续跟进。
-- 状态（2026-12-27 核对，0.5.3 PR #11 更新）：4 个 P1 与未标注的 P2/P3 仍未修复；第 1.5 节中标注 0.5.3 的条目已修复或缓解（详见第 7 节）；本文仅汇总，不重新验证这些审查结论。
+- 状态（2026-12-28 核对，0.5.4 第三批更新）：第 1.2 节 4 个 P1、第 1.3 节 6 个 P2、第 1.4 节 2 个 P3、第 1.6 节 3 个测试 P3，以及 report 相关旧 P2 #1/#8/#9 已在 0.5.4 修复（见第 8 节）；第 1.5 节其余 4 项（旧 P2 #3/#4/#6/#7）仍保留未修。
 - 影响范围：限于极端日报状态机场景（在途取消、跨日/时钟回拨、并发与关停持久化、崩溃/慢 fsync、旧存储复用）、存储
   边界（符号链接/目录身份替换、损坏或畸形记录、锁 fd 传递、大服务快照资源）与测试细节；正常采集、告警、历史读写、
   `export` 与日报主流程不在这些条目范围内。
@@ -41,72 +41,73 @@
 | 更早已豁免（第 7–8 轮，扣除被重构消除的 1 个 P2） | 0 | 10 | 3 |
 | **合计（merge 时已接受为已知限制）** | **4** | **16** | **5** |
 
-即：最终未解决为第 10 轮新增的 4 P1 + 6 P2 + 2 P3，加上此前保留豁免的 10 P2 + 3 P3；合计 4 P1 + 16 P2 + 5 P3。
+即：0.5.4 已修复全部 4 P1 + 6 P2 + 2 P3（第 10 轮新增）与旧 P2 #1/#8/#9、旧 P3 三项；当前仍未修仅剩旧 P2 #3（导出根身份竞态）/ #4（事件 JSON 垃圾后缀）/ #6（daemon sampling gap）/ #7（大服务 meta 批量 RSS）4 项。历史合计 4 P1 + 16 P2 + 5 P3 中 4 P1 + 12 P2 + 5 P3 已处理。
 
-### 1.2 最终第 10 轮未解决 P1（4 项，merge 时已接受为已知限制）
+### 1.2 最终第 10 轮 P1（4 项，0.5.4 已全部修复）
 
 审查对象：第 9 轮日期键控状态机重构后的 head `bd2e0f131acde3cb386d4a234997d1a8231a3c3e`。以下 4 项未被后续提交修复：
 
-1. **`src/report.c:4772-4775` — curl 超时/无可用响应被当作可重试 `failed`。** `FEISHU_ASYNC_FAILED` 在正常轮询、
+1. **（0.5.4 已修复）`src/report.c:4772-4775` — curl 超时/无可用响应被当作可重试 `failed`。** `FEISHU_ASYNC_FAILED` 在正常轮询、
    关停轮询和手动路径都按可重试失败处理；飞书可能已经接收，但重试会重复发送日报。只有确认未送达时才应记为 `failed`，
    否则应记为 `unknown`。
-2. **`src/report.c:4463-4468` — 准备子进程在返回可用 header 前退出会无条件覆盖当天记录。** 父进程收到 `PREP_FAILED`
+2. **（0.5.4 已修复）`src/report.c:4463-4468` — 准备子进程在返回可用 header 前退出会无条件覆盖当天记录。** 父进程收到 `PREP_FAILED`
    时不知道子进程是否已经拿锁、查过凭证或建过 attempt；finalizer 随后无条件覆盖日期记录，可能把已有 `delivered`/
    `unknown` 证据改成可重试失败。
-3. **`src/report.c:5053-5062` — 关停阶段锁 fd 传递竞态与 reap 循环提前退出。** 关停只在杀 prep worker 前尝试收取锁
+3. **（0.5.4 已修复）`src/report.c:5053-5062` — 关停阶段锁 fd 传递竞态与 reap 循环提前退出。** 关停只在杀 prep worker 前尝试收取锁
    FD；若 worker 在此间隙发送 FD 并提交 intent，父进程因 `lock_held` 仍为 false 而跳过回滚，随后关闭 socket 释放锁，
    导致没有 curl 运行但重启后拒发该日期；20 ms reap 循环也可能在 worker 仍存活时退出。
-4. **`src/report.c:2684-2687` — 复用旧 storage 时未检查旧记录。** 决策路径只读新 `report-state/`，不检查上一版本
+4. **（0.5.4 已修复）`src/report.c:2684-2687` — 复用旧 storage 时未检查旧记录。** 决策路径只读新 `report-state/`，不检查上一版本
    （`a5e9326`）使用的 `report.pending`；若旧 daemon 以 `status=attempt` 退出且飞书可能已接收，新版本会重发。需要迁移
    或对该日期拒发直到人工处理。
 
-### 1.3 第 10 轮新增 P2（6 项，merge 时已接受为已知限制）
+### 1.3 第 10 轮新增 P2（6 项，0.5.4 已全部修复）
 
-1. **手动 `report --send` 退避起点取错。** 使用调用开始时间而非失败完成时间，慢失败后冷却期被提前。
-2. **关停兜底时间戳取错。** 写入 later shutdown time，而不是已捕获的失败完成时刻。
-3. **storage 根未重新 fsync。** 目录已存在时重试没有重新 fsync storage 根（`mkdir` 后掉电风险）。
-4. **legacy 证明回填分支不触发。** legacy `state`/`report.receipt`/事件证明存在、但日期记录缺失时，回填分支因
+1. **（0.5.4 已修复）手动 `report --send` 退避起点取错。** 使用调用开始时间而非失败完成时间，慢失败后冷却期被提前。
+2. **（0.5.4 已修复）关停兜底时间戳取错。** 写入 later shutdown time，而不是已捕获的失败完成时刻。
+3. **（0.5.4 已修复）storage 根未重新 fsync。** 目录已存在时重试没有重新 fsync storage 根（`mkdir` 后掉电风险）。
+4. **（0.5.4 已修复）legacy 证明回填分支不触发。** legacy `state`/`report.receipt`/事件证明存在、但日期记录缺失时，回填分支因
    `REPORT_REC_NONE` 不触发。
-5. **`unknown`/`intent` 抑制范围过宽。** 按墙钟 deadline 全局应用而非仅针对该日期；时钟回拨可长期抑制 daemon 日报
+5. **（0.5.4 已修复）`unknown`/`intent` 抑制范围过宽。** 按墙钟 deadline 全局应用而非仅针对该日期；时钟回拨可长期抑制 daemon 日报
    （手动路径不受影响）。
-6. **损坏扫描报错文件名错误。** 报错显示今天的文件名，而非真正失败的条目。
+6. **（0.5.4 已修复）损坏扫描报错文件名错误。** 报错显示今天的文件名，而非真正失败的条目。
 
-### 1.4 第 10 轮新增 P3（2 项，merge 时已接受为已知限制）
+### 1.4 第 10 轮新增 P3（2 项，0.5.4 已修复）
 
-1. **数据记录解析拒绝非规范十进制字段**（如 `version=01` 或补零字段）。
-2. **新回归测试 wait 时长缺陷**（多处使用以秒计的差点，可达约 83 分钟），应限制等待时间。
+1. **（0.5.4 已修复）数据记录解析拒绝非规范十进制字段**（如 `version=01` 或补零字段）。
+2. **（0.5.4 已修复）新回归测试 wait 时长缺陷**（多处使用以秒计的差点，可达约 83 分钟），应限制等待时间。
 
-### 1.5 更早已豁免 P2（10 项，merge 时已接受为已知限制）
+### 1.5 更早已豁免 P2（10 项；0.5.3 修复 3 项，0.5.4 修复 report 相关 3 项，剩余 4 项未修）
 
 以下条目来自第 7–8 轮评审（PR #5 合并前记录的 11 个 P2 中，原 P2 #6 已被第 9 轮重构消除，剩余 10 项）：
 
-1. **（原 P2 #1，0.5.3 部分缓解）`src/report.c:3350-3356`** — 正常运行时 `report_finalize_step()` 在 durable state 已确认后仍等待诊断
+1. **（原 P2 #1，0.5.4 已修复）`src/report.c:3350-3356`** — 正常运行时 `report_finalize_step()` 在 durable state 已确认后仍等待诊断
    事件 append 完成才释放 in_flight/`report.lock`；事件锁长期被占时后续日报无法开始、手动发送等锁超时。建议把诊断
-   事件 append 与 report lock 解耦（独立重试或丢弃）。0.5.3 已将诊断事件/历史/事件写锁统一为 200 ms 有界等待
-   （超时/EINTR 跳过写入并返回 `STORAGE_ERR_LOCKED`，不再无限阻塞），但尚未完全与 report lock 解耦，保留。
+   事件 append 与 report lock 解耦（独立重试或丢弃）。0.5.3 将诊断事件/历史/事件写锁统一为 200 ms 有界等待；
+   0.5.4 进一步将 finalizer 结果（含 durable 证明）在诊断事件 append 之前发布并释放 `report.lock`，finalizer 子进程
+   转入后台回收，事件锁长期占用不再阻塞后续日报/手动发送（见第 8 节）。
 2. **（原 P2 #2，0.5.3 已修复/缓解）`src/daemon.c:1336-1345`** — 启动当天事件日志已被锁时，同步启动事件 append 在 `flock(LOCK_EX)` 等待
    且 `storage_event_append()` 对 EINTR 重试，stop 信号无法中断启动等待并持有实例锁；应保留启动失败检查但限定/可中断
    锁等待，让显式停止能干净退出。0.5.3 已改为 200 ms 有界等待（EINTR 立即返回，超时返回错误），启动事件失败会快速
    报错释放实例锁，显式停止可及时响应；有界等待/诊断事件测试已覆盖。
-3. **（原 P2 #3）`src/history.c:736-739`** — 导出别名检查先固定输出父目录，之后才打开配置的 storage 路径；若 storage
+3. **（原 P2 #3，仍未修）`src/history.c:736-739`** — 导出别名检查先固定输出父目录，之后才打开配置的 storage 路径；若 storage
    根在此期间被替换，检查比对错误根而读取来自新根，可能覆盖原目录存储文件。应把检查与历史读取绑定到同一已验证 storage
    身份并覆盖根替换测试。
-4. **（原 P2 #4，0.5.3 仅加行上限，未完全修复）`src/storage.c:2711-2721`** — 事件读取用 `nread` 拒绝内嵌 NUL，但合法 JSON 对象后跟非 NUL 垃圾后缀的
+4. **（原 P2 #4，0.5.3 仅加行上限，仍未完全修复）`src/storage.c:2711-2721`** — 事件读取用 `nread` 拒绝内嵌 NUL，但合法 JSON 对象后跟非 NUL 垃圾后缀的
    换行终止行仍会交给 `event_line_cb()`（`src/report.c:497` 只抽 ts/type），畸形 alert/sampling_gap 行仍影响日报统计；
    应校验完整 JSON 对象后再计数并加无 NUL 垃圾后缀测试。0.5.3 增加了超长行整体跳过与内嵌 NUL 跳过，但垃圾后缀完整
    JSON 校验仍未实现，保留。
 5. **（原 P2 #5，0.5.3 已修复）`src/storage.c:2809-2818`** — `storage_state_load()` 丢弃 `nread`，按 C 字符串解析状态行；含合法日期
    后接 NUL 的损坏水位可通过日历检查并持续抑制日报。应在解析前拒绝内嵌 NUL 并加二进制 state 回归测试。0.5.3 已在解析前
    按 `nread` 跳过内嵌 NUL/超长行，并新增二进制 state 回归测试；原始状态行身份字段保持严格校验。
-6. **（原 P2 #7）`src/daemon.c:1516-1524`** — 当 `interval_seconds=30`、`raw_interval_seconds=5` 时，20 秒停顿可能在
+6. **（原 P2 #7，仍未修）`src/daemon.c:1516-1524`** — 当 `interval_seconds=30`、`raw_interval_seconds=5` 时，20 秒停顿可能在
    下一次采集到期前结束；该历史 tick 走 no-new-sample 分支并重置 `last_healthy_mono`，不检查超时，停顿未报
    `sampling_gap`；空 tick 推进健康基线前也要检查循环停顿。
-7. **（原 P2 #8）`src/daemon.c:892-905`** — 启动/服务大变动时每个变化身份暂存到 `storage_service_meta_t` 数组（每条
+7. **（原 P2 #8，仍未修）`src/daemon.c:892-905`** — 启动/服务大变动时每个变化身份暂存到 `storage_service_meta_t` 数组（每条
    内嵌 4096B path）；4096 个活跃服务时仅批次就 >16MB，daemon 超过 15MB RSS 目标；应暂存紧凑字符串或流式 upsert，
    并测量初始大服务快照峰值 RSS。
-8. **（原 P2 #9）`src/report.c:3476-3483`** — daemon 在 `recvmsg` 时若 fd 上限触发 `MSG_CTRUNC`，锁 FD 被丢弃但分支仍
+8. **（原 P2 #9，0.5.4 已修复）`src/report.c:3476-3483`** — daemon 在 `recvmsg` 时若 fd 上限触发 `MSG_CTRUNC`，锁 FD 被丢弃但分支仍
    信 `pm->lock_held`，可能无 `report.lock` 启动 curl，并发 `report --send` 可重复投递；需确认收到锁 fd 后才继续。
-9. **（原 P2 #10）`src/report.c:3922-3925`** — 关停 3 秒时若 live finalizer 仍在写，daemon 会同步启动第二次持久化写入，
+9. **（原 P2 #10，0.5.4 已修复）`src/report.c:3922-3925`** — 关停 3 秒时若 live finalizer 仍在写，daemon 会同步启动第二次持久化写入，
    慢 fsync 可阻塞关停超出预算；应继续只轮询 worker，把回退持久化放后台。
 10. **（原 P2 #11，0.5.3 已修复）`systemd/mtrtool.service:34`** — `KillMode=process` 在 daemon 异常被 kill 时不清理仍在运行的 curl/
     mount probe/NVIDIA probe（未设 parent-death signal），探针可残留、in-flight POST 可在跟踪进程退出后继续；建议
@@ -114,13 +115,13 @@
     `KillMode=mixed` 并增加沙箱项，同时为 curl/mount helper/nvidia-smi 设置 `PR_SET_PDEATHSIG` + parent race 检查与
     FD 卫生；需维护者重装 unit 后实机验证。
 
-### 1.6 更早已豁免 P3（3 项，merge 时已接受为已知限制）
+### 1.6 更早已豁免 P3（3 项，0.5.4 已修复）
 
-1. **（原 P3 #1）`tests/test_unit.c:15570-15576`** — 启动事件失败测试只匹配中英文片段，未断言完整本地化诊断行，错误
+1. **（原 P3 #1，0.5.4 已修复）`tests/test_unit.c:15570-15576`** — 启动事件失败测试只匹配中英文片段，未断言完整本地化诊断行，错误
    前缀/额外诊断仍可通过。
-2. **（原 P3 #2）`tests/test_unit.c:15390-15399`** — 慢 state 测试等待的 marker 同时会被启动对账写，可能未真正到达
+2. **（原 P3 #2，0.5.4 已修复）`tests/test_unit.c:15390-15399`** — 慢 state 测试等待的 marker 同时会被启动对账写，可能未真正到达
    due preparation worker 的 slow state read；应使用 preparation 专用 marker 或先完成启动对账再跨过截止时间。
-3. **（原 P3 #3）`tests/test_unit.c:15854-15856`** — missing-event 测试若事件日志未创建，循环等待以秒计差点 33 分钟；
+3. **（原 P3 #3，0.5.4 已修复）`tests/test_unit.c:15854-15856`** — missing-event 测试若事件日志未创建，循环等待以秒计差点 33 分钟；
    应限制为 2 秒。
 
 ## 2. 部署与运行观察（2026-12-27 核对，非代码缺陷）
@@ -129,13 +130,13 @@
 
 1. **运行版本落后于仓库：已安装二进制与 systemd daemon 仍为 0.4.0。**
    - 现状：`/usr/local/bin/mtrtool --version` 为 0.4.0（安装时间 2026-12-23 13:39），systemd daemon 自 2026-12-23 13:42 起运行；
-     本地/远端仓库 `main` 已到 0.5.1（含 v0.4b 五页 TUI 等改动），PR #11 分支为 0.5.2/0.5.3 修复版。
+     本地/远端仓库 `main` 已到 0.5.3（PR #11 已合并），当前第三批修复分支为 0.5.4。
    - 建议：需要时由维护者手动安装并重启（本次文档任务不执行）：
      ```sh
      make
      sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
      sudo systemctl restart mtrtool.service
-     /usr/local/bin/mtrtool --version   # 合并 PR #11 后期望 0.5.3
+     /usr/local/bin/mtrtool --version   # 合并 0.5.4 后期望 0.5.4
      ```
 2. **`systemd/mtrtool.service` 的 `KillMode=process`（对应第 1.5 节第 10 条；0.5.3 已修改 unit，待重装验证）。**
    - 现状：unit 仍为 `KillMode=process`。daemon 异常被 kill 时可能残留 curl、挂载探测与 `nvidia-smi` 子进程（未设 parent-death signal），
@@ -186,6 +187,9 @@
 - **0.5.3 systemd 沙箱与 KillMode=mixed**：离线 `systemd-analyze verify` 已通过（仅既有无关 `tat_agent` 提示），但新 unit 的
   `ProtectSystem=strict`/`ProtectHome`/`PrivateTmp`/`ProtectControlGroups`/`MemoryDenyWriteExecute` 等限制与强制停止清理仍需
   维护者实机安装验证；PR #11 的 Feishu/curl/GPU 路径仍只用 fake curl/fixtures/注入时钟验证。
+- **0.5.4 日报状态机修复**：失败分类（`unknown`/`failed`）、prep/关停锁 fd/intent 竞态、旧 `report.pending` 迁移、按日期抑制、
+  事件锁解耦、关停预算与时间戳等仅由 fake curl/fixtures/注入时钟与故障注入测试验证；真实主机时钟回拨/极端跨日、真实 Feishu
+  端点超时/限频/断网与真实 systemd 关停时序仍待维护者实机复核。
 
 ## 4. 功能与架构缺口（backlog/取舍，非缺陷）
 
@@ -213,9 +217,10 @@
 
 ## 6. 后续跟进与优先级建议
 
-- **最高优先（代码缺陷）**：先评估并简化 `src/report.c` 的日报状态机（尤其是 4 个 P1：超时/无响应归类、prep 退出覆盖记录、关停锁 fd 竞态、旧 storage 复用），
-  消除跨日/在途取消/关停持久化的重复投递或拒发风险；再处理 storage/daemon 边界与锁 fd、大服务快照等 P2。
-- **运行与运维（近期可做）**：合并 PR #11 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.3，
+- **剩余代码缺陷（中优先）**：0.5.4 已修复日报状态机 4 个 P1、第 10 轮 6 个 P2/2 个 P3 与 report 相关旧 P2 #1/#8/#9/测试 P3；
+  剩余 4 项为旧 P2 #3（history 导出根身份竞态）、#4（事件 JSON 垃圾后缀完整校验）、#6（daemon sampling gap）、#7（大服务 meta 批量 RSS），
+  按需处理；`report.c` 拆分仍为后续工程任务。
+- **运行与运维（近期可做）**：合并 0.5.4 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.4，
   重装加固后的 unit 并重启；`KillMode=mixed` 与 parent-death 已实现待实机验证；持续观察 `MemoryMax=64M` 与峰值；
   将 webhook 迁移到 0600 的 `feishu.env` 或调整权限警告；
   评估发送退避加抖动/限频告警；在 2026-12-30 左右核对首次 7 天留存清理结果与稳态磁盘占用。
@@ -225,7 +230,7 @@
   Docker 容器名映射、精确公网/内网带宽口径、配置热加载与 `mtrtool doctor`、多告警通道、多机/Web UI（另行设计）。
 - **工程质量**：为仓库引入 CI（至少 `make test` 与文档检查）；增加 README 长度/格式护栏（如 `make check-docs` 或测试断言）；
   评估拆分 `report.c` 等大文件，并在不破坏“架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
-- 上述 v0.4a 审查遗留条目留待后续版本按优先级逐项评估；其中日报取消/未知状态与跨日状态机相关项优先级最高，存储边界与测试细节项次之。
+- 0.5.4 已按优先级修复日报状态机与 report 相关边界/测试条目（见第 8 节）；剩余旧 P2 #3/#4/#6/#7 留待后续版本按需处理。
 - PR #10 文档整理未修改任何代码或测试；PR #11 的 0.5.2/0.5.3 修复项与本地验证见第 7 节，未标注的 v0.4a 审查项未重新验证。
 - 文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
@@ -259,9 +264,10 @@
 
 ### 7.3 仍未修复 / 保留项（摘要）
 
-- 第 1.2 节 4 个 P1 日报状态机项、第 1.3 节 6 个 P2、第 1.4 节 2 个 P3、第 1.6 节 3 个 P3 仍未修复；
-  第 1.5 节中仅 P2 #2/#5/#10 已修复、P2 #1 部分缓解，其余 P2（导出根身份、事件 JSON 垃圾后缀、sampling gap、
-  服务 meta RSS、MSG_CTRUNC、关停兜底持久化）仍未修复；第 1.5 节保留原记录作为历史。
+- PR #11 合并时第 1.2 节 4 个 P1、第 1.3 节 6 个 P2、第 1.4 节 2 个 P3、第 1.6 节 3 个 P3 仍未修复；
+  第 1.5 节中 P2 #2/#5/#10 已修复、P2 #1 部分缓解，其余 P2（导出根身份、事件 JSON 垃圾后缀、sampling gap、
+  服务 meta RSS、MSG_CTRUNC、关停兜底持久化）仍未修复。0.5.4 已继续修复其中 report/测试相关条目，见第 8 节；
+  第 7 节保留原记录作为历史。
 - 0.5.3 仅新增事件行长/NUL 上限，未实现完整 JSON 对象校验；日报状态机未重写；历史/事件锁超时策略为跳过写入并
   返回 `STORAGE_ERR_LOCKED`，事件锁长期被占时诊断事件可能失败但不阻塞采样/退出。
 
@@ -275,3 +281,47 @@
   `ProtectControlGroups`/`MemoryDenyWriteExecute`/`KillMode=mixed` 对挂载探测与 nvidia-smi 的影响）；PR #11 改动后的
   Feishu 签名/HTTPS/curl 路径在真实端点的复验（既有每日报告真实投递已按第 3.1 节验证）；真实告警触发、真实 GPU 硬件、
   真实 7 天留存/7d 历史、真实物理终端 TUI 与主机时钟回拨/极端跨日场景。
+
+## 8. v0.5.4（第三批）日报状态机与 report 边界修复、取舍与验证
+
+以下为分支 `ottolsq/mtrtool-report-p1` 在 0.5.3 基础上完成的第三批修复；未做 GPT/codex 审查。
+
+### 8.1 已修复（逐条对应第 1 节）
+
+- **第 1.2 节 P1（4 项）**：
+  1. curl 超时/空响应/部分响应/连接中断/不可解析响应等不确定结果统一记 `unknown`（不自动重发），仅确认未送达
+     （校验/启动失败、连接/URL/TLS、明确非 2xx HTTP 或完整 JSON 数值非零业务码）记可重试 `failed`；daemon 正常轮询、
+     关停轮询/取消与手动 `report --send` 一致（`feishu_last_failure_definite()`）。
+  2. prep 子进程在返回可用 header 前退出时 finalizer 保守合并日期记录：保留已存在的 `delivered`/`unknown`/`intent`
+     与更晚 attempt，仅无更强证据时写 `failed`，不污染旧 state。
+  3. 关停 prep 取消在 kill 后循环 reap 并持续收锁 FD；无论 FD 是否到达，均在持有 `report.lock` 下回滚本次
+     matching-token intent（恢复上次 failed 或移除），避免“无 curl 但记录不可重试”。
+  4. 决策路径检查旧版 `report.pending`（a5e9326 格式）：`attempt`/`delivered` → `unknown`/`delivered` 日期记录，
+     `failed` → `failed` 记录，畸形 → 当日 `unknown`；持久化记录成功后才移除旧文件，保留按日期删除记录的人工入口。
+- **第 1.3 节 P2（6 项）**：手动 `report --send` 失败时间戳改为失败完成时刻（基于单调耗时的有界偏移）；
+  关停兜底沿用已捕获的失败完成时刻；`storage_ensure_dirs()` 每次持久化/重试都重新 fsync storage 根并在创建路径
+  组件时 fsync 父目录；legacy state/receipt/事件证明可为缺失日期（含更早日期）回填 `delivered` 记录（修复
+  `REPORT_REC_NONE` 分支）；`unknown`/`intent` 抑制按日期 + 单调时钟，时钟回拨/未来记录不影响其他日期；
+  损坏扫描错误显示实际损坏条目名（支持多日期/非法文件名）。
+- **第 1.4 节 P3（2 项）**：日期记录严格规范十进制（拒绝 `version=01`/前导零，单 `0` 接受）；
+  测试中按秒计的毫秒常量等待（可达约 83 分钟）改为 2–5 秒有界超时。
+- **第 1.5 节旧 P2（report 相关 3 项）**：原 P2 #1 诊断事件 append 已完全在 durable 结果/释放 `report.lock` 之后
+  由后台 finalizer 子进程执行并有界回收；原 P2 #9 检查 `MSG_CTRUNC`/缺少锁 FD，未确认锁 FD 时安全失败不发送并恢复
+  intent；原 P2 #10 关停只轮询 live finalizer，不并发二次写入，3 秒预算到期退出 1 且保留最后持久化记录一致。
+- **第 1.6 节测试 P3（3 项）**：启动事件失败断言完整本地化诊断行；慢 state 测试改用 preparation 专用 marker/延迟；
+  missing-event 等测试等待上限改为 2 秒（并修全同类毫秒/秒混用等待）。
+
+### 8.2 仍未修 / 未验证
+
+- **仍未修：** 第 1.5 节旧 P2 #3（历史导出根身份竞态）、#4（事件 JSON 合法对象后垃圾后缀完整校验）、
+  #6（daemon sampling gap）、#7（大服务 meta 批量 RSS）；`report.c` 仍未拆分。
+- **未验证（维护者实机）：** 0.5.4 的日报状态机修复仅由 fake curl、fixtures、注入时钟与并发/故障注入测试验证；
+  真实主机时钟回拨/极端跨日、真实 Feishu 端点超时/限频/断网恢复、真实 systemd 关停时序仍待维护者实机复核。
+
+### 8.3 本地验证
+
+- `make clean && make` 零警告（仅 `-lncursesw -lcrypto -lm`）；`ASAN_OPTIONS=detect_leaks=1
+  UBSAN_OPTIONS=print_stacktrace=1 make test` 全量通过、无 sanitizer 报告（含新增 round-11 失败分类、prep/关停竞态、
+  旧 pending 迁移、legacy 回填、按日期抑制/损坏条目、root fsync、规范十进制、事件锁解耦、锁 FD 截断/缺失、
+  时间戳/关停预算测试；关键用例重复运行 3 次）。
+- `git diff --check` 通过、工作区干净、`docs/architecture*.md` 未改、README 行数/字节/行宽预算通过。

@@ -875,8 +875,10 @@ static void make_snippet(const char *body, const char *secret,
 typedef struct {
     int code_present;
     int code_is_zero;
+    int code_is_num;
     int status_present;
     int status_is_zero;
+    int status_is_num;
 } resp_status_t;
 
 static void resp_skip_ws(const char **pp) {
@@ -1140,9 +1142,11 @@ static int resp_parse_object(const char **pp, int depth, int top,
             if (is_code) {
                 st->code_present = 1;
                 st->code_is_zero = is_num && is_zero;
+                st->code_is_num = is_num;
             } else {
                 st->status_present = 1;
                 st->status_is_zero = is_num && is_zero;
+                st->status_is_num = is_num;
             }
         } else {
             if (!resp_parse_value(&p, depth + 1, 0, NULL, NULL, NULL)) {
@@ -1225,7 +1229,10 @@ static int resp_parse_value(const char **pp, int depth, int top,
 /* Return 1 only when body is a complete, valid JSON object whose top-level
  * "code" or "StatusCode" member is the numeric value 0. Strings such as "0",
  * booleans, null, nested values and malformed/trailing input are rejected. */
-static int response_has_success(const char *body) {
+/* Classify a Feishu response body: 1 = explicit success (numeric code or
+ * StatusCode == 0), 2 = explicit failure (numeric code or StatusCode != 0),
+ * 0 = missing, malformed, truncated or otherwise not interpretable. */
+static int response_classify(const char *body) {
     if (!body) return 0;
     const char *p = body;
     resp_skip_ws(&p);
@@ -1235,8 +1242,55 @@ static int response_has_success(const char *body) {
     if (!resp_parse_object(&p, 0, 1, &st)) return 0;
     resp_skip_ws(&p);
     if (*p != '\0') return 0;
-    return (st.code_present && st.code_is_zero) ||
-           (st.status_present && st.status_is_zero);
+    if ((st.code_present && st.code_is_zero) ||
+        (st.status_present && st.status_is_zero)) {
+        return 1;
+    }
+    if ((st.code_present && st.code_is_num && !st.code_is_zero) ||
+        (st.status_present && st.status_is_num && !st.status_is_zero)) {
+        return 2;
+    }
+    return 0;
+}
+
+/* 1 when the last send failed in a way that proves the request was not
+ * accepted (validation/launch/connect/TLS failure, explicit HTTP or Feishu
+ * rejection); 0 when delivery is uncertain (timeout, truncated/malformed
+ * response, connection interrupted after sending, signal/cancel). */
+static int g_last_failure_definite = 0;
+
+int feishu_last_failure_definite(void) {
+    return g_last_failure_definite;
+}
+
+static int curl_exit_definite(int code) {
+    switch (code) {
+    case 1:   /* unsupported protocol */
+    case 2:   /* failed initialization */
+    case 3:   /* URL malformed */
+    case 5:   /* proxy resolve failure */
+    case 6:   /* host resolve failure */
+    case 7:   /* connection failed */
+    case 35:  /* SSL connect error */
+    case 51:  /* peer certificate/transfer */
+    case 53:  /* SSL engine not found */
+    case 54:  /* SSL engine set failure */
+    case 58:  /* client certificate */
+    case 59:  /* SSL cipher */
+    case 60:  /* peer certificate verification */
+    case 64:  /* use SSL failed */
+    case 66:  /* SSL engine init */
+    case 77:  /* CA certificate */
+    case 80:  /* SSL shutdown */
+    case 83:  /* issuer check */
+    case 90:  /* pinned key */
+    case 91:  /* invalid cert status */
+    case 126: /* cannot execute */
+    case 127: /* executable not found */
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static void job_close_fds(void) {
@@ -1347,6 +1401,7 @@ static void job_evaluate(int status) {
     char msg[FEISHU_MSG_MAX];
     msg[0] = '\0';
     int success = 0;
+    int definite_failure = 0;
     if (g_job.killed) {
         i18n_format_for(lang, msg, sizeof(msg), "feishu.err.timeout",
                          g_job.timeout_int);
@@ -1364,18 +1419,23 @@ static void job_evaluate(int status) {
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.err.response_truncated"));
         } else if (http_status < 200 || http_status > 299) {
+            definite_failure = 1;
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.http_status",
                              http_status);
-        } else if (response_has_success(g_job.output)) {
-            success = 1;
-            snprintf(msg, sizeof(msg), "%s",
-                     i18n_get_for(lang, "feishu.result.ok"));
-        } else if (out_snippet[0] == '\0') {
-            snprintf(msg, sizeof(msg), "%s",
-                     i18n_get_for(lang, "feishu.err.response_empty"));
         } else {
-            i18n_format_for(lang, msg, sizeof(msg),
-                             "feishu.err.response_not_ok", out_snippet);
+            int cls = response_classify(g_job.output);
+            if (cls == 1) {
+                success = 1;
+                snprintf(msg, sizeof(msg), "%s",
+                         i18n_get_for(lang, "feishu.result.ok"));
+            } else if (out_snippet[0] == '\0') {
+                snprintf(msg, sizeof(msg), "%s",
+                         i18n_get_for(lang, "feishu.err.response_empty"));
+            } else {
+                definite_failure = (cls == 2) ? 1 : 0;
+                i18n_format_for(lang, msg, sizeof(msg),
+                                 "feishu.err.response_not_ok", out_snippet);
+            }
         }
     } else if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
@@ -1384,9 +1444,11 @@ static void job_evaluate(int status) {
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.timeout",
                              g_job.timeout_int);
         } else if (diag[0] != '\0') {
+            definite_failure = curl_exit_definite(code);
             i18n_format_for(lang, msg, sizeof(msg),
                              "feishu.err.curl_exit_snippet", code, diag);
         } else {
+            definite_failure = curl_exit_definite(code);
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.curl_exit",
                              code);
         }
@@ -1400,6 +1462,7 @@ static void job_evaluate(int status) {
     scrub_into(msg, g_job.secret, g_job.webhook, redacted, g_job.message,
                sizeof(g_job.message));
     g_job.success = success;
+    g_last_failure_definite = success ? 0 : definite_failure;
 }
 
 static void job_kill_and_reap_bounded(pid_t pid) {
@@ -1782,6 +1845,7 @@ void feishu_cancel_async(void) {
     g_job.active = 0;
     g_job.pid = 0;
     g_state = FEISHU_ASYNC_IDLE;
+    g_last_failure_definite = 0;
 }
 
 int feishu_send_alert(const config_t *cfg, const feishu_alert_t *alert,
@@ -1870,6 +1934,9 @@ int feishu_send_test(const config_t *cfg, char *errbuf, size_t errbuf_sz) {
 int feishu_send_text_async(const config_t *cfg, const char *text,
                            char *errbuf, size_t errbuf_sz) {
     if (errbuf && errbuf_sz > 0) errbuf[0] = '\0';
+    /* Any early validation/launch failure happens before a request bytes are
+       sent; job_evaluate overwrites this with the response-based outcome. */
+    g_last_failure_definite = 1;
     i18n_lang_t lang;
     int vrc = validate_send_config(cfg, &lang, errbuf, errbuf_sz);
     if (vrc != MTRTOOL_OK) return vrc;

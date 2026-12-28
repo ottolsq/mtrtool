@@ -1417,9 +1417,11 @@ int daemon_run(const config_t *cfg) {
             report_attempt_result_t rres;
             if (report_async_poll(cfg, lang, wall, &report_ctx, &rres)) {
                 if (rres.state_corrupt) {
-                    const char *sd = rres.pending_date[0]
-                                         ? rres.pending_date
-                                         : rres.today_date;
+                    const char *sd =
+                        rres.corrupt_entry[0]
+                            ? rres.corrupt_entry
+                            : (rres.pending_date[0] ? rres.pending_date
+                                                    : rres.today_date);
                     stderr_fmt(lang, "daemon.report.state_corrupt", sd,
                                cfg->storage_dir, sd);
                 } else if (rres.pending_unconfirmed) {

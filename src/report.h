@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "common.h"
 #include "config.h"
@@ -99,6 +100,7 @@ typedef struct {
     int pending_backoff;  /* failed date record enforces backoff/max cap */
     int state_corrupt;    /* strict date-record store is corrupt/unreadable */
     char pending_date[16];
+    char corrupt_entry[128]; /* actual corrupt/unreadable report-state entry */
     int64_t now_epoch;
     int64_t window_start;
     int64_t window_end;
@@ -121,10 +123,18 @@ typedef struct {
     int lock_held;       /* report.lock is held (main-held fd or legacy holder) */
     int lock_fd;         /* main process-owned report.lock fd (SCM_RIGHTS) */
     int lock_sock;       /* parent end of prep-worker lock-fd transfer socket */
+    int lock_fd_failed;  /* lock fd truncated/missing; refuse to send */
     int lock_holder_pid; /* prep child kept alive until parent releases lock */
     int lock_holder_fd;  /* control pipe write end: close to release holder */
     int64_t next_begin_epoch; /* cheap backoff after lock busy/error */
     int64_t pending_unconfirmed_until; /* cheap suppression after record block */
+    double next_begin_mono; /* monotonic short backoff (not wall clock) */
+    double scan_incomplete_until_mono; /* monotonic pacing after scan error */
+    double corrupt_retry_until_mono; /* monotonic pacing after corrupt scan */
+    char pending_block_date[16]; /* per-date unknown/intent suppression */
+    double pending_block_until_mono;
+    pid_t detached_pids[4]; /* finalized children appending diagnostic events */
+    int detached_count;
     int attempt_num;
     int64_t attempt_ts;
     uint64_t attempt_token;

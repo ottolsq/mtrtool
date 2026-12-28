@@ -457,6 +457,14 @@ static int open_validated_dir_abs(const char *abs_path, int create,
                 errno = saved;
                 return -1;
             }
+            /* Persist the new directory entry in its parent before using it. */
+            if (fsync(cur) != 0 && errno != EINVAL && errno != EROFS &&
+                errno != EBADF) {
+                int saved = errno;
+                close(cur);
+                errno = saved;
+                return -1;
+            }
             next = openat(cur, comp,
                           O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         }
@@ -704,6 +712,32 @@ int storage_ensure_dirs(const char *storage_dir, char *errbuf,
             return STORAGE_ERR_IO;
         }
         close(sfd);
+    }
+    /* Even when the root and all subdirectories already existed, re-fsync
+       the storage root before retry/persistence work so child entries
+       created/replaced since the previous run are durable across power
+       loss. */
+    {
+        const char *rfe = util_test_env("MTRTOOL_TEST_ROOT_FSYNC_ERRNO");
+        int frc;
+        if (rfe && *rfe) {
+            errno = atoi(rfe);
+            frc = -1;
+        } else {
+            frc = fsync(rootfd);
+        }
+        if (frc != 0 && errno != EINVAL && errno != EROFS &&
+            errno != EBADF) {
+            int saved = errno;
+            if (errbuf && errbuf_sz) {
+                snprintf(errbuf, errbuf_sz,
+                         "%s: root fsync failed: %s", abs_path,
+                         strerror(saved));
+            }
+            close(rootfd);
+            errno = saved;
+            return STORAGE_ERR_IO;
+        }
     }
     close(rootfd);
     return STORAGE_OK;

@@ -23,7 +23,7 @@
 #include "util.h"
 
 /*
- * ncursesw TUI (v0.4b / version 0.5.3).
+ * ncursesw TUI (v0.4b / version 0.5.4).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)
