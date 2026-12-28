@@ -2476,18 +2476,24 @@ static int report_record_scan(const config_t *cfg, const char *today,
     if (!cfg || !cfg->storage_enabled) return STORAGE_OK;
     int dfd = -1;
     if (report_records_dir_open(cfg, 0, &dfd) != STORAGE_OK) {
+        report_diag("scan dir_open_fail dir=%s errno=%d(%s)",
+                    cfg->storage_dir, errno, strerror(errno));
         if (io_error) *io_error = 1;
         return STORAGE_ERR_IO;
     }
     if (dfd < 0) return STORAGE_OK;
     int dupfd = dup(dfd);
     if (dupfd < 0) {
+        report_diag("scan dup_fail dir=%s errno=%d(%s)", cfg->storage_dir,
+                    errno, strerror(errno));
         close(dfd);
         if (io_error) *io_error = 1;
         return STORAGE_ERR_IO;
     }
     DIR *dir = fdopendir(dupfd);
     if (!dir) {
+        report_diag("scan fdopendir_fail dir=%s errno=%d(%s)",
+                    cfg->storage_dir, errno, strerror(errno));
         close(dupfd);
         close(dfd);
         if (io_error) *io_error = 1;
@@ -2497,6 +2503,10 @@ static int report_record_scan(const config_t *cfg, const char *today,
         errno = 0;
         struct dirent *ent = readdir(dir);
         if (!ent) {
+            if (errno != 0) {
+                report_diag("scan readdir_err dir=%s errno=%d(%s)",
+                            cfg->storage_dir, errno, strerror(errno));
+            }
             if (errno != 0 && io_error) *io_error = 1;
             break;
         }
@@ -2504,6 +2514,8 @@ static int report_record_scan(const config_t *cfg, const char *today,
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         if (strncmp(name, ".tmp-", 5) == 0) continue;
         if (strlen(name) != 10 || !report_valid_dash_date(name)) {
+            report_diag("scan invalid_name dir=%s len=%zu name=%s",
+                        cfg->storage_dir, strlen(name), name);
             if (any_corrupt) *any_corrupt = 1;
             if (corrupt_entry) {
                 report_corrupt_append(corrupt_entry, corrupt_entry_sz, name);
@@ -2512,7 +2524,11 @@ static int report_record_scan(const config_t *cfg, const char *today,
         }
         report_date_record_t rec;
         int found = 0;
+        errno = 0;
         int r = report_record_read_at(dfd, name, &rec, &found);
+        report_diag("scan read dir=%s name=%s r=%d found=%d errno=%d(%s)",
+                    cfg->storage_dir, name, r, found, errno,
+                    strerror(errno));
         if (r != REPORT_REC_OK || !found) {
             if (any_corrupt) *any_corrupt = 1;
             if (corrupt_entry) {
@@ -2530,6 +2546,11 @@ static int report_record_scan(const config_t *cfg, const char *today,
             snprintf(max_delivered, 16, "%s", rec.date);
         }
     }
+    report_diag("scan done dir=%s corrupt=%d io=%d today_found=%d max=%s",
+                cfg->storage_dir, any_corrupt ? *any_corrupt : -1,
+                io_error ? *io_error : -1,
+                today_found ? *today_found : -1,
+                max_delivered ? max_delivered : "");
     closedir(dir);
     close(dfd);
     return STORAGE_OK;
@@ -3157,11 +3178,19 @@ static void report_record_decide(const config_t *cfg, int64_t now_epoch,
     memset(d, 0, sizeof(*d));
     char today[16];
     format_today_date(now_epoch, today);
+    report_diag("decide start dir=%s now=%lld today=%s last=%s pending=%s",
+                cfg ? cfg->storage_dir : "?", (long long)now_epoch, today,
+                state ? state->last_report_date : "?",
+                state ? state->pending_report_date : "?");
     if (!today[0]) {
         d->not_due = 1;
         return;
     }
-    if (report_legacy_pending_migrate(cfg, now_epoch, state, d)) return;
+    if (report_legacy_pending_migrate(cfg, now_epoch, state, d)) {
+        report_diag("decide legacy_migrate_corrupt entry=%s io=%d",
+                    d->corrupt_entry, d->state_io);
+        return;
+    }
     if (state && state->last_report_date[0] != '\0') {
         report_legacy_backfill_date(cfg, state->last_report_date, now_epoch);
     }
