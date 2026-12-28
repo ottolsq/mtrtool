@@ -408,6 +408,16 @@ int daemon_is_sampling_gap(double prev_mono, double mono,
     return 0;
 }
 
+int daemon_gap_tick_advance(double *last_healthy_mono, double mono,
+                            int raw_interval_seconds,
+                            double *out_gap_seconds) {
+    if (!last_healthy_mono) return 0;
+    int gap = daemon_is_sampling_gap(*last_healthy_mono, mono,
+                                     raw_interval_seconds, out_gap_seconds);
+    *last_healthy_mono = mono;
+    return gap;
+}
+
 /* ---------------- alerts dispatch ---------------- */
 
 typedef struct {
@@ -598,6 +608,29 @@ typedef struct {
     uint64_t tick;
 } svc_meta_cache_t;
 
+/* Bounded compact service-meta batch: store hash + short heap strings for
+ * only the entries still pending in the current batch (never N x 4 KiB path
+ * structs), flushing in atomic upsert chunks when either limit is reached. */
+#define SVC_META_BATCH_MAX_ITEMS 256
+#define SVC_META_BATCH_MAX_BYTES (256u * 1024u)
+
+typedef struct {
+    char hash[STORAGE_HASH_HEX_SIZE];
+    char *path;
+    char *name;
+    size_t bytes;
+} svc_meta_pending_t;
+
+typedef struct {
+    svc_meta_pending_t *items;
+    size_t count;
+    size_t cap;
+    size_t bytes;
+    size_t total_batches;
+    size_t max_batch_items;
+    size_t max_batch_bytes;
+} svc_meta_batch_t;
+
 typedef struct {
     double last_host_sample_mono;
     double last_services_sample_mono;
@@ -607,6 +640,7 @@ typedef struct {
     size_t disk_ts_count;
     daemon_svc_ts_map_t svc_ts;
     svc_meta_cache_t meta_cache;
+    svc_meta_batch_t meta_batch;
     int last_history_ok;
     double last_healthy_mono;
 } history_state_t;
@@ -615,6 +649,22 @@ typedef struct {
     int attempted;
     int host_ok;
 } history_write_result_t;
+
+static void daemon_note_healthy_tick(const config_t *cfg, i18n_lang_t lang,
+                                     int64_t wall, double mono,
+                                     int raw_interval,
+                                     history_state_t *hist) {
+    double gap = 0.0;
+    if (daemon_gap_tick_advance(&hist->last_healthy_mono, mono, raw_interval,
+                                &gap)) {
+        storage_event_extra_t extra;
+        memset(&extra, 0, sizeof(extra));
+        extra.has_gap_seconds = 1;
+        extra.gap_seconds = gap;
+        daemon_event(cfg, lang, wall, "sampling_gap", "warn",
+                     "event.sampling_gap", &extra);
+    }
+}
 
 static double *mount_ts_slot(history_state_t *hist, const char *hash) {
     for (size_t i = 0; i < hist->mount_ts_count; i++) {
@@ -855,6 +905,23 @@ static void svc_meta_clear(svc_meta_cache_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
+static void svc_meta_batch_reset(svc_meta_batch_t *b) {
+    if (!b) return;
+    for (size_t i = 0; i < b->count; i++) {
+        free(b->items[i].path);
+        free(b->items[i].name);
+    }
+    b->count = 0;
+    b->bytes = 0;
+}
+
+static void svc_meta_batch_free(svc_meta_batch_t *b) {
+    if (!b) return;
+    svc_meta_batch_reset(b);
+    free(b->items);
+    memset(b, 0, sizeof(*b));
+}
+
 typedef struct {
     const config_t *cfg;
     history_state_t *hist;
@@ -862,13 +929,43 @@ typedef struct {
     double mono_now;
     i18n_lang_t lang;
     throttle_t *th;
-    storage_service_meta_t *items;
-    size_t count;
-    size_t cap;
+    svc_meta_batch_t *batch;
+    int meta_failed;
+    int meta_error;
     uint64_t meta_tick;
-    int oom;
     int svc_failures;
 } service_persist_ctx_t;
+
+static int persist_service_meta_flush(service_persist_ctx_t *pc) {
+    svc_meta_batch_t *b = pc->batch;
+    if (!b || b->count == 0) return STORAGE_OK;
+    storage_service_meta_view_t views[SVC_META_BATCH_MAX_ITEMS];
+    size_t n = b->count;
+    if (n > SVC_META_BATCH_MAX_ITEMS) n = SVC_META_BATCH_MAX_ITEMS;
+    for (size_t i = 0; i < n; i++) {
+        views[i].hash = b->items[i].hash;
+        views[i].path = b->items[i].path ? b->items[i].path : "";
+        views[i].name = b->items[i].name ? b->items[i].name : "";
+    }
+    if (n > b->max_batch_items) b->max_batch_items = n;
+    if (b->bytes > b->max_batch_bytes) b->max_batch_bytes = b->bytes;
+    int rc = storage_meta_upsert_services_view(pc->cfg->storage_dir, views,
+                                               n);
+    if (rc == STORAGE_OK) {
+        b->total_batches++;
+        for (size_t i = 0; i < n; i++) {
+            /* Cache is an optimization; next tick retries if this fails. */
+            (void)svc_meta_set(&pc->hist->meta_cache, b->items[i].hash,
+                               b->items[i].path, b->items[i].name,
+                               pc->meta_tick);
+        }
+    } else {
+        pc->meta_failed = 1;
+        if (!pc->meta_error) pc->meta_error = rc;
+    }
+    svc_meta_batch_reset(b);
+    return rc;
+}
 
 static int persist_service_cb(const collectors_service_sample_t *sample,
                               const char *path, void *user) {
@@ -890,23 +987,51 @@ static int persist_service_cb(const collectors_service_sample_t *sample,
             meta_changed = 0;
         }
     }
-    if (meta_changed) {
-        if (pc->count == pc->cap) {
-            size_t ncap = pc->cap ? pc->cap * 2 : 64;
-            storage_service_meta_t *ni =
-                realloc(pc->items, ncap * sizeof(*ni));
-            if (!ni) {
-                pc->oom = 1;
-                return 0;
-            }
-            pc->items = ni;
-            pc->cap = ncap;
+    if (meta_changed && !pc->meta_failed && pc->batch) {
+        svc_meta_batch_t *b = pc->batch;
+        size_t plen = strlen(safe_path);
+        size_t nlen = strlen(s->name);
+        size_t entry_bytes =
+            sizeof(svc_meta_pending_t) + plen + 1 + nlen + 1;
+        if (b->count > 0 &&
+            (b->count >= SVC_META_BATCH_MAX_ITEMS ||
+             b->bytes + entry_bytes > SVC_META_BATCH_MAX_BYTES)) {
+            (void)persist_service_meta_flush(pc);
         }
-        storage_service_meta_t *sm = &pc->items[pc->count++];
-        memset(sm, 0, sizeof(*sm));
-        snprintf(sm->hash, sizeof(sm->hash), "%s", hash);
-        copy_str_n(sm->path, sizeof(sm->path), safe_path);
-        copy_str_n(sm->name, sizeof(sm->name), s->name);
+        if (!pc->meta_failed) {
+            if (b->count == b->cap) {
+                size_t ncap = b->cap ? b->cap * 2 : 64;
+                if (ncap > SVC_META_BATCH_MAX_ITEMS) {
+                    ncap = SVC_META_BATCH_MAX_ITEMS;
+                }
+                svc_meta_pending_t *ni =
+                    realloc(b->items, ncap * sizeof(*ni));
+                if (!ni) {
+                    pc->meta_failed = 1;
+                    if (!pc->meta_error) pc->meta_error = STORAGE_ERR_NOMEM;
+                } else {
+                    b->items = ni;
+                    b->cap = ncap;
+                }
+            }
+        }
+        if (!pc->meta_failed) {
+            char *p = strdup(safe_path);
+            char *nm = strdup(s->name);
+            if (!p || !nm) {
+                free(p);
+                free(nm);
+                pc->meta_failed = 1;
+                if (!pc->meta_error) pc->meta_error = STORAGE_ERR_NOMEM;
+            } else {
+                svc_meta_pending_t *it = &b->items[b->count++];
+                memcpy(it->hash, hash, sizeof(it->hash));
+                it->path = p;
+                it->name = nm;
+                it->bytes = entry_bytes;
+                b->bytes += entry_bytes;
+            }
+        }
     }
 
     double st = sample->sample_time > 0.0 ? sample->sample_time : pc->mono_now;
@@ -990,6 +1115,25 @@ static void daemon_test_dump_cache(history_state_t *hist) {
             "lookup_meta=%d lookup_ts=%d\n",
             hist->meta_cache.count, hist->meta_cache.cap,
             hist->svc_ts.count, hist->svc_ts.cap, mfound, tfound);
+    fclose(fp);
+}
+
+static void daemon_test_dump_meta_batch(history_state_t *hist) {
+    const char *path = util_test_env("MTRTOOL_TEST_DAEMON_META_STATS");
+    if (!path || path[0] == '\0') return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *fp = fdopen(fd, "a");
+    if (!fp) {
+        close(fd);
+        return;
+    }
+    fprintf(fp,
+            "meta_batches=%zu max_batch_items=%zu max_batch_bytes=%zu "
+            "pending_items=%zu pending_bytes=%zu\n",
+            hist->meta_batch.total_batches, hist->meta_batch.max_batch_items,
+            hist->meta_batch.max_batch_bytes, hist->meta_batch.count,
+            hist->meta_batch.bytes);
     fclose(fp);
 }
 
@@ -1124,39 +1268,31 @@ static history_write_result_t daemon_write_history(
         pc.mono_now = mono_now;
         pc.lang = lang;
         pc.th = th;
+        pc.batch = &hist->meta_batch;
         pc.meta_tick = ++hist->meta_cache.tick;
+        if (hist->meta_batch.count > 0) svc_meta_batch_reset(&hist->meta_batch);
         (void)collectors_ctx_for_each_service(ctx, persist_service_cb, &pc);
+        if (!pc.meta_failed) (void)persist_service_meta_flush(&pc);
+        if (pc.meta_failed || pc.meta_error) {
+            svc_meta_batch_reset(&hist->meta_batch);
+        }
         svc_ts_prune(&hist->svc_ts, pc.meta_tick);
         int meta_ok = 1;
-        if (pc.oom) {
+        if (pc.meta_failed || pc.meta_error) {
             meta_ok = 0;
             daemon_storage_error(cfg, lang, wall_now, mono_now, th,
-                                 "services meta", STORAGE_ERR_NOMEM);
-        }
-        if (pc.count > 0) {
-            rc = storage_meta_upsert_services(cfg->storage_dir, pc.items,
-                                              pc.count);
-            if (rc != STORAGE_OK) {
-                meta_ok = 0;
-                daemon_storage_error(cfg, lang, wall_now, mono_now, th,
-                                     "services meta", rc);
-            }
+                                 "services meta",
+                                 pc.meta_error ? pc.meta_error
+                                               : STORAGE_ERR_NOMEM);
         }
         if (meta_ok) {
-            for (size_t i = 0; i < pc.count; i++) {
-                if (svc_meta_set(&hist->meta_cache, pc.items[i].hash,
-                                 pc.items[i].path, pc.items[i].name,
-                                 pc.meta_tick) != 0) {
-                    /* cache is an optimization; next tick will retry meta */
-                }
-            }
             svc_meta_prune(&hist->meta_cache, pc.meta_tick);
         }
-        free(pc.items);
         if (pc.svc_failures == 0 && meta_ok) {
             hist->last_services_sample_mono = snap->services_timestamp;
         }
         daemon_test_dump_cache(hist);
+        daemon_test_dump_meta_batch(hist);
     }
     return result;
 }
@@ -1521,17 +1657,8 @@ int daemon_run(const config_t *cfg) {
             if (hres.host_ok) {
                 /* Detect stalls based on the interval since the last healthy
                    history write/tick, not merely since the last failed try. */
-                double gap = 0.0;
-                if (daemon_is_sampling_gap(hist.last_healthy_mono, mono,
-                                           raw_interval, &gap)) {
-                    storage_event_extra_t extra;
-                    memset(&extra, 0, sizeof(extra));
-                    extra.has_gap_seconds = 1;
-                    extra.gap_seconds = gap;
-                    daemon_event(cfg, lang, wall, "sampling_gap", "warn",
-                                 "event.sampling_gap", &extra);
-                }
-                hist.last_healthy_mono = mono;
+                daemon_note_healthy_tick(cfg, lang, wall, mono, raw_interval,
+                                         &hist);
                 hist.last_history_ok = 1;
             } else if (hres.attempted) {
                 /* Host write failed: keep the previous healthy baseline so a
@@ -1539,8 +1666,11 @@ int daemon_run(const config_t *cfg) {
                 hist.last_history_ok = 0;
             } else if (hist.last_history_ok) {
                 /* No new sample was due (raw_interval faster than the
-                   sampling interval); still a healthy tick. */
-                hist.last_healthy_mono = mono;
+                   sampling interval); still a healthy tick, but check the
+                   loop stall before advancing the baseline so a pause that
+                   ends before the next sample is due is still reported once. */
+                daemon_note_healthy_tick(cfg, lang, wall, mono, raw_interval,
+                                         &hist);
             }
             if (!processed_write) {
                 processed_write = 1;
@@ -1705,6 +1835,7 @@ int daemon_run(const config_t *cfg) {
     stderr_fmt(lang, "daemon.stopped");
     svc_ts_map_free(&hist.svc_ts);
     svc_meta_clear(&hist.meta_cache);
+    svc_meta_batch_free(&hist.meta_batch);
     free(mount_meta);
     if (storage_enabled) storage_lock_release(&lock);
     if (have_int) sigaction(SIGINT, &old_int, NULL);

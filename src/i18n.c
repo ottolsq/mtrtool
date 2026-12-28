@@ -258,7 +258,7 @@ static const i18n_entry_t k_entries[] = {
      "1-5 页 ←/→ 范围 ↑/↓ 选 l 语言 p 暂停 r 重置 f 刷新 ? 帮助 q 退出",
      "1-5 Pg  ←/→ Range  ↑/↓ Sel  l Lang  p Pause  r Reset  f Refresh  ? Help  q Quit"},
     {"help.title", "mtrtool 帮助", "mtrtool Help"},
-    {"help.about", "mtrtool 0.5.4", "mtrtool 0.5.4"},
+    {"help.about", "mtrtool 0.5.5", "mtrtool 0.5.5"},
     {"help.pages.title", "页面：", "Pages:"},
     {"help.pages.list",
      "1 系统（CPU/内存/Swap）  2 网络与 GPU  3 磁盘（挂载 donut）  4 磁盘 IO  5 服务",

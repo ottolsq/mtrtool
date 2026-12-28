@@ -1,34 +1,34 @@
 # mtrtool 已知问题与技术债
 
 - 记录日期：2026-12-28
-- 适用版本：0.5.4（第三批修复分支，基于 `main` `a144012a482b5378b9f8efd517e622498873df67`，0.5.3 PR #11 已合并）
+- 适用版本：0.5.5（第四批修复分支，基于 `main` `9ab5f5154de1d105ca120d6a31b3e4dc46425c61`，0.5.4 PR #12 已合并）
 - 来源：v0.4a 审查遗留取自 `/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`
   （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-27 对当前维护者主机的核对；其余缺口来自代码/文档盘点与路线图取舍。
-- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批修复见第 8 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
-- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.4。
+- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
+- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.5。
 - 安全说明：文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
 ## 总览
 
 | 分类 | 条目概况 | 性质 | 建议优先级 |
 |---|---|---|---|
-| 1. v0.4a 审查遗留 | 0.5.4 修复全部 4 P1、10 个 report/测试相关 P2 与 5 个 P3；剩余 4 个非 report/范围外 P2 未修 | 已确认代码缺陷（v0.4a merge 时接受为已知限制） | 中：剩余 4 项按需处理；日报状态机已加固 |
+| 1. v0.4a 审查遗留 | 0.5.4 修复 4 个 P1、10 个 report/测试相关 P2 与 5 个 P3；0.5.5 修复剩余 4 个旧 P2（#3/#4/#7/#8；任务条目 #3/#4/#6/#7），16 个旧 P2 全部处理完 | 已确认代码缺陷（v0.4a merge 时接受为已知限制） | 已清零：无未决 P1/P2/P3 |
 | 2. 部署与运行观察 | 6 项（2026-12-27 核对） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
 | 3. 真实环境未验证项 | 已验证 2 类；仍未验证 5 类 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
 | 4. 功能与架构缺口 | OOM 快照、事件 TUI、GPU 历史等 | backlog/有意取舍，非缺陷 | 低到中：按路线图 |
-| 5. 工程质量与流程债 | 无 CI、README 护栏、大文件等 | 工程流程债 | 中：防膨胀与回归 |
+| 5. 工程质量与流程债 | 0.5.5 已补最小 CI、`make check-docs` README 预算/链接护栏；CI 已在 GitHub Actions 远端通过；大文件拆分仍是后续工程任务 | 工程流程债 | 低到中：按需拆分 |
 
 ## 1. v0.4a 审查遗留（代码缺陷，最高优先）
 
 - 记录日期：2026-12-23
 - 对应版本：v0.4a（PR #5，合并到 `main` 的提交 `1a0beb4680c67398f755f38d03487c38f9381079`）
 - 处置：以下条目在 v0.4a 合并时由维护者决定不再修复，**merge 时已接受为已知限制**，留待后续跟进。
-- 状态（2026-12-28 核对，0.5.4 第三批更新）：第 1.2 节 4 个 P1、第 1.3 节 6 个 P2、第 1.4 节 2 个 P3、第 1.6 节 3 个测试 P3，以及 report 相关旧 P2 #1/#8/#9 已在 0.5.4 修复（见第 8 节）；第 1.5 节其余 4 项（旧 P2 #3/#4/#6/#7）仍保留未修。
+- 状态（2026-12-28 核对，0.5.5 第四批更新）：第 1.2 节 4 个 P1、第 1.3 节 6 个 P2、第 1.4 节 2 个 P3、第 1.6 节 3 个测试 P3，以及 report 相关旧 P2 #1/#8/#9 已在 0.5.4 修复（见第 8 节）；第 1.5 节其余 4 项（本文件旧 P2 #3/#4/#7/#8，对应任务条目 #3/#4/#6/#7）已在 0.5.5 修复（见第 9 节）。
 - 影响范围：限于极端日报状态机场景（在途取消、跨日/时钟回拨、并发与关停持久化、崩溃/慢 fsync、旧存储复用）、存储
   边界（符号链接/目录身份替换、损坏或畸形记录、锁 fd 传递、大服务快照资源）与测试细节；正常采集、告警、历史读写、
   `export` 与日报主流程不在这些条目范围内。
 - 行号说明：行号来自对应审查快照（候选 head 见各节），后续提交（含 v0.4b/0.5.x TUI 改动）可能移动代码位置；以条目描述为准，行号仅作定位参考，可能漂移。
-- 集中度与建议：这些遗留项集中在 `src/report.c`（约 5,621 行，占 `src/*.c` 约 24.5k 行的近四分之一）的日报状态机
+- 集中度与建议：这些遗留项集中在 `src/report.c`（约 6,375 行，占 `src/*.c` 约 26.7k 行的近四分之一）的日报状态机
   （取消/未知状态、跨日、关停持久化、重试与锁 fd 传递）及存储/守护边界。建议优先简化日报状态机，再处理存储边界与测试细节。
 - 历史说明：第 9 轮评审发现并随后修复了 5 个 P1 + 5 个新 P2；此前已记录的 1 个 P2（原 P2 #6，手动 `report --send`
   在保存失败状态前追加 `report_failed`）被第 9 轮按日期键控重构自然消除，故不计入下表。
@@ -41,7 +41,7 @@
 | 更早已豁免（第 7–8 轮，扣除被重构消除的 1 个 P2） | 0 | 10 | 3 |
 | **合计（merge 时已接受为已知限制）** | **4** | **16** | **5** |
 
-即：0.5.4 已修复全部 4 P1 + 6 P2 + 2 P3（第 10 轮新增）与旧 P2 #1/#8/#9、旧 P3 三项；当前仍未修仅剩旧 P2 #3（导出根身份竞态）/ #4（事件 JSON 垃圾后缀）/ #6（daemon sampling gap）/ #7（大服务 meta 批量 RSS）4 项。历史合计 4 P1 + 16 P2 + 5 P3 中 4 P1 + 12 P2 + 5 P3 已处理。
+即：0.5.4 修复全部 4 P1 + 6 P2 + 2 P3（第 10 轮新增）与旧 P2 #1/#8/#9、旧 P3 三项；0.5.5 修复最后 4 个旧 P2（#3 导出根身份竞态、#4 事件 JSON 垃圾后缀、#7 daemon sampling gap、#8 大服务 meta 批量 RSS，即任务条目 #3/#4/#6/#7）。历史合计 4 P1 + 16 P2 + 5 P3 已全部处理；无未决审查项。
 
 ### 1.2 最终第 10 轮 P1（4 项，0.5.4 已全部修复）
 
@@ -76,7 +76,7 @@
 1. **（0.5.4 已修复）数据记录解析拒绝非规范十进制字段**（如 `version=01` 或补零字段）。
 2. **（0.5.4 已修复）新回归测试 wait 时长缺陷**（多处使用以秒计的差点，可达约 83 分钟），应限制等待时间。
 
-### 1.5 更早已豁免 P2（10 项；0.5.3 修复 3 项，0.5.4 修复 report 相关 3 项，剩余 4 项未修）
+### 1.5 更早已豁免 P2（10 项；0.5.3 修复 3 项，0.5.4 修复 report 相关 3 项，0.5.5 修复剩余 4 项）
 
 以下条目来自第 7–8 轮评审（PR #5 合并前记录的 11 个 P2 中，原 P2 #6 已被第 9 轮重构消除，剩余 10 项）：
 
@@ -89,22 +89,24 @@
    且 `storage_event_append()` 对 EINTR 重试，stop 信号无法中断启动等待并持有实例锁；应保留启动失败检查但限定/可中断
    锁等待，让显式停止能干净退出。0.5.3 已改为 200 ms 有界等待（EINTR 立即返回，超时返回错误），启动事件失败会快速
    报错释放实例锁，显式停止可及时响应；有界等待/诊断事件测试已覆盖。
-3. **（原 P2 #3，仍未修）`src/history.c:736-739`** — 导出别名检查先固定输出父目录，之后才打开配置的 storage 路径；若 storage
-   根在此期间被替换，检查比对错误根而读取来自新根，可能覆盖原目录存储文件。应把检查与历史读取绑定到同一已验证 storage
-   身份并覆盖根替换测试。
-4. **（原 P2 #4，0.5.3 仅加行上限，仍未完全修复）`src/storage.c:2711-2721`** — 事件读取用 `nread` 拒绝内嵌 NUL，但合法 JSON 对象后跟非 NUL 垃圾后缀的
-   换行终止行仍会交给 `event_line_cb()`（`src/report.c:497` 只抽 ts/type），畸形 alert/sampling_gap 行仍影响日报统计；
-   应校验完整 JSON 对象后再计数并加无 NUL 垃圾后缀测试。0.5.3 增加了超长行整体跳过与内嵌 NUL 跳过，但垃圾后缀完整
-   JSON 校验仍未实现，保留。
+3. **（原 P2 #3，0.5.5 已修复）`src/history.c:736-739`** — 导出别名检查先固定输出父目录，之后才打开配置的 storage 路径；若 storage
+   根在此期间被替换，检查比对错误根而读取来自新根，可能覆盖原目录存储文件。0.5.5 将导出绑定到同一已验证 storage
+   根身份（dirfd/dev/ino）：别名检查、序列/元数据查询与历史读取均使用持有的 rootfd（`storage_*_at()`），并在创建临时
+   文件与提交前用 `storage_root_identity_matches()` 复核路径身份；根被替换时安全失败、不读取新根、不覆盖原目录文件（见第 9 节）。
+4. **（原 P2 #4，0.5.3 仅加行上限；0.5.5 已修复）`src/storage.c:2711-2721`** — 事件读取用 `nread` 拒绝内嵌 NUL，但合法 JSON 对象后跟非 NUL 垃圾后缀的
+   换行终止行仍会交给 `event_line_cb()`（`src/report.c:497` 只抽 ts/type），畸形 alert/sampling_gap 行仍影响日报统计。
+   0.5.5 在事件读取回调前校验整行是单个完整合法 JSON 对象（允许首尾空白、拒绝任何非空白尾随字符，严格 UTF-8/转义/
+   嵌套深度/控制字符），畸形行跳过并计入 `storage_read_stats_t.lines_rejected`；日报统计不再被污染（见第 9 节）。
 5. **（原 P2 #5，0.5.3 已修复）`src/storage.c:2809-2818`** — `storage_state_load()` 丢弃 `nread`，按 C 字符串解析状态行；含合法日期
    后接 NUL 的损坏水位可通过日历检查并持续抑制日报。应在解析前拒绝内嵌 NUL 并加二进制 state 回归测试。0.5.3 已在解析前
    按 `nread` 跳过内嵌 NUL/超长行，并新增二进制 state 回归测试；原始状态行身份字段保持严格校验。
-6. **（原 P2 #7，仍未修）`src/daemon.c:1516-1524`** — 当 `interval_seconds=30`、`raw_interval_seconds=5` 时，20 秒停顿可能在
+6. **（原 P2 #7，0.5.5 已修复；任务条目 #6）`src/daemon.c:1516-1524`** — 当 `interval_seconds=30`、`raw_interval_seconds=5` 时，20 秒停顿可能在
    下一次采集到期前结束；该历史 tick 走 no-new-sample 分支并重置 `last_healthy_mono`，不检查超时，停顿未报
-   `sampling_gap`；空 tick 推进健康基线前也要检查循环停顿。
-7. **（原 P2 #8，仍未修）`src/daemon.c:892-905`** — 启动/服务大变动时每个变化身份暂存到 `storage_service_meta_t` 数组（每条
-   内嵌 4096B path）；4096 个活跃服务时仅批次就 >16MB，daemon 超过 15MB RSS 目标；应暂存紧凑字符串或流式 upsert，
-   并测量初始大服务快照峰值 RSS。
+   `sampling_gap`。0.5.5 让无新样本的健康 tick 也经 `daemon_gap_tick_advance()` 检查 gap 并推进基线，只报告一次（见第 9 节）。
+7. **（原 P2 #8，0.5.5 已修复；任务条目 #7）`src/daemon.c:892-905`** — 启动/服务大变动时每个变化身份暂存到 `storage_service_meta_t` 数组（每条
+   内嵌 4096B path）；4096 个活跃服务时仅批次就 >16MB，daemon 超过 15MB RSS 目标。0.5.5 改为紧凑 hash + 堆字符串的
+   有界批次（≤256 项/≤256 KiB），经新 `storage_meta_upsert_services_view()` 分批原子 upsert，复用缓冲并保留去重/失败重试
+   语义；不再有 N×4096 字节同时驻留（见第 9 节）。
 8. **（原 P2 #9，0.5.4 已修复）`src/report.c:3476-3483`** — daemon 在 `recvmsg` 时若 fd 上限触发 `MSG_CTRUNC`，锁 FD 被丢弃但分支仍
    信 `pm->lock_held`，可能无 `report.lock` 启动 curl，并发 `report --send` 可重复投递；需确认收到锁 fd 后才继续。
 9. **（原 P2 #10，0.5.4 已修复）`src/report.c:3922-3925`** — 关停 3 秒时若 live finalizer 仍在写，daemon 会同步启动第二次持久化写入，
@@ -130,13 +132,13 @@
 
 1. **运行版本落后于仓库：已安装二进制与 systemd daemon 仍为 0.4.0。**
    - 现状：`/usr/local/bin/mtrtool --version` 为 0.4.0（安装时间 2026-12-23 13:39），systemd daemon 自 2026-12-23 13:42 起运行；
-     本地/远端仓库 `main` 已到 0.5.3（PR #11 已合并），当前第三批修复分支为 0.5.4。
+     本地/远端仓库 `main` 已到 0.5.4（PR #12 已合并），当前第四批修复分支为 0.5.5。
    - 建议：需要时由维护者手动安装并重启（本次文档任务不执行）：
      ```sh
      make
      sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
      sudo systemctl restart mtrtool.service
-     /usr/local/bin/mtrtool --version   # 合并 0.5.4 后期望 0.5.4
+     /usr/local/bin/mtrtool --version   # 合并 0.5.5 后期望 0.5.5
      ```
 2. **`systemd/mtrtool.service` 的 `KillMode=process`（对应第 1.5 节第 10 条；0.5.3 已修改 unit，待重装验证）。**
    - 现状：unit 仍为 `KillMode=process`。daemon 异常被 kill 时可能残留 curl、挂载探测与 `nvidia-smi` 子进程（未设 parent-death signal），
@@ -190,6 +192,9 @@
 - **0.5.4 日报状态机修复**：失败分类（`unknown`/`failed`）、prep/关停锁 fd/intent 竞态、旧 `report.pending` 迁移、按日期抑制、
   事件锁解耦、关停预算与时间戳等仅由 fake curl/fixtures/注入时钟与故障注入测试验证；真实主机时钟回拨/极端跨日、真实 Feishu
   端点超时/限频/断网与真实 systemd 关停时序仍待维护者实机复核。
+- **0.5.5 修复与构建/CI**：4 个旧 P2 修复仅由临时目录/fixtures/注入时钟/SIGSTOP/测试 barrier hooks 验证；`make check-docs`
+  与构建已在本地验证且 `.github/workflows/ci.yml` 已在 GitHub Actions 远端通过（首次 run `52213302720` 暴露 report
+  子进程 fd 0 问题，修复后重跑通过）；DT_RELR 运行时最低要求 glibc >= 2.36，未在 glibc 2.36 实机验证（本机 2.39）。
 
 ## 4. 功能与架构缺口（backlog/取舍，非缺陷）
 
@@ -207,20 +212,22 @@
 
 ## 5. 工程质量与流程债
 
-- **无 CI**：仓库无 `.github/workflows`，仅有本地 `make test`；改动依赖维护者/agent 手工执行，缺少自动化的跨提交回归与文档检查。
-- **README 无长度/格式护栏**：README 已两次膨胀、两次精简，说明缺少硬约束；建议增加 `make check-docs` 或测试断言，限制 README 行数/字节数与最大行宽，并检查文档链接。
-- **大文件维护成本**：`src/` 约 24.5k 行（`src/*.c` 实测 24,512 行，另有头文件约 2.6k 行），其中 `report.c` 5,621、`storage.c` 3,455、`collectors.c` 3,283、`ui.c` 2,332；
-  测试约 19.5k 行（`tests/test_unit.c` 实测 19,463 行）。状态机与存储/UI 逻辑集中，评审与修改成本高，后续可考虑按职责拆分（尤其是 `report.c`）。
+- **最小 CI（0.5.5 已补齐并在 GitHub Actions 通过）**：新增 `.github/workflows/ci.yml`（ubuntu-24.04：`make clean && make`、`make check-docs`、`make test SANITIZE=1`），
+  已在 GitHub Actions 远端执行（首次 run `52213302720` 暴露的 report 子进程 fd 0 问题已修复，修复后 `build-test` 通过）。
+- **README 长度/格式护栏（0.5.5 已补齐）**：新增 `make check-docs`（`scripts/check_docs.py`，同时作为 `make test` 依赖），强制
+  README.md ≤150 行/≤12,000 B/单行≤160 字符、README.zh-CN.md ≤152 行/≤12,100 B/单行≤160 字符，并检查 README/docs/CHANGELOG 本地链接目标存在。
+- **大文件维护成本**：`src/` 约 29.4k 行（`src/*.c` 实测 26,673 行，另有头文件约 2.7k 行），其中 `report.c` 6,375、`storage.c` 4,050、`collectors.c` 3,276、`ui.c` 2,382；
+  测试约 23.6k 行（`tests/test_unit.c` 实测 23,606 行）。状态机与存储/UI 逻辑集中，评审与修改成本高，后续可考虑按职责拆分（尤其是 `report.c`）。
 - **架构文档未覆盖 0.5.x TUI 细节**：`docs/architecture.md` 与 `docs/architecture-v0.4.md` 按约定保持逐字不变，因此未描述 v0.4b/0.5.x 五页 TUI 细节；
   当前实现细节记录在 `docs/implementation.md`，测试说明在 `docs/testing.md`。
 - **README 旧表述历史**：旧版 README 中的“真实 systemd／飞书投递未验证”等表述已按第 3 节与本次同步更新；历史 PR 或文档片段如仍出现，以第 3 节为准。
 
 ## 6. 后续跟进与优先级建议
 
-- **剩余代码缺陷（中优先）**：0.5.4 已修复日报状态机 4 个 P1、第 10 轮 6 个 P2/2 个 P3 与 report 相关旧 P2 #1/#8/#9/测试 P3；
-  剩余 4 项为旧 P2 #3（history 导出根身份竞态）、#4（事件 JSON 垃圾后缀完整校验）、#6（daemon sampling gap）、#7（大服务 meta 批量 RSS），
-  按需处理；`report.c` 拆分仍为后续工程任务。
-- **运行与运维（近期可做）**：合并 0.5.4 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.4，
+- **剩余代码缺陷（无未决 P1/P2/P3）**：0.5.4 已修复日报状态机 4 个 P1、第 10 轮 6 个 P2/2 个 P3 与 report 相关旧 P2 #1/#8/#9/测试 P3；
+  0.5.5 已修复最后 4 个旧 P2：#3（history 导出根身份竞态）、#4（事件 JSON 垃圾后缀完整校验）、#7（daemon sampling gap）、
+  #8（大服务 meta 批量内存），对应任务条目 #3/#4/#6/#7；`report.c` 拆分仍为后续工程任务。
+- **运行与运维（近期可做）**：合并 0.5.5 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.5，
   重装加固后的 unit 并重启；`KillMode=mixed` 与 parent-death 已实现待实机验证；持续观察 `MemoryMax=64M` 与峰值；
   将 webhook 迁移到 0600 的 `feishu.env` 或调整权限警告；
   评估发送退避加抖动/限频告警；在 2026-12-30 左右核对首次 7 天留存清理结果与稳态磁盘占用。
@@ -228,9 +235,9 @@
   长时间 7d 历史与留存；Ubuntu 26/新内核与其他文件系统/容器环境；真实主机时钟回拨/极端跨日场景。
 - **Backlog（非缺陷，按需排期）**：OOM/压力现场快照、TUI 事件页/告警标记、服务页历史、GPU 历史（含存储格式版本/迁移）、
   Docker 容器名映射、精确公网/内网带宽口径、配置热加载与 `mtrtool doctor`、多告警通道、多机/Web UI（另行设计）。
-- **工程质量**：为仓库引入 CI（至少 `make test` 与文档检查）；增加 README 长度/格式护栏（如 `make check-docs` 或测试断言）；
-  评估拆分 `report.c` 等大文件，并在不破坏“架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
-- 0.5.4 已按优先级修复日报状态机与 report 相关边界/测试条目（见第 8 节）；剩余旧 P2 #3/#4/#6/#7 留待后续版本按需处理。
+- **工程质量**：0.5.5 已引入最小 GitHub Actions CI 与 `make check-docs`（README 预算 + 本地链接护栏），首次远端 CI 暴露的 report fd 0 问题已修复并通过；
+  后续评估拆分 `report.c` 等大文件，并在不破坏“架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
+- 0.5.4 已按优先级修复日报状态机与 report 相关边界/测试条目（见第 8 节）；0.5.5 已修复剩余旧 P2、二进制超预算与文档护栏/CI（见第 9 节）。
 - PR #10 文档整理未修改任何代码或测试；PR #11 的 0.5.2/0.5.3 修复项与本地验证见第 7 节，未标注的 v0.4a 审查项未重新验证。
 - 文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
@@ -314,7 +321,7 @@
 ### 8.2 仍未修 / 未验证
 
 - **仍未修：** 第 1.5 节旧 P2 #3（历史导出根身份竞态）、#4（事件 JSON 合法对象后垃圾后缀完整校验）、
-  #6（daemon sampling gap）、#7（大服务 meta 批量 RSS）；`report.c` 仍未拆分。
+  #6（daemon sampling gap）、#7（大服务 meta 批量 RSS）；`report.c` 仍未拆分。0.5.4 时点记录保留；上述 4 项已由 0.5.5 修复（见第 9 节）。
 - **未验证（维护者实机）：** 0.5.4 的日报状态机修复仅由 fake curl、fixtures、注入时钟与并发/故障注入测试验证；
   真实主机时钟回拨/极端跨日、真实 Feishu 端点超时/限频/断网恢复、真实 systemd 关停时序仍待维护者实机复核。
 
@@ -325,3 +332,67 @@
   旧 pending 迁移、legacy 回填、按日期抑制/损坏条目、root fsync、规范十进制、事件锁解耦、锁 FD 截断/缺失、
   时间戳/关停预算测试；关键用例重复运行 3 次）。
 - `git diff --check` 通过、工作区干净、`docs/architecture*.md` 未改、README 行数/字节/行宽预算通过。
+
+## 9. v0.5.5（第四批）剩余旧 P2、二进制体积、文档护栏与 CI
+
+以下为分支 `ottolsq/mtrtool-p2-size-docs` 在 0.5.4（`main` `9ab5f5154de1d105ca120d6a31b3e4dc46425c61`）基础上完成的第四批修复；未做 GPT/codex 审查。
+
+### 9.1 已修复
+
+- **旧 P2 #3（0.5.5 已修复）导出存储根身份竞态**：`history_export_run()` 在打开/校验输出父目录前先经
+  `storage_open_root()` 固定已验证 storage 根 dirfd（含 lock 的受保护 dev/ino 身份）；别名检查、序列枚举、meta 查询与
+  历史读取全部使用同一 rootfd（新增 `storage_*_at()` API），不再按路径重新解析 storage；在临时文件创建前与
+  `renameat` 提交前用 `storage_root_identity_matches()` 复核路径身份，根被替换/移除时安全失败（alias 拒绝），不读取
+  新根、不覆盖原目录文件。测试 `export_root_identity_race` 覆盖别名检查前与别名检查后两种根替换（原目录 state 保持
+  原值、输出目标保持不变）。
+- **旧 P2 #4（0.5.3 仅加行上限；0.5.5 已修复）事件 JSON 完整校验**：`storage_read_event_lines()` 在回调前把整行校验为
+  单个完整合法 JSON 对象（允许首尾 JSON 空白、拒绝任何非空白尾随字符，严格 UTF-8、转义/代理对、控制字符与嵌套深度
+  上限），畸形行跳过并计入 `storage_read_stats_t.lines_rejected`；保留 32 KiB 行长与内嵌 NUL 拒绝。日报 alert/
+  `sampling_gap` 计数不再被“合法对象 + 非 NUL 垃圾后缀”污染。测试 `event_json_validation` 覆盖合法/尾随空白/嵌套转义、
+  垃圾后缀、双对象、非法 UTF-8、截断、孤立代理、深嵌套、尾随控制符、内嵌 NUL、超长行及 report 计数。
+- **旧 P2 #7（0.5.5 已修复；任务条目 #6）daemon no-new-sample 采样 gap**：新增 `daemon_gap_tick_advance()` 并让
+  `host_ok` 与“无新样本但健康”的 history tick 都先检查 gap 再推进 `last_healthy_mono`；`interval_seconds=30`/
+  `raw_interval_seconds=5` 下停顿在下次采集到期前结束时仍记录一次 `sampling_gap`，不会在后续 tick 重复计数。测试
+  `sampling_gap_no_new_sample` 含注入时钟 helper（正常 5s tick 序列无 gap、20s 停顿报一次、失败写不推进基线）与真实
+  SIGSTOP daemon 集成（gap_seconds≈13.x、恰好 1 条事件、未写入多余 host 记录）。
+- **旧 P2 #8（0.5.5 已修复；任务条目 #7）服务 meta 批次内存**：daemon 不再为变化身份暂存 `storage_service_meta_t`
+  （4 KiB path）数组，改为紧凑 `hash + strdup(path/name)` 的有界批次（≤256 项/≤256 KiB，缓冲数组跨 tick 复用），
+  达到上限即经新 `storage_meta_upsert_services_view()` 分批原子 upsert（保持 hash 去重/最后值胜出/失败重试与原子
+  temp+rename 语义）；峰值内存与 4096 项不再线性 17 MB 驻留。测试 `service_meta_bounded_batch` 校验 4096 个紧凑
+  view upsert 的宽松 RSS 增量（<8 MiB，ASan 下通过）、去重/非法 hash 拒绝与 300 服务 daemon 批次统计（≤256 项/≤256 KiB、
+  ≥2 批、pending 清空）。
+- **二进制体积（0.5.4 超 350,000 B 已记录；0.5.5 已修复）**：0.5.4 发布二进制实测 354,648 B，超过 350,000 B 目标。
+  0.5.5 Makefile 启用 `-Wl,-z,pack-relative-relocs`（DT_RELR），最终发布二进制 **334,240 B**（含新增代码与显式
+  hardening；低于目标 15,760 B）。A/B（同工具链）：新代码无 DT_RELR 362,840 B；DT_RELR 334,240 B；DT_RELR+LTO
+  313,760 B（LTO 已测量但未启用：DT_RELR 已满足预算且构建更简单/更少风险）。DT_RELR 要求运行时 glibc >= 2.36
+  （Ubuntu 24.04 为 2.39，加载器需支持 DT_RELR），旧 glibc 目标可 `make NO_DT_RELR=1` 关闭。未为省字节重写
+  HMAC/SHA-256 或移除 libcrypto/ncursesw/libm。
+- **显式 hardening flags**：检查当前 Ubuntu 24.04 gcc 13.3 实际 ELF 属性后，Makefile 显式固定 `-fstack-protector-strong`、
+  `-D_FORTIFY_SOURCE=3`（该工具链默认级别为 3，`-U` 后重定义以保证一致性）、`-fPIE`、`-pie -Wl,-z,relro,-z,now,-z,noexecstack`；
+  `readelf` 确认 PIE、GNU_RELRO、BIND_NOW、PT_GNU_STACK RW（不可执行）、DT_RELR、`__stack_chk_fail` 与 fortified imports。
+- **文档护栏 + 最小 CI**：新增 `scripts/check_docs.py` 与 `make check-docs`（并入 `make test`，运行 <0.1 s）：检查
+  README.md ≤150 行/≤12,000 B/单行≤160 字符、README.zh-CN.md ≤152 行/≤12,100 B/单行≤160 字符，以及 README/README.zh-CN/
+  docs/*.md/CHANGELOG.md 的本地相对 Markdown 链接目标存在；失败返回非零。新增 `.github/workflows/ci.yml`（ubuntu-24.04：
+  安装 `libncurses-dev libssl-dev`、`make clean && make`、`make check-docs`、带 sanitizer 的 `make test SANITIZE=1`）。
+- **首次远端 CI 暴露的 report 子进程 fd 0 修复**：GitHub Actions run `52213302720` 中 `report_attempt_and_cli`、
+  `daemon_integration` 与 round-11 report 测试失败，本地同命令全过；根因是 report prep/finalize 子进程关闭继承的
+  stdio（0/1/2），而 GitHub runner 工作区路径组件数奇偶与本地相反，使 `storage_open_root()` 返回 fd 1、
+  `report-state` 目录成为 fd 0；`report_record_read_at()` 用 `!dirfd` 把 fd 0 当成无效，导致合法日期记录被判
+  corrupt、failed/unknown finalize 转换持续重试并在超时路径泄漏 finalizer 对象。现改为 `dirfd < 0`，子进程关闭
+  stdio 后把 0/1/2 重定向到 `/dev/null`（不再回收为存储 fd），并新增 `report_child_fd0_record_read`（构造奇数路径
+  组件数在任意主机复现）回归测试。
+
+### 9.2 仍未修 / 未验证
+
+- **未修（后续工程任务）**：`report.c` 等大文件拆分；可选 sanitizer 子进程覆盖扩展；真实环境验证项见第 3.2 节。
+- **未验证**：DT_RELR 未在真实 glibc 2.36 主机验证（本机 glibc 2.39）；其余维护者实机项不变。`.github/workflows/ci.yml`
+  已在 GitHub Actions ubuntu-24.04 远端通过（含 apt 依赖安装、构建、文档护栏与 sanitizer 全量测试）。
+
+### 9.3 本地验证
+
+- `make clean && make` 零警告（`-Wall -Wextra -Werror`，仅 `-lncursesw -lcrypto -lm`）；最终 `./mtrtool` 334,240 B（<350,000 B）；
+  `readelf -h/-d/-l/-s` 验证 PIE、GNU_RELRO、BIND_NOW、noexec stack、DT_RELR、stack_chk 与 fortified imports；PTY/CLI 冒烟通过。
+- `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test` 全量通过、无 sanitizer 报告，含新增 4 项 P2 回归、
+  `report_child_fd0_record_read` 与 `make check-docs`；`git diff --check` 通过、工作区干净、`docs/architecture*.md` 未改；
+  CI workflow 已在 GitHub Actions ubuntu-24.04 远端通过 `build-test`；测试仅用临时目录、fixtures、fake curl、注入时钟、
+  SIGSTOP 与仅测试构建生效的 barrier/env hooks。

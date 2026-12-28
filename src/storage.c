@@ -619,6 +619,19 @@ int storage_open_root(const char *storage_dir) {
     return open_storage_root_dir(storage_dir);
 }
 
+int storage_root_identity_matches(const char *storage_dir, int rootfd) {
+    if (!storage_dir || rootfd < 0) return 0;
+    struct stat held;
+    if (fstat(rootfd, &held) != 0 || !S_ISDIR(held.st_mode)) return 0;
+    int cur = open_storage_root_dir(storage_dir);
+    if (cur < 0) return 0;
+    struct stat now;
+    int same = fstat(cur, &now) == 0 && S_ISDIR(now.st_mode) &&
+               now.st_dev == held.st_dev && now.st_ino == held.st_ino;
+    close(cur);
+    return same;
+}
+
 int storage_ensure_dirs(const char *storage_dir, char *errbuf,
                         size_t errbuf_sz) {
     if (errbuf && errbuf_sz > 0) errbuf[0] = '\0';
@@ -1186,13 +1199,10 @@ static int read_file_stream_at(int dirfd, const char *filename,
  * Build the local-date range for [start,end]. Fills start_date/end_date and
  * returns the number of days to iterate (>=1), or -1 when invalid/too long.
  */
-static int64_t date_range_for(const char *storage_dir, int64_t start,
-                              int64_t end, char start_date[STORAGE_DATE_LEN],
+static int64_t date_range_for(int64_t start, int64_t end,
+                              char start_date[STORAGE_DATE_LEN],
                               char end_date[STORAGE_DATE_LEN]) {
-    if (!storage_dir || storage_dir[0] == '\0' || start < 0 || end < 0 ||
-        start > end) {
-        return -1;
-    }
+    if (start < 0 || end < 0 || start > end) return -1;
     util_format_local_date(start, start_date);
     util_format_local_date(end, end_date);
     if (!util_date_valid(start_date) || !util_date_valid(end_date)) return -1;
@@ -1201,29 +1211,38 @@ static int64_t date_range_for(const char *storage_dir, int64_t start,
     return (int64_t)diff + 1;
 }
 
-static int read_series_range(const char *storage_dir, storage_kind_t kind,
-                             const char *series, int64_t start, int64_t end,
-                             raw_record_cb_t cb, void *user,
-                             storage_read_stats_t *stats) {
-    if (!storage_dir || (kind != STORAGE_KIND_HOST && !series)) {
-        return STORAGE_ERR_INVALID;
-    }
+static int validate_series_args(storage_kind_t kind, const char *series,
+                                int64_t start, int64_t end) {
+    if (kind != STORAGE_KIND_HOST && !series) return STORAGE_ERR_INVALID;
     if (kind == STORAGE_KIND_DISK && !valid_device_name(series)) {
         return STORAGE_ERR_INVALID;
     }
+    if (kind == STORAGE_KIND_MOUNT || kind == STORAGE_KIND_SERVICE) {
+        if (!storage_is_hash_hex(series)) return STORAGE_ERR_INVALID;
+    }
+    if (start < 0 || end < 0 || start > end) return STORAGE_ERR_INVALID;
+    return STORAGE_OK;
+}
+
+static int read_series_range_at(int rootfd, storage_kind_t kind,
+                                const char *series, int64_t start,
+                                int64_t end, raw_record_cb_t cb, void *user,
+                                storage_read_stats_t *stats) {
+    int vrc = validate_series_args(kind, series, start, end);
+    if (vrc != STORAGE_OK) return vrc;
+    if (rootfd < 0) return STORAGE_ERR_INVALID;
     char norm[STORAGE_HASH_HEX_SIZE];
     const char *use_series = series;
     if (kind == STORAGE_KIND_MOUNT || kind == STORAGE_KIND_SERVICE) {
         if (normalize_hash_hex(series, norm) != 0) return STORAGE_ERR_INVALID;
         use_series = norm;
     }
-    int hfd = open_subdir_checked(storage_dir, "history", 0);
+    int hfd = open_storage_subdir_at(rootfd, "history");
     if (hfd < 0) {
         return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     }
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
-    int64_t days = date_range_for(storage_dir, start, end, start_date,
-                                  end_date);
+    int64_t days = date_range_for(start, end, start_date, end_date);
     if (days <= 0) {
         close(hfd);
         return STORAGE_ERR_INVALID;
@@ -1268,6 +1287,21 @@ static int read_series_range(const char *storage_dir, storage_kind_t kind,
     }
     close(hfd);
     return STORAGE_OK;
+}
+
+static int read_series_range(const char *storage_dir, storage_kind_t kind,
+                             const char *series, int64_t start, int64_t end,
+                             raw_record_cb_t cb, void *user,
+                             storage_read_stats_t *stats) {
+    int vrc = validate_series_args(kind, series, start, end);
+    if (vrc != STORAGE_OK) return vrc;
+    if (!storage_dir || storage_dir[0] == '\0') return STORAGE_ERR_INVALID;
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int rc = read_series_range_at(rootfd, kind, series, start, end, cb, user,
+                                  stats);
+    close(rootfd);
+    return rc;
 }
 
 typedef struct {
@@ -1353,6 +1387,52 @@ int storage_read_service_range(const char *storage_dir,
     return read_series_range(storage_dir, STORAGE_KIND_SERVICE, hash_hex,
                              start, end, decode_service_trampoline, &ctx,
                              stats);
+}
+
+int storage_read_host_range_at(int rootfd, int64_t start, int64_t end,
+                               storage_host_cb_t cb, void *user,
+                               storage_read_stats_t *stats) {
+    if (!cb) return STORAGE_ERR_INVALID;
+    decode_cb_ctx_t ctx;
+    ctx.cb = (void *)cb;
+    ctx.user = user;
+    return read_series_range_at(rootfd, STORAGE_KIND_HOST, NULL, start, end,
+                                decode_host_trampoline, &ctx, stats);
+}
+
+int storage_read_disk_range_at(int rootfd, const char *device, int64_t start,
+                               int64_t end, storage_disk_cb_t cb, void *user,
+                               storage_read_stats_t *stats) {
+    if (!cb) return STORAGE_ERR_INVALID;
+    decode_cb_ctx_t ctx;
+    ctx.cb = (void *)cb;
+    ctx.user = user;
+    return read_series_range_at(rootfd, STORAGE_KIND_DISK, device, start, end,
+                                decode_disk_trampoline, &ctx, stats);
+}
+
+int storage_read_mount_range_at(int rootfd, const char *hash_hex,
+                                int64_t start, int64_t end,
+                                storage_mount_cb_t cb, void *user,
+                                storage_read_stats_t *stats) {
+    if (!cb) return STORAGE_ERR_INVALID;
+    decode_cb_ctx_t ctx;
+    ctx.cb = (void *)cb;
+    ctx.user = user;
+    return read_series_range_at(rootfd, STORAGE_KIND_MOUNT, hash_hex, start,
+                                end, decode_mount_trampoline, &ctx, stats);
+}
+
+int storage_read_service_range_at(int rootfd, const char *hash_hex,
+                                  int64_t start, int64_t end,
+                                  storage_service_cb_t cb, void *user,
+                                  storage_read_stats_t *stats) {
+    if (!cb) return STORAGE_ERR_INVALID;
+    decode_cb_ctx_t ctx;
+    ctx.cb = (void *)cb;
+    ctx.user = user;
+    return read_series_range_at(rootfd, STORAGE_KIND_SERVICE, hash_hex, start,
+                                end, decode_service_trampoline, &ctx, stats);
 }
 
 /* ---------------- date / series listing ---------------- */
@@ -1562,18 +1642,12 @@ static int unique_strlist_add(unique_strlist_t *list, const char *name) {
     return 0;
 }
 
-int storage_list_series(const char *storage_dir, storage_kind_t kind,
-                        storage_series_cb_t cb, void *user) {
-    if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
+static int list_series_at(int rootfd, storage_kind_t kind,
+                          storage_series_cb_t cb, void *user) {
+    if (rootfd < 0) return STORAGE_ERR_INVALID;
     if (kind == STORAGE_KIND_HOST) return STORAGE_OK;
-    int rootfd = open_storage_root_dir(storage_dir);
-    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     int hfd = open_storage_subdir_at(rootfd, "history");
-    int he = errno;
-    close(rootfd);
-    if (hfd < 0) {
-        return he == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
-    }
+    if (hfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     int dupfd = dup(hfd);
     DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
     close(hfd);
@@ -1637,6 +1711,23 @@ int storage_list_series(const char *storage_dir, storage_kind_t kind,
     }
     unique_strlist_free(&names);
     return STORAGE_OK;
+}
+
+int storage_list_series_at(int rootfd, storage_kind_t kind,
+                           storage_series_cb_t cb, void *user) {
+    if (!cb || rootfd < 0) return STORAGE_ERR_INVALID;
+    return list_series_at(rootfd, kind, cb, user);
+}
+
+int storage_list_series(const char *storage_dir, storage_kind_t kind,
+                        storage_series_cb_t cb, void *user) {
+    if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
+    if (kind == STORAGE_KIND_HOST) return STORAGE_OK;
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int rc = list_series_at(rootfd, kind, cb, user);
+    close(rootfd);
+    return rc;
 }
 
 /* ---------------- dynamic string buffer ---------------- */
@@ -2276,11 +2367,32 @@ typedef struct {
     size_t order_count;
 } svc_upsert_map_t;
 
-static void normalize_service_item(const storage_service_meta_t *in,
+typedef void (*svc_item_getter_t)(const void *items, size_t idx,
+                                  storage_service_meta_view_t *out);
+
+static void svc_get_meta_item(const void *items, size_t idx,
+                              storage_service_meta_view_t *out) {
+    const storage_service_meta_t *arr =
+        (const storage_service_meta_t *)items;
+    out->hash = arr[idx].hash;
+    out->path = arr[idx].path;
+    out->name = arr[idx].name;
+}
+
+static void svc_get_view_item(const void *items, size_t idx,
+                              storage_service_meta_view_t *out) {
+    const storage_service_meta_view_t *arr =
+        (const storage_service_meta_view_t *)items;
+    *out = arr[idx];
+}
+
+static void normalize_service_view(const storage_service_meta_view_t *in,
                                    storage_service_meta_t *out) {
     memset(out, 0, sizeof(*out));
+    const char *hash = in->hash ? in->hash : "";
     for (int k = 0; k < 16; k++) {
-        out->hash[k] = (char)tolower((unsigned char)in->hash[k]);
+        unsigned char c = (unsigned char)hash[k];
+        out->hash[k] = c ? (char)tolower(c) : '\0';
     }
     out->hash[16] = '\0';
     copy_field(out->path, sizeof(out->path), in->path);
@@ -2299,7 +2411,7 @@ static svc_upsert_slot_t *svc_upsert_find(svc_upsert_map_t *map,
 }
 
 static int svc_upsert_build_map(svc_upsert_map_t *map,
-                                const storage_service_meta_t *items,
+                                const void *items, svc_item_getter_t get,
                                 size_t count) {
     size_t cap = 16;
     while (cap < (count + 1) * 2) cap *= 2;
@@ -2314,14 +2426,16 @@ static int svc_upsert_build_map(svc_upsert_map_t *map,
     map->cap = cap;
     for (size_t i = 0; i < count; i++) {
         char norm[STORAGE_HASH_HEX_SIZE];
-        if (!storage_is_hash_hex(items[i].hash)) {
+        storage_service_meta_view_t item;
+        get(items, i, &item);
+        if (!item.hash || !storage_is_hash_hex(item.hash)) {
             free(map->slots);
             free(map->order);
             memset(map, 0, sizeof(*map));
             return STORAGE_ERR_INVALID;
         }
         for (int k = 0; k < 16; k++) {
-            norm[k] = (char)tolower((unsigned char)items[i].hash[k]);
+            norm[k] = (char)tolower((unsigned char)item.hash[k]);
         }
         norm[16] = '\0';
         size_t slot = storage_hash_fnv1a64(norm) & (cap - 1);
@@ -2374,16 +2488,17 @@ static int write_service_line_fd(int fd, const storage_service_meta_t *s) {
 
 /* Stream services.tsv in two passes (scan for change, then rewrite through an
  * atomic temp file) using a hash index for input items and one parsed row at
- * a time; never materializes a 4 KiB path struct per retained row. */
-int storage_meta_upsert_services(const char *storage_dir,
-                                 const storage_service_meta_t *items,
-                                 size_t count) {
+ * a time; never materializes a 4 KiB path struct per retained row. Inputs
+ * are read through a getter so callers can supply either full meta structs or
+ * compact views. */
+static int upsert_services_source(const char *storage_dir, const void *items,
+                                  svc_item_getter_t get, size_t count) {
     if (!storage_dir || (count > 0 && !items)) return STORAGE_ERR_INVALID;
     int meta_fd = open_subdir_checked(storage_dir, "meta", 1);
     if (meta_fd < 0) return STORAGE_ERR_IO;
     svc_upsert_map_t map;
     memset(&map, 0, sizeof(map));
-    int rc = svc_upsert_build_map(&map, items, count);
+    int rc = svc_upsert_build_map(&map, items, get, count);
     if (rc != STORAGE_OK) {
         close(meta_fd);
         return rc;
@@ -2421,8 +2536,10 @@ int storage_meta_upsert_services(const char *storage_dir,
             if (parse_service_line(line, &s) != 0) continue;
             svc_upsert_slot_t *e = svc_upsert_find(&map, s.hash);
             if (!e) continue;
+            storage_service_meta_view_t item;
+            get(items, e->item_idx, &item);
             storage_service_meta_t inorm;
-            normalize_service_item(&items[e->item_idx], &inorm);
+            normalize_service_view(&item, &inorm);
             if (strcmp(inorm.hash, s.hash) != 0 ||
                 strcmp(inorm.path, s.path) != 0 ||
                 strcmp(inorm.name, s.name) != 0) {
@@ -2490,8 +2607,10 @@ int storage_meta_upsert_services(const char *storage_dir,
                 svc_upsert_slot_t *e = svc_upsert_find(&map, s.hash);
                 if (e) {
                     if (e->emitted) continue;
+                    storage_service_meta_view_t item;
+                    get(items, e->item_idx, &item);
                     storage_service_meta_t inorm;
-                    normalize_service_item(&items[e->item_idx], &inorm);
+                    normalize_service_view(&item, &inorm);
                     rc = write_service_line_fd(tfd, &inorm);
                     e->emitted = 1;
                 } else {
@@ -2511,8 +2630,10 @@ int storage_meta_upsert_services(const char *storage_dir,
     for (size_t i = 0; rc == STORAGE_OK && i < map.order_count; i++) {
         svc_upsert_slot_t *e = &map.slots[map.order[i]];
         if (e->emitted) continue;
+        storage_service_meta_view_t item;
+        get(items, e->item_idx, &item);
         storage_service_meta_t inorm;
-        normalize_service_item(&items[e->item_idx], &inorm);
+        normalize_service_view(&item, &inorm);
         rc = write_service_line_fd(tfd, &inorm);
     }
     cleanup_set_free(&seen);
@@ -2536,12 +2657,26 @@ int storage_meta_upsert_services(const char *storage_dir,
     return rc;
 }
 
-int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
-                              storage_mount_meta_t *out) {
-    if (!storage_dir || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
+int storage_meta_upsert_services(const char *storage_dir,
+                                 const storage_service_meta_t *items,
+                                 size_t count) {
+    return upsert_services_source(storage_dir, items, svc_get_meta_item,
+                                  count);
+}
+
+int storage_meta_upsert_services_view(const char *storage_dir,
+                                      const storage_service_meta_view_t *items,
+                                      size_t count) {
+    return upsert_services_source(storage_dir, items, svc_get_view_item,
+                                  count);
+}
+
+static int meta_lookup_mount_root(int rootfd, const char *hash,
+                                  storage_mount_meta_t *out) {
+    if (rootfd < 0 || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
     char norm[STORAGE_HASH_HEX_SIZE];
     if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
-    int meta_fd = open_subdir_checked(storage_dir, "meta", 0);
+    int meta_fd = open_storage_subdir_at(rootfd, "meta");
     if (meta_fd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
     tsv_fields_t *rows = NULL;
     size_t row_count = 0;
@@ -2562,12 +2697,27 @@ int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
     return found;
 }
 
-int storage_meta_lookup_service(const char *storage_dir, const char *hash,
-                                storage_service_meta_t *out) {
+int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
+                              storage_mount_meta_t *out) {
     if (!storage_dir || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
+    int rc = meta_lookup_mount_root(rootfd, hash, out);
+    close(rootfd);
+    return rc;
+}
+
+int storage_meta_lookup_mount_at(int rootfd, const char *hash,
+                                 storage_mount_meta_t *out) {
+    return meta_lookup_mount_root(rootfd, hash, out);
+}
+
+static int meta_lookup_service_root(int rootfd, const char *hash,
+                                    storage_service_meta_t *out) {
+    if (rootfd < 0 || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
     char norm[STORAGE_HASH_HEX_SIZE];
     if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
-    int meta_fd = open_subdir_checked(storage_dir, "meta", 0);
+    int meta_fd = open_storage_subdir_at(rootfd, "meta");
     if (meta_fd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
     int fd = open_regular_at(meta_fd, "services.tsv", O_RDONLY);
     int saved = errno;
@@ -2613,6 +2763,21 @@ int storage_meta_lookup_service(const char *storage_dir, const char *hash,
     if (ferror(fp) && !found) found = STORAGE_ERR_IO;
     fclose(fp);
     return found;
+}
+
+int storage_meta_lookup_service(const char *storage_dir, const char *hash,
+                                storage_service_meta_t *out) {
+    if (!storage_dir || !storage_is_hash_hex(hash)) return STORAGE_ERR_INVALID;
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
+    int rc = meta_lookup_service_root(rootfd, hash, out);
+    close(rootfd);
+    return rc;
+}
+
+int storage_meta_lookup_service_at(int rootfd, const char *hash,
+                                   storage_service_meta_t *out) {
+    return meta_lookup_service_root(rootfd, hash, out);
 }
 
 /* ---------------- event log ---------------- */
@@ -2810,6 +2975,251 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
     return rc;
 }
 
+/* Strict validation that a complete event line is one JSON object (leading
+ * and trailing JSON whitespace allowed, any other trailing bytes rejected).
+ * Strings must be valid UTF-8 with valid JSON escapes/surrogate pairs; raw
+ * control bytes are rejected; nesting depth is bounded. */
+static void event_json_skip_ws(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    *pp = p;
+}
+
+static int event_json_utf8_advance(const unsigned char *s, size_t *adv) {
+    unsigned char c = s[0];
+    if (c < 0x80) {
+        *adv = 1;
+        return 1;
+    }
+    if (c >= 0xC2 && c <= 0xDF) {
+        if (s[1] < 0x80 || s[1] > 0xBF) return 0;
+        *adv = 2;
+        return 1;
+    }
+    if (c == 0xE0) {
+        if (s[1] < 0xA0 || s[1] > 0xBF || s[2] < 0x80 || s[2] > 0xBF) {
+            return 0;
+        }
+        *adv = 3;
+        return 1;
+    }
+    if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
+        if (s[1] < 0x80 || s[1] > 0xBF || s[2] < 0x80 || s[2] > 0xBF) {
+            return 0;
+        }
+        *adv = 3;
+        return 1;
+    }
+    if (c == 0xED) {
+        if (s[1] < 0x80 || s[1] > 0x9F || s[2] < 0x80 || s[2] > 0xBF) {
+            return 0;
+        }
+        *adv = 3;
+        return 1;
+    }
+    if (c == 0xF0) {
+        if (s[1] < 0x90 || s[1] > 0xBF || s[2] < 0x80 || s[2] > 0xBF ||
+            s[3] < 0x80 || s[3] > 0xBF) {
+            return 0;
+        }
+        *adv = 4;
+        return 1;
+    }
+    if (c >= 0xF1 && c <= 0xF3) {
+        if (s[1] < 0x80 || s[1] > 0xBF || s[2] < 0x80 || s[2] > 0xBF ||
+            s[3] < 0x80 || s[3] > 0xBF) {
+            return 0;
+        }
+        *adv = 4;
+        return 1;
+    }
+    if (c == 0xF4) {
+        if (s[1] < 0x80 || s[1] > 0x8F || s[2] < 0x80 || s[2] > 0xBF ||
+            s[3] < 0x80 || s[3] > 0xBF) {
+            return 0;
+        }
+        *adv = 4;
+        return 1;
+    }
+    return 0;
+}
+
+static int event_json_hex4(const char *p, unsigned *out) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        unsigned d;
+        if (c >= '0' && c <= '9') {
+            d = (unsigned)(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = (unsigned)(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            d = (unsigned)(c - 'A' + 10);
+        } else {
+            return 0;
+        }
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return 1;
+}
+
+static int event_json_parse_string(const char **pp) {
+    const char *p = *pp;
+    if (*p != '"') return 0;
+    p++;
+    for (;;) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\0' || c < 0x20) return 0;
+        if (c == '"') {
+            *pp = p + 1;
+            return 1;
+        }
+        if (c == '\\') {
+            p++;
+            char esc = *p;
+            if (!esc) return 0;
+            if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+                esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') {
+                p++;
+                continue;
+            }
+            if (esc != 'u') return 0;
+            unsigned cp = 0;
+            if (!event_json_hex4(p + 1, &cp)) return 0;
+            p += 5;
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                if (p[0] != '\\' || p[1] != 'u') return 0;
+                unsigned lo = 0;
+                if (!event_json_hex4(p + 2, &lo) || lo < 0xDC00 ||
+                    lo > 0xDFFF) {
+                    return 0;
+                }
+                p += 6;
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                return 0;
+            }
+            continue;
+        }
+        if (c >= 0x80) {
+            size_t adv = 0;
+            if (!event_json_utf8_advance((const unsigned char *)p, &adv)) {
+                return 0;
+            }
+            p += adv;
+            continue;
+        }
+        p++;
+    }
+}
+
+static int event_json_parse_number(const char **pp) {
+    const char *p = *pp;
+    if (*p == '-') p++;
+    if (*p == '0') {
+        p++;
+        if (*p >= '0' && *p <= '9') return 0;
+    } else if (*p >= '1' && *p <= '9') {
+        while (*p >= '0' && *p <= '9') p++;
+    } else {
+        return 0;
+    }
+    if (*p == '.') {
+        p++;
+        if (!(*p >= '0' && *p <= '9')) return 0;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!(*p >= '0' && *p <= '9')) return 0;
+        while (*p >= '0' && *p <= '9') p++;
+    }
+    *pp = p;
+    return 1;
+}
+
+static int event_json_skip_value(const char **pp, int depth) {
+    if (depth > 32) return 0;
+    event_json_skip_ws(pp);
+    const char *p = *pp;
+    if (*p == '"') return event_json_parse_string(pp);
+    if (*p == '{') {
+        p++;
+        *pp = p;
+        event_json_skip_ws(pp);
+        if (**pp == '}') {
+            (*pp)++;
+            return 1;
+        }
+        for (;;) {
+            event_json_skip_ws(pp);
+            if (!event_json_parse_string(pp)) return 0;
+            event_json_skip_ws(pp);
+            if (**pp != ':') return 0;
+            (*pp)++;
+            if (!event_json_skip_value(pp, depth + 1)) return 0;
+            event_json_skip_ws(pp);
+            if (**pp == ',') {
+                (*pp)++;
+                continue;
+            }
+            if (**pp == '}') {
+                (*pp)++;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (*p == '[') {
+        p++;
+        *pp = p;
+        event_json_skip_ws(pp);
+        if (**pp == ']') {
+            (*pp)++;
+            return 1;
+        }
+        for (;;) {
+            if (!event_json_skip_value(pp, depth + 1)) return 0;
+            event_json_skip_ws(pp);
+            if (**pp == ',') {
+                (*pp)++;
+                continue;
+            }
+            if (**pp == ']') {
+                (*pp)++;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0) {
+        *pp = p + 4;
+        return 1;
+    }
+    if (strncmp(p, "false", 5) == 0) {
+        *pp = p + 5;
+        return 1;
+    }
+    if (strncmp(p, "null", 4) == 0) {
+        *pp = p + 4;
+        return 1;
+    }
+    if (*p == '-' || (*p >= '0' && *p <= '9')) {
+        return event_json_parse_number(pp);
+    }
+    return 0;
+}
+
+static int event_json_object_valid(const char *line) {
+    const char *p = line;
+    event_json_skip_ws(&p);
+    if (*p != '{') return 0;
+    if (!event_json_skip_value(&p, 0)) return 0;
+    event_json_skip_ws(&p);
+    return *p == '\0';
+}
+
 int storage_read_event_lines(const char *storage_dir, int64_t start,
                              int64_t end, storage_event_line_cb_t cb,
                              void *user, storage_read_stats_t *stats) {
@@ -2819,8 +3229,7 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
         return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     }
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
-    int64_t days = date_range_for(storage_dir, start, end, start_date,
-                                  end_date);
+    int64_t days = date_range_for(start, end, start_date, end_date);
     if (days <= 0) {
         close(efd);
         return STORAGE_ERR_INVALID;
@@ -2860,12 +3269,16 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                     if (!complete) break;
                     /* Reject overlong event lines as a whole (never parse a
                        truncated prefix) and skip embedded-NUL lines. */
-                    if ((size_t)nread > STORAGE_LINE_MAX) continue;
+                    if ((size_t)nread > STORAGE_LINE_MAX) {
+                        if (stats) stats->lines_rejected++;
+                        continue;
+                    }
                     /* Validate the full getline buffer before passing a C
                        string to callbacks: embedded NUL bytes could truncate
                        a binary/corrupt line into an apparently valid JSON
                        prefix (e.g. object + NUL + garbage). */
                     if (memchr(line, '\0', (size_t)nread) != NULL) {
+                        if (stats) stats->lines_rejected++;
                         continue;
                     }
                     while (nread > 0 &&
@@ -2874,6 +3287,13 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                         line[--nread] = '\0';
                     }
                     if (nread == 0) continue;
+                    /* Count only lines that are one complete valid JSON
+                       object (trailing whitespace allowed); malformed lines
+                       with garbage suffixes must not pollute event counts. */
+                    if (!event_json_object_valid(line)) {
+                        if (stats) stats->lines_rejected++;
+                        continue;
+                    }
                     if (stats) stats->records_read++;
                     int crc = cb(line, user);
                     if (crc != 0) {

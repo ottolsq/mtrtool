@@ -2,23 +2,24 @@
 
 [English](README.md)
 
-Ubuntu 24.04 轻量终端运维工具（C11 + ncursesw）：中英双语五页仪表盘、ANSI Shadow 启动页/标识、带坐标轴的 Braille 折线图、常驻守护进程、
-定长历史存储、JSONL 事件日志、每日体检报告与飞书 webhook 告警。仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统统计，不改服务/不杀进程。
+Ubuntu 24.04 轻量终端运维工具（C11 + ncursesw）：中英双语五页仪表盘、ANSI Shadow 标识、Braille 折线图、常驻守护进程、
+定长历史存储、JSONL 事件、每日报告与飞书告警；仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统，不改服务/不杀进程。
 
 ## 当前状态
-- **版本 0.5.4：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
-  服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警。
+- **版本 0.5.5：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
+  服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警；
+  0.5.5 修复最后 4 项 P2（导出根身份、事件 JSON、采样 gap、服务 meta），二进制 334 KB，含 `make check-docs` 与 CI。
 - **已验证与待验证：** 测试用 fake curl/注入时钟/fixtures；systemd 服务、每日飞书投递（含 12-26 限频重试）已验证；
   7 天留存、真实告警/GPU/TTY 与 7d 历史待验证。详见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 依赖与快速开始
 - Ubuntu 24.04；构建工具 `gcc` + `make`；头文件/库 `libncurses-dev`、`libssl-dev`。
-- 运行时使用系统已有的 `libncursesw6`、`libcrypto3` 与 `/usr/bin/curl`（仅在告警/报告/`test-feishu` 时调用）；仅链接
+- 运行时使用系统 `libncursesw6`、`libcrypto3`、glibc ≥ 2.36（DT_RELR）与 `/usr/bin/curl`（仅告警/报告/`test-feishu`）；仅链接
   `-lncursesw -lcrypto -lm`，无第三方运行时依赖。
 
 ```sh
-make                       # 构建 ./mtrtool（-Os 且 strip 的发布二进制）
-make test                  # 测试构建并运行单元/集成/PTY 测试（工具链支持时启用 ASan+UBSan+float-cast-overflow）
+make                       # 构建 ./mtrtool（-Os PIE/DT_RELR/hardening，约 334 KB）
+make test                  # check-docs + 单元/集成/PTY 测试（工具链支持时启用 ASan+UBSan+float-cast-overflow）
 ./mtrtool                  # TUI（需要真实 TTY 且 TERM != dumb）；`--lang en|zh` 运行时覆盖语言
 ./mtrtool daemon --config ~/.config/mtrtool/config.ini   # 常驻守护；`watch` 为兼容别名
 ./mtrtool test-feishu --config ~/.config/mtrtool/config.ini
@@ -27,9 +28,10 @@ make test                  # 测试构建并运行单元/集成/PTY 测试（工
 ./mtrtool export --range 1h --type host --out host.csv           # 导出原始历史 CSV
 ```
 
-说明：`make test` 需在仓库根目录运行（fixtures 位于 `tests/fixtures/`，临时数据在 `build/test_tmp/`），并构建
-`build/mtrtool_test`（`-DMTRTOOL_TEST_HOOKS`）与生产 `./mtrtool`；`--help`/`--version`（`mtrtool 0.5.4`）无需 TTY。默认 `storage.dir` 需
-写权限（临时 `[storage] dir` 或 `enabled=false`）；退出码见 [docs/implementation.md](docs/implementation.md)。
+说明：`make test` 需在仓库根目录运行（fixtures `tests/fixtures/`，临时 `build/test_tmp/`），构建 `build/mtrtool_test`
+（`-DMTRTOOL_TEST_HOOKS`）与 `./mtrtool`；`make check-docs` 校验 README 预算/本地链接（`make test` 运行，CI 见
+`.github/workflows/ci.yml`）；`--help`/`--version`（`mtrtool 0.5.5`）无需 TTY。默认 `storage.dir` 须可写（临时 `[storage] dir` 或
+`enabled=false`）；退出码见 [docs/implementation.md](docs/implementation.md)。
 
 TUI 按键：`1`–`5` 切页（系统 / 网络与 GPU / 磁盘 / 磁盘 IO / 服务）、`←/→` 切换 1h/24h/7d 范围、`↑/↓` 选择/滚动、`l` 中英切换、
 `p` 暂停、`r` 重置实时环、`f` 刷新挂载、`d` 磁盘 IO 聚合/单盘、`?` 帮助、`q` 退出；服务页排序键 `t/c/m/i/o/n/P`
@@ -57,13 +59,12 @@ secret =
 timeout_seconds = 5
 ```
 
-- 配置项与默认值：`[general] language=zh`（`zh`/`en`）；`[sampling] interval_seconds=1`、`history_seconds=900`（每序列点数与
-  最大图表窗口）、`disk_usage_seconds=5`、`services_seconds=2`；`[network] public_interfaces=eth0`、
-  `internal_interfaces=tailscale0`（逗号分隔）；`[storage] enabled=true`、`dir=/var/lib/mtrtool`（必须绝对路径，
-  `MTRTOOL_STORAGE_DIR` 可覆盖）、`raw_interval_seconds=5`、`raw_retention_days=7`、`event_retention_days=30`、
-  `report_retention_days=30`；`[report] enabled=true`、`daily_time=10:00`（本地 `HH:MM`）；`[ui] default_range=1h`（1h/24h/7d，
-  决定 TUI 启动时的历史窗口）；`[alerts] enabled=false`；`[alerts.feishu]` 的 `webhook`、`secret`、`timeout_seconds=5`；
-  `[rules.*]`（`cpu`、`memory`、`swap`、`disk`、`io_busy`、`await`）的 `enabled/warn/crit/for_seconds/cooldown_seconds`。
+- 配置项与默认值：`[general] language=zh`（`zh`/`en`）；`[sampling] interval_seconds=1`、`history_seconds=900`（每序列点数/最大窗口）、
+  `disk_usage_seconds=5`、`services_seconds=2`；`[network] public_interfaces=eth0`、`internal_interfaces=tailscale0`（逗号分隔）；
+  `[storage] enabled=true`、`dir=/var/lib/mtrtool`（须绝对路径，`MTRTOOL_STORAGE_DIR` 可覆盖）、`raw_interval_seconds=5`、
+  `raw_retention_days=7`、`event_retention_days=30`、`report_retention_days=30`；`[report] enabled=true`、`daily_time=10:00`（本地 `HH:MM`）；
+  `[ui] default_range=1h`（1h/24h/7d，TUI 初始窗口）；`[alerts] enabled=false`；`[alerts.feishu]`：`webhook`、`secret`、
+  `timeout_seconds=5`；`[rules.*]`（`cpu`、`memory`、`swap`、`disk`、`io_busy`、`await`）的 `enabled/warn/crit/for_seconds/cooldown_seconds`。
 - 环境变量：`MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`、`MTRTOOL_STORAGE_DIR`（非空值覆盖配置/默认回退）。
   测试覆盖项（`MTRTOOL_CURL_PATH`、`MTRTOOL_TEST_*`、采集器路径）仅在 `build/mtrtool_test` 编译，生产 `./mtrtool` 忽略。
 - 切勿提交真实 webhook/secret；含凭据且 group/other 可读的配置仅告警不改权限。外部名称在 TUI/日报/飞书/事件/CSV 中
@@ -95,16 +96,15 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 `report-state/YYYY-MM-DD` 按日期持久记录；状态机与人工恢复步骤见 [docs/implementation.md](docs/implementation.md)。
 
 ## 历史存储与 TUI 历史视图
-- 根目录默认 `/var/lib/mtrtool`（必须绝对路径，`MTRTOOL_STORAGE_DIR` 可覆盖；目录 `0700`、文件 `0600`）；`enabled=false` 时
-  关闭落盘但 daemon 仍采集/告警。单实例 `lock`；`report.lock`；历史/事件写锁有界等待 200ms（超时/中断跳过写入）；数据文件须为
-  普通文件、单硬链接、owner 一致且 group/other 不可写。
+- 根目录默认 `/var/lib/mtrtool`（须绝对路径，`MTRTOOL_STORAGE_DIR` 可覆盖；目录 `0700`、文件 `0600`）；`enabled=false` 时不落盘但仍采集/告警。
+  单实例 `lock`；`report.lock`；历史/事件写锁有界等待 200ms（超时/中断跳过写入）；数据文件须为普通文件、单硬链接、owner 一致且 group/other 不可写。
 - 落盘内容：5s 原始样本写入 `history/*.bin`（默认保留 7 天）；JSONL 事件写入 `events/events-YYYYMMDD.log`，日报归档写入
   `reports/report-YYYYMMDD-HHMM.txt`（均默认保留 30 天）。daemon 启动时与之后每小时按本地日期清理
   （`(today - file_date) > retention_days` 删除）。
-- 仅落盘原始样本。TUI 按需聚合读取：1h→10s、24h→60s、7d→300s 桶（avg/min/max；空桶保留为断档，不填 0），图表页可见时每 5s
-  刷新所选窗口，并用实时 1s 环形缓冲拼接最新尾段；`[ui] default_range` 决定初始窗口。
-- 守护未运行、存储被禁用/不可读或历史短于所选窗口时，依赖历史的页面（1 系统 / 2 网络与 GPU / 4 磁盘 IO）显示本地化提示并继续显示
-  实时折线（不伪造数据）；GPU 历史未落盘，GPU 图仅显示本次运行的实时数据。
+- 仅落盘原始样本。TUI 按需聚合：1h→10s、24h→60s、7d→300s（avg/min/max；空桶为断档，不填 0），图表页每 5s 刷新窗口并拼接 1s 实时环；
+  `[ui] default_range` 决定初始窗口。
+- 守护未运行、存储禁用/不可读或历史短于窗口时，历史页（1 系统 / 2 网络与 GPU / 4 磁盘 IO）显示本地化提示并继续实时折线（不伪造数据）；
+  GPU 仅实时、不落盘、停止不补采。
 - 目录布局、二进制格式、事件、export/report 语义与安全规则见 [docs/implementation.md](docs/implementation.md)；设计文档见
   [docs/architecture-v0.4.md](docs/architecture-v0.4.md)。
 
@@ -127,18 +127,16 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 6. 查看状态/日志：`sudo systemctl status mtrtool.service`、`journalctl -u mtrtool.service -f`。启动日志为
    `mtrtool daemon started: host=... rules=N storage=<dir>` 并写 `daemon_start` 事件；SIGINT/SIGTERM/SIGHUP 优雅停止并退出 0。
 
-`report-state` 人工处理：先核实飞书。已送达切勿删除 `report-state/YYYY-MM-DD`；仅在停止 daemon 且无并发发送时可持久化
-送达水位。确认未送达且无并发发送时删除该日期记录以允许重试。旧版 `report.pending` 自动迁移为按日期记录后仍按此处理。详见
-[docs/implementation.md](docs/implementation.md)。
+`report-state` 人工处理：先核实飞书。已送达切勿删除 `report-state/YYYY-MM-DD`；仅在 daemon 停止且无并发发送时可持久化送达水位；
+确认未送达且无并发发送时删除该日期记录以允许重试。旧版 `report.pending` 自动迁移；详见 [docs/implementation.md](docs/implementation.md)。
 
 ## 已知限制
-- 已验证（2026-12-23 起）：systemd 服务与每日飞书报告；待验证：7 天留存、真实告警、GPU、真实 TTY、7d 历史、时钟回退/
-  跨午夜及 0.5.3 systemd 沙箱。GPU 仅实时、停止不补采；已知问题（剩余 4 P2 与 backlog 等）见
-  [docs/known-issues.md](docs/known-issues.md)。
+- 已验证（2026-12-23 起）：systemd 服务与每日飞书报告；待验证：7 天留存、真实告警、GPU、真实 TTY、7d 历史、时钟回退/跨午夜及 0.5.3
+  systemd 沙箱。GPU 仅实时、停止不补采；已知问题（无未决 P2，含 backlog/runtime）见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 路线图与文档
 - **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、
-  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0–0.5.4）；详见 [CHANGELOG.md](CHANGELOG.md)。
+  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0–0.5.5）；详见 [CHANGELOG.md](CHANGELOG.md)。
 
 文档索引：[architecture.md](docs/architecture.md)（v0.2/v0.3）、[architecture-v0.4.md](docs/architecture-v0.4.md)（v0.4 设计）、
 [implementation.md](docs/implementation.md)（存储/daemon/日报/export/TUI/env）、[testing.md](docs/testing.md)（测试/PTY/env）、

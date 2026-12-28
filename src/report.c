@@ -2163,7 +2163,7 @@ static int report_record_decode(const char *buf, size_t len,
 static int report_record_read_at(int dirfd, const char *name,
                                  report_date_record_t *out, int *found) {
     if (found) *found = 0;
-    if (!dirfd || !name || !out) return REPORT_REC_IO;
+    if (dirfd < 0 || !name || !out) return REPORT_REC_IO;
     int fd = openat(dirfd, name,
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? REPORT_REC_NONE : REPORT_REC_IO;
@@ -3830,6 +3830,18 @@ static int report_prep_step(report_prep_t *pr) {
 
 static int write_all_fd(int fd, const char *buf, size_t len);
 
+/* Report children close inherited stdio so they never write to the parent's
+ * descriptors. Reopen /dev/null on 0/1/2 so those numbers are not recycled
+ * as storage/report descriptors (fd 0 is a valid open() result). */
+static void report_child_attach_null_stdio(void) {
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0) return;
+    (void)dup2(fd, STDIN_FILENO);
+    (void)dup2(fd, STDOUT_FILENO);
+    (void)dup2(fd, STDERR_FILENO);
+    if (fd > STDERR_FILENO) close(fd);
+}
+
 /* Arm parent-death and close every inherited fd except keep_fd (moved to 3).
  * Children never inherit daemon instance/report lock fds or log files. */
 static int report_child_sanitize_fds(int keep_fd, pid_t parent_pid) {
@@ -3855,6 +3867,7 @@ static int report_child_sanitize_fds(int keep_fd, pid_t parent_pid) {
     close(0);
     close(1);
     close(2);
+    report_child_attach_null_stdio();
     unsigned int first = keep_fd >= 0 ? 4u : 3u;
 #ifdef SYS_close_range
     if (syscall(SYS_close_range, first, ~0u, 0u) == 0) {
@@ -3889,6 +3902,7 @@ static int report_child_sanitize_fds2(int keep1, int keep2, pid_t parent_pid) {
     close(0);
     close(1);
     close(2);
+    report_child_attach_null_stdio();
     if (dup2(f1, 3) < 0 || dup2(f2, 4) < 0) _exit(1);
     close(f1);
     close(f2);
@@ -3925,6 +3939,7 @@ static int report_child_sanitize_fds3(int keep1, int keep2, int keep3,
     close(0);
     close(1);
     close(2);
+    report_child_attach_null_stdio();
     if (dup2(f1, 3) < 0 || dup2(f2, 4) < 0 || dup2(f3, 5) < 0) _exit(1);
     close(f1);
     close(f2);

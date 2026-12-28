@@ -229,6 +229,11 @@ int storage_ensure_dirs(const char *storage_dir, char *errbuf,
  * components) and checking the protected root dev/ino identity established
  * when the daemon/report lock was acquired. Returns -1 with errno on error. */
 int storage_open_root(const char *storage_dir);
+/* Return 1 when the validated path storage_dir still resolves to the same
+ * directory identity (dev/ino) as the held rootfd, 0 when the path was
+ * replaced/removed or is no longer safe. Used by export to fail safely when
+ * the storage root changes under a held handle. */
+int storage_root_identity_matches(const char *storage_dir, int rootfd);
 
 /*
  * Append one record to the local-date history file selected by rec->epoch.
@@ -265,6 +270,7 @@ typedef struct {
     size_t records_read;
     size_t records_in_range;
     size_t trailing_partial_bytes;
+    size_t lines_rejected;
 } storage_read_stats_t;
 
 void storage_read_stats_reset(storage_read_stats_t *stats);
@@ -300,6 +306,23 @@ int storage_read_service_range(const char *storage_dir,
                                const char *hash_hex, int64_t start,
                                int64_t end, storage_service_cb_t cb,
                                void *user, storage_read_stats_t *stats);
+/* dirfd variants used by export: every lookup stays on the same validated
+ * storage-root dirfd (alias check + history/meta reads) so replacing the
+ * storage path cannot redirect the read to a different tree. */
+int storage_read_host_range_at(int rootfd, int64_t start, int64_t end,
+                               storage_host_cb_t cb, void *user,
+                               storage_read_stats_t *stats);
+int storage_read_disk_range_at(int rootfd, const char *device, int64_t start,
+                               int64_t end, storage_disk_cb_t cb, void *user,
+                               storage_read_stats_t *stats);
+int storage_read_mount_range_at(int rootfd, const char *hash_hex,
+                                int64_t start, int64_t end,
+                                storage_mount_cb_t cb, void *user,
+                                storage_read_stats_t *stats);
+int storage_read_service_range_at(int rootfd, const char *hash_hex,
+                                  int64_t start, int64_t end,
+                                  storage_service_cb_t cb, void *user,
+                                  storage_read_stats_t *stats);
 
 /* ---------------- date / series listing ---------------- */
 
@@ -313,6 +336,8 @@ int storage_list_dates(const char *storage_dir, storage_kind_t kind,
 /* List unique series names (sorted ascending; devices or hashes). */
 int storage_list_series(const char *storage_dir, storage_kind_t kind,
                         storage_series_cb_t cb, void *user);
+int storage_list_series_at(int rootfd, storage_kind_t kind,
+                           storage_series_cb_t cb, void *user);
 
 /* ---------------- meta maps ---------------- */
 
@@ -330,6 +355,12 @@ typedef struct {
     char name[STORAGE_SERVICE_NAME_MAX];
 } storage_service_meta_t;
 
+typedef struct {
+    const char *hash;
+    const char *path;
+    const char *name;
+} storage_service_meta_view_t;
+
 /*
  * Insert/update entries by hash (deduplicated; latest observed fields win).
  * Meta files are TSV with backslash escaping for \\, \t, \n and \r; rewrites
@@ -340,11 +371,23 @@ int storage_meta_upsert_mounts(const char *storage_dir,
 int storage_meta_upsert_services(const char *storage_dir,
                                  const storage_service_meta_t *items,
                                  size_t count);
+/* Compact-view variant of storage_meta_upsert_services(): reads fields
+ * through pointers instead of requiring a caller array of full
+ * storage_service_meta_t structs (each embeds a 4 KiB path), so large
+ * service batches can be upserted with bounded memory. Same dedupe/update
+ * and atomic rewrite semantics. */
+int storage_meta_upsert_services_view(const char *storage_dir,
+                                      const storage_service_meta_view_t *items,
+                                      size_t count);
 /* Returns 1 when found, 0 when absent, negative on error. */
 int storage_meta_lookup_mount(const char *storage_dir, const char *hash,
                               storage_mount_meta_t *out);
 int storage_meta_lookup_service(const char *storage_dir, const char *hash,
                                 storage_service_meta_t *out);
+int storage_meta_lookup_mount_at(int rootfd, const char *hash,
+                                 storage_mount_meta_t *out);
+int storage_meta_lookup_service_at(int rootfd, const char *hash,
+                                   storage_service_meta_t *out);
 
 /* ---------------- event log ---------------- */
 

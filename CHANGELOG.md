@@ -4,6 +4,57 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.5 — 2026-12-28
+
+Fourth review-fix batch: remaining four old P2s, binary size below 350 KB, documentation guard and minimal CI.
+中文简述：修复剩余 4 个旧 P2（导出根身份竞态、事件 JSON 完整校验、无新样本采样 gap、服务 meta 批量内存），
+DT_RELR 将二进制降至 334,240 B，显式 hardening flags，新增 `make check-docs` 与 GitHub Actions CI，版本 0.5.5。
+
+- Fixed P2 #3 export storage-root identity race: `history_export_run()` pins the validated storage root dirfd
+  (`storage_open_root()`) before opening/checking the output parent, uses that same rootfd for the alias check,
+  series/meta lookups and history reads (`storage_*_at()` APIs), and rechecks `storage_root_identity_matches()`
+  before temp creation and commit; a replaced root fails safely (alias-style refusal) without reading the new tree
+  or overwriting original storage files. Added `export_root_identity_race` regressions for swaps before alias check
+  and after alias check.
+- Fixed P2 #4 event JSON validation: `storage_read_event_lines()` now validates each complete line as exactly one
+  strict JSON object (nested values, escapes/surrogate pairs, strict UTF-8, trailing whitespace allowed, any other
+  trailing byte rejected, bounded nesting depth) before invoking callbacks; malformed/NUL/overlong lines are skipped
+  and counted in `storage_read_stats_t.lines_rejected`, so report alert/`sampling_gap` counts cannot be polluted by
+  a valid object plus a non-NUL garbage suffix. Added `event_json_validation` coverage (valid/trailing whitespace/
+  nested/escaped, garbage suffix, two objects, invalid UTF-8, truncated, lone surrogate, deep nesting, trailing
+  control, embedded NUL, overlong, report sampling_gap count).
+- Fixed P2 #6 daemon sampling gap: healthy history ticks with no new sample due now run the same gap check and
+  baseline advance (`daemon_gap_tick_advance()`) as host-write ticks, so `interval_seconds=30`/`raw_interval_seconds=5`
+  stalls ending before the next collection are reported once by `sampling_gap`. Added injected-clock helper tests and
+  a SIGSTOP daemon integration regression.
+- Fixed P2 #7 service meta batch memory: the daemon no longer stages an array of `storage_service_meta_t` (4 KiB path
+  per identity); it accumulates compact hash + heap strings and flushes bounded batches (max 256 items / 256 KiB) via
+  new `storage_meta_upsert_services_view()` (same dedupe/atomic rewrite semantics, reclaim buffer reuse, failure
+  retry through the existing meta cache). Added `service_meta_bounded_batch` (4096-view upsert RSS bound, dedupe/
+  invalid-hash checks, daemon batch stats hook for 300 services).
+- Binary size and hardening: Makefile now enables `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36,
+  Ubuntu 24.04 glibc 2.39; `NO_DT_RELR=1` opt-out for older targets), reducing the release binary from 354,648 B
+  (0.5.4) to **334,240 B** (under the 350,000 B target; new code included). A/B: new code without DT_RELR 362,840 B;
+  DT_RELR 334,240 B; DT_RELR+LTO 313,760 B (LTO measured but not enabled: DT_RELR alone meets budget and keeps build
+  simple). Explicit hardening flags pinned in Makefile after inspecting the current Ubuntu 24.04 ELF:
+  `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=3`, `-fPIE`, `-pie -Wl,-z,relro,-z,now,-z,noexecstack` (PIE,
+  GNU_RELRO, BIND_NOW, non-exec stack, stack_chk/fortified imports verified with `readelf`). 0.5.4's 354,648 B
+  over-budget fact is recorded in known-issues.
+- Docs guard and CI: added `scripts/check_docs.py` (`make check-docs`, also a dependency of `make test`) enforcing
+  README line/byte/character-width budgets (README.md <=150 lines/12,000 B, README.zh-CN.md <=152 lines/12,100 B,
+  max 160 chars/line) and local Markdown link targets for README/docs/CHANGELOG; added minimal GitHub Actions
+  workflow `.github/workflows/ci.yml` (ubuntu-24.04: install libncurses-dev/libssl-dev, `make clean && make`,
+  `make check-docs`, `make test SANITIZE=1`). First remote run `52213302720` exposed a runner-only report child fd 0
+  bug (below); fixed and re-run green on GitHub Actions.
+
+  Fixed CI-only report failures: report prep/finalize children closed inherited stdio fds 0/1/2; on the runner
+  workspace path depth made `storage_open_root()` return fd 1 and the `report-state` directory become fd 0, which
+  `report_record_read_at()` rejected as invalid (`!dirfd`), turning valid date records into `state_corrupt` and
+  making failed/unknown finalize transitions retry forever (also leaking the finalizer object on timeout). The check
+  is now `dirfd < 0`, report children attach `/dev/null` to 0/1/2 so those numbers are never recycled as storage
+  descriptors, and `report_child_fd0_record_read` reproduces odd-depth storage paths on any host.
+  Bumped version to 0.5.5; updated READMEs, implementation/testing/known-issues docs. Not GPT/codex reviewed.
+
 ## v0.5.4 — 2026-12-28
 
 Third review-fix batch: daily report state-machine hardening, report-boundary fixes and test reliability.
