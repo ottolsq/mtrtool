@@ -2,7 +2,8 @@
 
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
 (`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign),
-TUI polish and review fixes (0.5.3), and daily report state-machine hardening (0.5.4).
+TUI polish and review fixes (0.5.3), daily report state-machine hardening (0.5.4), and the remaining P2/size/docs/CI
+batch (0.5.5).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -33,7 +34,18 @@ Source modules (`src/`):
 
 Build: `Makefile` compiles `src/*.c` into `build/obj` and `build/test_obj` with `-MMD -MP`; the
 generated `.d` files are included so changing a shared header recompiles every affected object.
-`make clean` removes `build/` and the `mtrtool` binary.
+`make clean` removes `build/` and the `mtrtool` binary. The release build uses
+`-Os -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,-s` and explicitly pins hardening flags (Ubuntu 24.04 gcc 13.3 already
+defaults to these; pinned so other toolchains cannot silently drop them): `-fstack-protector-strong`,
+`-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3` (the toolchain's default fortify level; fortified imports verified),
+`-fPIE`, `-pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack`. It also links with
+`-Wl,-z,pack-relative-relocs` (DT_RELR), which saves ~28 KiB; the runtime loader must be glibc >= 2.36 (Ubuntu 24.04
+ships 2.39) and the linker binutils >= 2.38; set `NO_DT_RELR=1` to build for older glibc targets. 0.5.4's release
+binary was 354,648 B (over the 350,000 B target); 0.5.5 with the new code, hardening and DT_RELR is 334,240 B
+(< 350,000 B). `make check-docs` (`scripts/check_docs.py`, also a dependency of `make test`) checks the README
+budgets (README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152 lines/<=12,100 B, max 160 characters per line) and
+local Markdown link targets in README/docs/CHANGELOG; a minimal GitHub Actions workflow lives in
+`.github/workflows/ci.yml` (`make clean && make`, `make check-docs`, `make test SANITIZE=1` on ubuntu-24.04).
 
 CLI:
 
@@ -47,7 +59,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.4`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.5`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -137,7 +149,8 @@ rely on them in production:
   (prep worker exits after taking the lock without sending a usable header).
 - Fault/barrier hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`,
   `MTRTOOL_TEST_APPEND_DIR_BARRIER`, `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`,
-  `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`, `MTRTOOL_TEST_FINALIZE_BARRIER`, `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`,
+  `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`, `MTRTOOL_TEST_DAEMON_META_STATS` (bounded service-meta batch counters),
+  `MTRTOOL_TEST_FINALIZE_BARRIER`, `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`,
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
   `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_ROOT_FSYNC_ERRNO`, `MTRTOOL_TEST_LOCK_FD_TRUNCATE`,
   `MTRTOOL_TEST_PREP_SKIP_LOCK_FD`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`.
@@ -217,6 +230,30 @@ rely on them in production:
   shutdown (never raced by a second parent write) and the bounded 3 s budget then exits 1 leaving the last durable
   record consistent for recovery.
 
+### v0.5.5 remaining P2, binary size and docs/CI batch
+
+- **Export storage-root binding:** `history_export_run()` opens the validated storage root with
+  `storage_open_root()` before alias checking/opening the output parent and holds that dirfd (dev/ino) for the whole
+  export. The alias traversal, `storage_list_series_at()`, `storage_meta_lookup_*_at()` and
+  `storage_read_*_range_at()` all operate on the same rootfd; `storage_root_identity_matches()` rechecks the path
+  identity before temp creation and before `renameat`, so a replaced/removed root fails safely (alias-style refusal)
+  without reading the new tree or overwriting original storage files.
+- **Strict event-line validation:** `storage_read_event_lines()` rejects overlong (>32 KiB) and embedded-NUL lines as
+  before, then validates that the complete line is exactly one JSON object (`event_json_object_valid()`): strict
+  UTF-8/escapes/surrogate pairs, no raw control characters, bounded nesting depth (32), leading/trailing JSON
+  whitespace allowed and any other trailing byte rejected. Malformed lines are skipped and counted in
+  `storage_read_stats_t.lines_rejected`; report event counting only sees validated lines.
+- **Sampling gap on no-new-sample ticks:** `daemon_gap_tick_advance()` is shared by successful host-write ticks and
+  healthy no-new-sample ticks (`last_history_ok`), so a loop stall is reported once even when it ends before the next
+  collector sample is due (e.g. `interval_seconds=30`, `raw_interval_seconds=5`); failed writes still keep the old
+  baseline, and advancing after each healthy tick prevents duplicate `sampling_gap` events.
+- **Bounded service meta batches:** the daemon's `svc_meta_batch_t` stores only `hash + strdup(path) + strdup(name)`
+  for changed identities and flushes at 256 items or 256 KiB through `storage_meta_upsert_services_view()`; the
+  buffer array is reused across ticks, each flush is an atomic two-pass `services.tsv` rewrite with the same hash
+  dedupe/last-wins semantics, and failures leave cache entries unmarked so the next services tick retries them.
+  Meta cache updates happen after each successful batch flush; `svc_meta_prune` still runs only when all batches
+  succeeded.
+
 ## 3. Collectors, metrics, and TUI
 
 Formulas and design rationale are in [`architecture.md`](architecture.md) §6–7; implementation specifics:
@@ -263,11 +300,11 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (version 0.5.4):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (version 0.5.5):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
   green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.4` mark; help/about shows only `mtrtool 0.5.4`
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.5` mark; help/about shows only `mtrtool 0.5.5`
   (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
@@ -436,7 +473,8 @@ created on demand with mode `0700`, files with `0600`:
   `\\`, `\t`, `\n`, `\r`; upserts deduplicate by hash and update atomically (temp file + rename). Service meta upserts
   stream `services.tsv` in two bounded-memory passes with a hash index for only submitted rows, rewriting only when a
   row is new/changed; unchanged ticks do not rewrite, and the daemon submits only new/changed identities from a bounded
-  cache. Series enumeration uses a compact open-addressing hash set sized by distinct names; report service enumeration
+  cache via compact views in bounded batches (<=256 items/<=256 KiB each; `storage_meta_upsert_services_view()`).
+  Series enumeration uses a compact open-addressing hash set sized by distinct names; report service enumeration
   streams directly into a bounded top-5 + total count without copying all service hashes. `storage_state_load()` checks
   persisted `last_report_date`/`pending_report_date` as real calendar dates; invalid/corrupt watermarks are treated as
   unsent so reconciliation can repair them. The daemon prunes its per-service timestamp map to the active set each
@@ -476,7 +514,9 @@ created on demand with mode `0700`, files with `0600`:
   token/value parsing (no trailing garbage or duplicate required keys), string `type`/`time`/`level`/`message`,
   non-negative integer `ts`, and a calendar-valid `report_date` when present; malformed, embedded-NUL, wrong-type or
   invalid-date lines are rejected. Readers validate the full `getline()` `nread` byte count before callbacks; lines
-  containing embedded NUL bytes or raw trailing garbage are skipped. Reconciliation continues reading later date files
+  containing embedded NUL bytes, overlong lines or anything other than one complete valid JSON object (trailing
+  whitespace allowed) are skipped and counted in `lines_rejected`; malformed alert/`sampling_gap` lines therefore
+  cannot pollute report counts. Reconciliation continues reading later date files
   after an unreadable one and returns an incomplete scan explicitly; newer complete proof is still used, a
   `storage_error` is recorded, and with no proof an incomplete scan conservatively withholds sending (300 s cooldown).
 - Retention compares local calendar dates with the current wall-clock local date: cleanup strictly matches
@@ -521,7 +561,8 @@ created on demand with mode `0700`, files with `0600`:
   keeps running.
 - Sampling gap detection: if the monotonic interval since the last **successful healthy** history write/tick exceeds
   `raw_interval_seconds * 2.5`, write `sampling_gap` with `gap_seconds`. A failed history write does not advance the
-  baseline, so the next successful write reports the full gap; ticks with no new sample due count as healthy. Clock
+  baseline, so the next successful write reports the full gap; ticks with no new sample due count as healthy and check
+  the same gap before advancing the baseline (so stalls ending before the next sample are still reported once). Clock
   jump detection: wall-clock and monotonic deltas disagree by more than 5 s (or the local date goes backwards) →
   `clock_jump` with `delta_seconds` when available; append-only per-date files avoid overwriting history.
 
@@ -615,8 +656,8 @@ created on demand with mode `0700`, files with `0600`:
   cadence), and coverage near both window edges are required for both windows; sparse/large-gap windows produce "no
   comparison".
 - Historical review limitations in this state machine (round-10 4 P1 / 6 P2 / 2 P3 and report-related older P2/P3)
-  were fixed in v0.5.4; remaining non-report or out-of-scope items (historical export root race, event JSON trailing
-  garbage, daemon sampling gap, large service meta batch) are tracked in [`known-issues.md`](known-issues.md).
+  were fixed in v0.5.4; the remaining non-report items (export root race, event JSON trailing garbage, daemon sampling
+  gap, large service meta batch) were fixed in v0.5.5; follow-ups are tracked in [`known-issues.md`](known-issues.md).
 
 ## 8. `mtrtool export` semantics
 
@@ -645,8 +686,10 @@ mtrtool export [--config <path>] [--lang zh|en] --range 1h|24h|7d \
   spreadsheet formula prefixes (`=`, `+`, `-`, `@`, including after leading whitespace) are neutralized with a
   leading `'`; comma/quote RFC4180 quoting is preserved and numeric columns are unchanged. Numeric formatting is
   locale-independent (`.` even under comma-decimal locales). Export opens and
-  holds the actual output parent dirfd before alias validation and checks aliases without converting that fd back to a
-  path string: it compares the held parent's `fstat` dev/ino against the storage root and a dirfd traversal
+  holds a validated storage root dirfd (`storage_open_root()`) and the actual output parent dirfd before alias
+  validation, checks aliases without converting either fd back to a path string (the same rootfd is used for all
+  series/meta reads and history reads via `storage_*_at()`), rechecks root path identity before temp creation and
+  commit, and fails safely if the root was replaced. It compares the held parent's `fstat` dev/ino against the storage root and a dirfd traversal
   (`openat(..., O_NOFOLLOW)`) of every directory in the storage tree, validates the destination entry via
   `fstatat(pfd, basename, ..., AT_SYMLINK_NOFOLLOW)` (and its dereferenced target via `O_PATH`+`fstat`) against regular
   files/directories/storage symlink targets/inodes, creates a private `0600` temp file relative to the held dirfd with
@@ -699,7 +742,8 @@ Measured on the development host (2 vCPU / 3.6 GiB Ubuntu 24.04), 20 s daemon ru
 interval, fake curl, 38-service cgroup fixture, and one memory alert fired/sent:
 
 - RSS 8,932 kB (VmHWM 8,932 kB); CPU 4 jiffies = 0.04 s over the 18.03 s measurement window (~0.22% of one core;
-  ~0.20% over the full 20 s run); release binary 305,432 bytes (~298 KiB, `-Os` + stripped `-Wl,-s`); no residual curl
+  ~0.20% over the full 20 s run); release binary at the time of this run was 305,432 bytes (~298 KiB, `-Os` +
+  stripped `-Wl,-s`; current 0.5.5 release is 334,240 B with DT_RELR/hardening); no residual curl
   child after exit. Targets: RSS < 15 MB, CPU < 0.5% single core, binary < 350 KB.
 - The 20 s run wrote 13,813 bytes under `storage/`: history 10,316 bytes (host 740 B = 5 records at 5 s, one disk 260 B,
   one mount 196 B, 38 service files × 240 B), meta 2,696 bytes (1 mount row 36 B + 38 service rows 2,660 B), events 797
@@ -727,4 +771,5 @@ seeded fixture storage with 120,961 host records across 8 local-date files (17,4
   switches are sub-5 ms.
 - No residual child processes or zombies after `q`/exit; while running, the short-lived mount-probe helpers are visible
   as transient children/zombies until reaped on the 50 ms async poll (at most one per mount, bounded slots). Release
-  binary 342,360 bytes (< 350 KB target), links only libncursesw/libtinfo/libcrypto/libm/libc.
+  binary 342,360 bytes at the 0.4b measurement (0.5.4 was 354,648 B, over the 350 KB target; 0.5.5 is 334,240 B
+  with DT_RELR, under target), links only libncursesw/libtinfo/libcrypto/libm/libc.

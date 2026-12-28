@@ -11,13 +11,21 @@ Run from the repository root:
 
 ```sh
 make clean && make
+make check-docs
 make test
 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 ```
 
-- `make` compiles with `gcc -std=c11 -Os -Wall -Wextra -Werror` (production build is linked with `-Wl,-s` and
-  size-optimized) and links only `-lncursesw -lcrypto -lm`. It should build with zero warnings and no new runtime
-  dependencies.
+- `make` compiles with `gcc -std=c11 -Os -Wall -Wextra -Werror` plus explicit hardening flags
+  (`-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fPIE -pie -Wl,-z,relro,-z,now,-z,noexecstack`),
+  `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36; `NO_DT_RELR=1` opt-out) and production stripping
+  (`-Wl,-s`), and links only `-lncursesw -lcrypto -lm`. It should build with zero warnings and no new runtime
+  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B).
+- `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
+  lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
+  runs as a dependency of `make test` and returns non-zero on failure. `.github/workflows/ci.yml` runs the same
+  sequence (`make clean && make`, `make check-docs`, sanitizer `make test SANITIZE=1`) on ubuntu-24.04; it was
+  YAML-syntax-checked and command-validated locally but not yet executed on GitHub remote.
 - `make` alone builds only the production `./mtrtool` from `build/obj` (no test hooks). `make test` builds
   `build/test_unit` (ASan+UBSan instrumented test runner), `build/mtrtool_test` (the subprocess/PTY test binary,
   compiled with `-DMTRTOOL_TEST_HOOKS`) and the production `./mtrtool` (needed only by the hook-gating regression test
@@ -56,6 +64,7 @@ Never set these in production. They are compiled out of the production binary: o
   `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`, `MTRTOOL_TEST_PREP_INTENT_BARRIER`.
 - Fault hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`, `MTRTOOL_TEST_APPEND_DIR_BARRIER`,
   `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`, `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`,
+  `MTRTOOL_TEST_DAEMON_META_STATS` (bounded service-meta batch stats),
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
   `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`.
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
@@ -224,12 +233,35 @@ notes/PR history for every individual case):
   uses completion time (real clock).
 - Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
   uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
-  2–5 seconds; PTY/UI version assertions follow the current version `mtrtool 0.5.4`.
+  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.5`).
+
+### Fourth review-fix batch (v0.5.5): remaining P2s, size and docs guard
+
+- Export root identity (`export_root_identity_race`): pins the storage root before alias checking; root replacement at
+  the before-alias barrier with an output path inside the original tree is rejected against the held root (original
+  state file and new root state untouched); replacement at the parent barrier (after alias check) fails safely without
+  reading the new root or replacing an existing target. Direct `storage_root_identity_matches()` true/false check.
+- Event JSON validation (`event_json_validation`): accepts generated valid line, trailing-space/tab line and nested/
+  escaped/UTF-8 line; rejects non-NUL garbage suffix, two JSON objects, invalid UTF-8, truncated object, lone surrogate,
+  deep nesting, trailing control byte, embedded-NUL line and 40 KiB line; asserts `records_read == 3` and
+  `lines_rejected == 9`; report generation counts only the one valid `sampling_gap` when garbage-suffix lines are present.
+- Sampling gap (`sampling_gap_no_new_sample`): injected-clock helper asserts normal 5 s tick sequences for
+  `interval_seconds=30`/`raw_interval_seconds=5` do not report gaps, a 20 s stall reports exactly one gap and advances
+  once, and failed writes keep the baseline. Real daemon test SIGSTOPs for 13 s before the 30 s sample is due, then
+  verifies exactly one `sampling_gap` event with `gap_seconds` in (12.5, 25) and no extra host record.
+- Service meta memory (`service_meta_bounded_batch`): 4096 compact-view upsert (`storage_meta_upsert_services_view()`)
+  verifies all rows, loose RSS delta (<8 MiB, passes under ASan), duplicate-hash last-wins and invalid-hash rejection;
+  daemon with 300 services uses `MTRTOOL_TEST_DAEMON_META_STATS` to assert batches <=256 items/<=256 KiB, at least two
+  batches, pending drained, and all service rows present.
+- Docs/build guards: `make check-docs` (README budget + local links), `make clean && make` zero warnings, `readelf`
+  ELF checks (PIE/GNU_RELRO/BIND_NOW/noexec stack/DT_RELR/stack_chk/fortified imports), release `./mtrtool` size
+  <350,000 B, PTY/CLI smoke, and `git diff --check`; `docs/architecture*.md` unchanged. CI workflow is syntax-checked
+  locally only.
 
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.4` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.5` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -253,7 +285,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.4` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.5` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -307,3 +339,7 @@ notes/PR history for every individual case):
 - Known review findings that remain unfixed at merge and their test-detail gaps (including long wait loops, missing
   complete-line assertions, and extreme report/storage boundary cases) are itemized in
   [`known-issues.md`](known-issues.md).
+- 0.5.5 fixes and guards are verified locally only: `make check-docs`, the 4 new P2 regression tests, DT_RELR/hardening
+  ELF inspection, PTY/CLI smoke and sanitizer `make test` all run on this Ubuntu 24.04 host. The GitHub Actions
+  workflow (`.github/workflows/ci.yml`) was not run on GitHub remote (YAML syntax and identical command sequence only
+  checked locally); glibc 2.36 runtime compatibility for DT_RELR was not verified on an older host.
