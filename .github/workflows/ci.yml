@@ -24,4 +24,12 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1
+          MTRTOOL_TEST_REPORT_DIAG: /tmp/mtrtool-report-diag.log
         run: make test SANITIZE=1
+      - name: Show report diagnostics (temporary)
+        if: failure()
+        run: |
+          if [ -f /tmp/mtrtool-report-diag.log ]; then
+            wc -l /tmp/mtrtool-report-diag.log
+            tail -n 3000 /tmp/mtrtool-report-diag.log
+          fi

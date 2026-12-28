@@ -25,6 +25,36 @@
 #include "history.h"
 #include "util.h"
 
+static void report_diag(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+
+/* Temporary CI diagnostics: append one line to the file named by
+ * MTRTOOL_TEST_REPORT_DIAG when test hooks are enabled. */
+static void report_diag(const char *fmt, ...) {
+    const char *path = util_test_env("MTRTOOL_TEST_REPORT_DIAG");
+    if (!path || !path[0]) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char buf[1400];
+    int n = snprintf(buf, sizeof(buf), "[pid=%ld] ", (long)getpid());
+    if (n < 0) n = 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int m = vsnprintf(buf + n, sizeof(buf) - (size_t)n, fmt, ap);
+    va_end(ap);
+    size_t len = (size_t)n;
+    if (m > 0) {
+        len += (size_t)m;
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    }
+    if (len > 0 && buf[len - 1] != '\n' && len + 1 < sizeof(buf)) {
+        buf[len++] = '\n';
+    }
+    ssize_t wr = write(fd, buf, len);
+    (void)wr;
+    close(fd);
+}
+
 /*
  * mtrtool v0.4a daily health report.
  * Architecture reference: docs/architecture-v0.4.md section 5.
@@ -1976,15 +2006,28 @@ static int report_records_dir_open(const config_t *cfg, int create,
     if (out_fd) *out_fd = -1;
     if (!cfg || !cfg->storage_enabled || !out_fd) return STORAGE_ERR_INVALID;
     int rootfd = storage_open_root(cfg->storage_dir);
-    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    if (rootfd < 0) {
+        int e = errno;
+        if (e != ENOENT) {
+            report_diag("records_dir_open root_fail dir=%s errno=%d(%s)",
+                        cfg->storage_dir, e, strerror(e));
+        }
+        return e == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    }
     int dfd = openat(rootfd, REPORT_RECORDS_DIR,
                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (dfd < 0 && errno == ENOENT && create) {
         if (mkdirat(rootfd, REPORT_RECORDS_DIR, 0700) != 0 && errno != EEXIST) {
+            int e = errno;
+            report_diag("records_dir_open mkdir_fail dir=%s errno=%d(%s)",
+                        cfg->storage_dir, e, strerror(e));
             close(rootfd);
             return STORAGE_ERR_IO;
         }
         if (fsync(rootfd) != 0) {
+            int e = errno;
+            report_diag("records_dir_open fsync_fail dir=%s errno=%d(%s)",
+                        cfg->storage_dir, e, strerror(e));
             close(rootfd);
             return STORAGE_ERR_IO;
         }
@@ -1993,7 +2036,14 @@ static int report_records_dir_open(const config_t *cfg, int create,
     }
     int saved = errno;
     close(rootfd);
-    if (dfd < 0) return saved == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    if (dfd < 0) {
+        if (saved != ENOENT) {
+            report_diag("records_dir_open open_fail dir=%s create=%d "
+                        "errno=%d(%s)",
+                        cfg->storage_dir, create, saved, strerror(saved));
+        }
+        return saved == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    }
     *out_fd = dfd;
     return STORAGE_OK;
 }
@@ -2166,11 +2216,24 @@ static int report_record_read_at(int dirfd, const char *name,
     if (!dirfd || !name || !out) return REPORT_REC_IO;
     int fd = openat(dirfd, name,
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return errno == ENOENT ? REPORT_REC_NONE : REPORT_REC_IO;
+    if (fd < 0) {
+        int e = errno;
+        if (e != ENOENT) {
+            report_diag("record_read open_fail name=%s errno=%d(%s)", name,
+                        e, strerror(e));
+        }
+        return e == ENOENT ? REPORT_REC_NONE : REPORT_REC_IO;
+    }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
         st.st_uid != geteuid() || (st.st_mode & (mode_t)0022) != 0 ||
         st.st_size <= 0 || st.st_size > REPORT_RECORD_MAX_BYTES) {
+        int fe = errno;
+        report_diag("record_read meta_reject name=%s fstat_errno=%d "
+                    "mode=%o nlink=%ld uid=%ld euid=%ld size=%lld",
+                    name, fe, (unsigned)(st.st_mode & 07777),
+                    (long)st.st_nlink, (long)st.st_uid, (long)geteuid(),
+                    (long long)st.st_size);
         close(fd);
         return REPORT_REC_CORRUPT;
     }
@@ -2181,6 +2244,8 @@ static int report_record_read_at(int dirfd, const char *name,
         ssize_t r = read(fd, buf + total, sizeof(buf) - total);
         if (r < 0) {
             if (errno == EINTR) continue;
+            report_diag("record_read read_fail name=%s errno=%d(%s)", name,
+                        errno, strerror(errno));
             close(fd);
             return REPORT_REC_IO;
         }
@@ -2190,10 +2255,37 @@ static int report_record_read_at(int dirfd, const char *name,
     char extra;
     ssize_t er = read(fd, &extra, 1);
     int close_rc = close(fd);
-    if (er < 0 && errno != EINTR) return REPORT_REC_IO;
-    if (er > 0 || total != want || close_rc != 0) return REPORT_REC_CORRUPT;
-    if (report_record_decode(buf, total, name, out) != 0)
+    if (er < 0 && errno != EINTR) {
+        report_diag("record_read extra_read_fail name=%s errno=%d(%s)", name,
+                    errno, strerror(errno));
+        return REPORT_REC_IO;
+    }
+    if (er > 0 || total != want || close_rc != 0) {
+        report_diag("record_read short_reject name=%s er=%zd total=%zu "
+                    "want=%zu close_rc=%d",
+                    name, er, total, want, close_rc);
         return REPORT_REC_CORRUPT;
+    }
+    if (report_record_decode(buf, total, name, out) != 0) {
+        char esc[REPORT_RECORD_MAX_BYTES * 2];
+        size_t eo = 0;
+        for (size_t i = 0; i < total && eo + 2 < sizeof(esc); i++) {
+            unsigned char c = (unsigned char)buf[i];
+            if (c == '\n') {
+                esc[eo++] = '\\';
+                esc[eo++] = 'n';
+            } else if (c >= 0x20 && c < 0x7f) {
+                esc[eo++] = (char)c;
+            } else {
+                eo += (size_t)snprintf(esc + eo, sizeof(esc) - eo, "\\x%02x",
+                                       c);
+            }
+        }
+        esc[eo] = '\0';
+        report_diag("record_read decode_reject name=%s len=%zu content=%s",
+                    name, total, esc);
+        return REPORT_REC_CORRUPT;
+    }
     if (found) *found = 1;
     return REPORT_REC_OK;
 }
@@ -2222,6 +2314,14 @@ static int report_record_write(const config_t *cfg,
     int n = report_record_encode(rec, content, sizeof(content));
     if (n <= 0) {
         if (errbuf && errbuf_sz) snprintf(errbuf, errbuf_sz, "record invalid");
+        report_diag("record_write encode_fail dir=%s date=%s status=%d "
+                    "attempt=%d started=%lld updated=%lld token=%llu "
+                    "prev=%d prev_start=%lld prev_upd=%lld",
+                    cfg->storage_dir, rec->date, rec->status, rec->attempt,
+                    (long long)rec->started_ts, (long long)rec->updated_ts,
+                    (unsigned long long)rec->token, rec->prev_attempt,
+                    (long long)rec->prev_started_ts,
+                    (long long)rec->prev_updated_ts);
         return STORAGE_ERR_INVALID;
     }
     int dfd = -1;
@@ -2244,10 +2344,13 @@ static int report_record_write(const config_t *cfg,
         if (errno != EEXIST) break;
     }
     if (tfd < 0) {
+        int e = errno;
         if (errbuf && errbuf_sz) {
             snprintf(errbuf, errbuf_sz, "state temp create failed: %s",
                      strerror(errno));
         }
+        report_diag("record_write temp_fail dir=%s date=%s errno=%d(%s)",
+                    cfg->storage_dir, rec->date, e, strerror(e));
         close(dfd);
         return STORAGE_ERR_IO;
     }
@@ -2298,6 +2401,12 @@ static int report_record_write(const config_t *cfg,
             }
             rc = STORAGE_ERR_IO;
         }
+    }
+    if (rc != STORAGE_OK) {
+        report_diag("record_write fail dir=%s date=%s reason=%s errno=%d(%s)",
+                    cfg->storage_dir, rec->date,
+                    errbuf && errbuf[0] ? errbuf : "?", errno,
+                    strerror(errno));
     }
     close(dfd);
     return rc;
@@ -4002,6 +4111,20 @@ static void report_prep_child_exit_msg(int out_fd, int ctl_fd,
                                        storage_lock_t *lock,
                                        const report_prep_msg_t *msg,
                                        int release_lock) {
+    if (msg) {
+        report_diag("prep_msg mode=%d rc=%d lock_failed=%d lock_held=%d "
+                    "not_due=%d already_sent=%d pending_unconfirmed=%d "
+                    "state_corrupt=%d intent_failed=%d "
+                    "reconcile_incomplete=%d state_save_failed=%d "
+                    "today=%s pending=%s corrupt=%s error=%s state_error=%s",
+                    msg->mode, msg->rc, msg->lock_failed, msg->lock_held,
+                    msg->not_due, msg->already_sent,
+                    msg->pending_unconfirmed, msg->state_corrupt,
+                    msg->intent_failed, msg->reconcile_incomplete,
+                    msg->state_save_failed, msg->today_date,
+                    msg->pending_date, msg->corrupt_entry, msg->error,
+                    msg->state_error);
+    }
     report_prep_write_msg(out_fd, msg);
     close(out_fd);
     if (ctl_fd >= 0) close(ctl_fd);
@@ -4333,6 +4456,13 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
     /* Keep report.lock held by this child while the parent sends/finalizes;
        the parent releases it via the control pipe (EOF). */
     msg.lock_held = 1;
+    report_diag("prep_done mode=%d rc=%d has_data=%d archived=%d "
+                "today=%s attempt=%d intent_failed=%d corrupt=%d "
+                "state_save_failed=%d archive=%s error=%s",
+                msg.mode, msg.rc, msg.has_data, msg.archived,
+                msg.today_date, msg.attempt_num, msg.intent_failed,
+                msg.state_corrupt, msg.state_save_failed, msg.archive_path,
+                msg.error);
     report_prep_write_msg(out_fd, &msg);
     if (msg.rc == STORAGE_OK && msg.has_data && msg.archived &&
         msg.text_len > 0 && text) {
@@ -4454,6 +4584,12 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
                 &rec_applied, rerr, sizeof(rerr)) == STORAGE_OK) {
             break;
         }
+        report_diag("finalize_record_fail outcome=%d date=%s attempt=%d "
+                    "ts=%lld token=%llu applied=%d errno=%d(%s) err=%s",
+                    outcome, today_date ? today_date : "?", f_attempt,
+                    (long long)f_ts, (unsigned long long)token,
+                    rec_applied, errno, strerror(errno),
+                    rerr[0] ? rerr : "(empty)");
         had_retry = 1;
         snprintf(last_rec_err, sizeof(last_rec_err), "%s",
                  rerr[0] ? rerr : "report state record not persisted");
@@ -5045,6 +5181,9 @@ static int report_async_queue_finalize(const config_t *cfg,
                                        report_async_t *ctx,
                                        report_attempt_result_t *res,
                                        int outcome, const char *reason) {
+    report_diag("queue_finalize outcome=%d today=%s now=%lld reason=%s",
+                outcome, ctx ? ctx->today_date : "?",
+                (long long)now_epoch, reason ? reason : "");
     if (report_finalize_start_ex(cfg, lang, now_epoch, outcome, reason,
                                  ctx) == 0) {
         return 0;
@@ -5083,6 +5222,10 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
         snprintf(res->today_date, sizeof(res->today_date), "%s",
                  ctx->today_date);
         if (pr->failed || !pr->have_header) {
+            report_diag("poll prep_failed failed=%d have_header=%d "
+                        "status=%d pid=%d today=%s",
+                        pr->failed, pr->have_header, pr->status, (int)pr->pid,
+                        ctx->today_date);
             report_prep_free(pr);
             ctx->prep = NULL;
             return report_async_queue_finalize(
@@ -5165,6 +5308,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             }
         }
         if (pm->lock_failed) {
+            report_diag("poll lock_failed rc=%d today=%s err=%s", pm->rc,
+                        ctx->today_date, pm->state_error);
             res->attempted = 0;
             if (pm->rc == STORAGE_ERR_LOCKED) {
                 ctx->next_begin_mono = report_mono_ms() + 1000.0;
@@ -5182,6 +5327,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             return 1;
         }
         if (pm->not_due) {
+            report_diag("poll not_due today=%s pending=%s state_error=%s",
+                        ctx->today_date, pm->pending_date, pm->state_error);
             res->attempted = 0;
             report_prep_free(pr);
             ctx->prep = NULL;
@@ -5191,6 +5338,9 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             return 1;
         }
         if (pm->already_sent) {
+            report_diag("poll already_sent today=%s ssf=%d err=%s",
+                        ctx->today_date, pm->state_save_failed,
+                        pm->state_error);
             res->already_sent = 1;
             res->attempted = 0;
             if (pm->state_save_failed) {
@@ -5208,6 +5358,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             return 1;
         }
         if (pm->state_corrupt) {
+            report_diag("poll state_corrupt today=%s entry=%s error=%s",
+                        ctx->today_date, pm->corrupt_entry, pm->error);
             res->attempted = 0;
             res->state_corrupt = 1;
             snprintf(res->corrupt_entry, sizeof(res->corrupt_entry), "%s",
@@ -5226,6 +5378,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             return 1;
         }
         if (pm->pending_unconfirmed) {
+            report_diag("poll pending_unconfirmed today=%s pending=%s",
+                        ctx->today_date, pm->pending_date);
             res->attempted = 0;
             res->pending_unconfirmed = 1;
             snprintf(res->pending_date, sizeof(res->pending_date), "%s",
@@ -5246,6 +5400,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             return 1;
         }
         if (pm->intent_failed) {
+            report_diag("poll intent_failed today=%s error=%s",
+                        ctx->today_date, pm->error);
             res->attempted = 1;
             res->sent = 0;
             res->archived = 0;
@@ -5263,6 +5419,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             return 1;
         }
         if (pm->reconcile_incomplete) {
+            report_diag("poll reconcile_incomplete today=%s",
+                        ctx->today_date);
             res->attempted = 0;
             snprintf(res->error, sizeof(res->error), "%s",
                      "delivery evidence scan incomplete");
@@ -5426,6 +5584,13 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                          rm->detail);
             }
         }
+        report_diag("poll finalize_done outcome=%d sent=%d ssf=%d "
+                    "pending_unconfirmed=%d failed=%d proof_ready=%d "
+                    "today=%s detail=%s error=%s",
+                    outcome, res->sent, res->state_save_failed,
+                    res->pending_unconfirmed, fz->failed, fz->proof_ready,
+                    ctx->today_date, rm ? rm->detail : "",
+                    rm ? rm->error : "");
         pid_t fpid = fz->pid;
         int fdone = fz->done;
         report_finalize_free(fz);
