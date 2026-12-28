@@ -1,7 +1,21 @@
 CC ?= gcc
-CFLAGS = -std=c11 -Os -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc -ffunction-sections -fdata-sections
+# Explicit hardening flags: Ubuntu 24.04 gcc 13.3 already enables these by
+# default (stack protector strong, _FORTIFY_SOURCE=3, PIE, RELRO+BIND_NOW,
+# non-executable stack); pinning them keeps other toolchains/configurations
+# from silently dropping them. Inspect with readelf/checksec after building.
+HARDEN_CFLAGS = -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fPIE
+HARDEN_LDFLAGS = -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
+# DT_RELR packed relative relocations (saves ~28 KiB). Runtime loader needs
+# glibc >= 2.36 (Ubuntu 24.04 has 2.39); linking needs binutils >= 2.38.
+# Build with NO_DT_RELR=1 when targeting older glibc systems.
+ifeq ($(NO_DT_RELR),1)
+RELOC_LDFLAGS =
+else
+RELOC_LDFLAGS = -Wl,-z,pack-relative-relocs
+endif
+CFLAGS = -std=c11 -Os -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -Isrc -ffunction-sections -fdata-sections $(HARDEN_CFLAGS)
 DEPFLAGS = -MMD -MP
-LDFLAGS = -Wl,--gc-sections
+LDFLAGS = -Wl,--gc-sections $(HARDEN_LDFLAGS) $(RELOC_LDFLAGS)
 LDLIBS = -lncursesw -lcrypto -lm
 
 # Use AddressSanitizer + UndefinedBehaviorSanitizer (including float-cast-overflow)
@@ -28,7 +42,7 @@ TEST_MTRTOOL := build/mtrtool_test
 # instrumented test binary; the production ./mtrtool never defines this macro.
 TEST_BUILD_FLAGS := -DMTRTOOL_TEST_HOOKS -DMTRTOOL_TEST_BIN=\"build/mtrtool_test\"
 
-.PHONY: all test clean
+.PHONY: all test clean check-docs
 
 all: mtrtool
 
@@ -56,7 +70,10 @@ build/test_obj/test_unit.o: tests/test_unit.c | build/test_obj
 build/test_obj:
 	mkdir -p $@
 
-test: $(TEST_BIN) $(TEST_MTRTOOL) mtrtool
+check-docs:
+	python3 scripts/check_docs.py
+
+test: check-docs $(TEST_BIN) $(TEST_MTRTOOL) mtrtool
 	./$(TEST_BIN)
 
 clean:
