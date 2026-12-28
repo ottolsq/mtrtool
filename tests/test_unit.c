@@ -6570,7 +6570,7 @@ static void test_cli_help_version(void) {
     CHECK(run_mtrtool_capture_helper(v_argv, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, buf, sizeof(buf)) > 0);
-    CHECK(strstr(buf, "mtrtool 0.5.4") != NULL);
+    CHECK(strstr(buf, "mtrtool 0.5.5") != NULL);
 
     const char *h_en[] = {MTRTOOL_TEST_BIN, "--help", "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(h_en, 5000, out, err, &code, &sig));
@@ -17547,7 +17547,7 @@ static void test_logo_and_ui_model(void) {
     /* Help/about shows only the version: no retired tagline or version slogan. */
     i18n_set_lang(I18N_LANG_EN);
     const char *about_en = i18n_get("help.about");
-    CHECK(strcmp(about_en, "mtrtool 0.5.4") == 0);
+    CHECK(strcmp(about_en, "mtrtool 0.5.5") == 0);
     CHECK(strstr(about_en, "v0.4b") == NULL);
     CHECK(strstr(about_en, "five-page") == NULL);
     CHECK(strstr(about_en, "TUI") == NULL);
@@ -17555,7 +17555,7 @@ static void test_logo_and_ui_model(void) {
     CHECK(strstr(about_en, "lightweight") == NULL);
     i18n_set_lang(I18N_LANG_ZH);
     const char *about_zh = i18n_get("help.about");
-    CHECK(strcmp(about_zh, "mtrtool 0.5.4") == 0);
+    CHECK(strcmp(about_zh, "mtrtool 0.5.5") == 0);
     CHECK(strstr(about_zh, "v0.4b") == NULL);
     CHECK(strstr(about_zh,
                  "\xE4\xBA\x94\xE9\xA1\xB5") == NULL); /* 五页 */
@@ -19049,13 +19049,13 @@ static void test_ui_pty(void) {
     const char *argv_a[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
     CHECK(pty_spawn(&t, argv_a, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
     {
         char splash[32768];
         pty_drain(&t, 100);
         pty_grid_text(&t, splash, sizeof(splash));
         CHECK(strstr(splash, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
-        CHECK(strstr(splash, "mtrtool 0.5.4") != NULL);
+        CHECK(strstr(splash, "mtrtool 0.5.5") != NULL);
         CHECK(strstr(splash, "Press any key to continue") == NULL);
         CHECK(strstr(splash, "entering dashboard") == NULL);
         CHECK(strstr(splash,
@@ -19075,7 +19075,7 @@ static void test_ui_pty(void) {
     {
         char screen[32768];
         pty_grid_text(&t, screen, sizeof(screen));
-        CHECK(strstr(screen, "mtrtool 0.5.4") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.5") != NULL);
         CHECK(strstr(screen, "1/5") != NULL);
         CHECK(strstr(screen, "System") != NULL);
         CHECK(strstr(screen, "Quit") != NULL);
@@ -19216,7 +19216,7 @@ static void test_ui_pty(void) {
         CHECK(strstr(screen, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
         CHECK(strstr(screen, "Pages:") != NULL);
         CHECK(strstr(screen, "any other key closes") != NULL);
-        CHECK(strstr(screen, "mtrtool 0.5.4") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.5") != NULL);
         CHECK(strstr(screen, "v0.4b") == NULL);
         CHECK(strstr(screen, "five-page") == NULL);
         CHECK(strstr(screen, "Lightweight host monitor") == NULL);
@@ -19335,12 +19335,12 @@ static void test_ui_pty(void) {
                                  "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_a1, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
         {
             char splash[32768];
             pty_drain(&t, 100);
             pty_grid_text(&t, splash, sizeof(splash));
-            CHECK(strstr(splash, "mtrtool 0.5.4") != NULL);
+            CHECK(strstr(splash, "mtrtool 0.5.5") != NULL);
             CHECK(strstr(splash, "Press any key to continue") == NULL);
             CHECK(strstr(splash, "entering dashboard") == NULL);
             CHECK(strstr(splash,
@@ -19380,7 +19380,7 @@ static void test_ui_pty(void) {
         const char *argv_s2[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s2, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         CHECK(pty_wait_text(&t, "Daemon not running or history stale", 2000));
@@ -19438,12 +19438,12 @@ static void test_ui_pty(void) {
     const char *argv_b[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_b, NULL};
     CHECK(pty_spawn(&t, argv_b, "xterm-256color", 30, 120) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
     {
         char splash[32768];
         pty_drain(&t, 100);
         pty_grid_text(&t, splash, sizeof(splash));
-        CHECK(strstr(splash, "mtrtool 0.5.4") != NULL);
+        CHECK(strstr(splash, "mtrtool 0.5.5") != NULL);
         CHECK(strstr(splash, "Press any key to continue") == NULL);
         CHECK(strstr(splash, "entering dashboard") == NULL);
         CHECK(strstr(splash,
@@ -19557,7 +19557,7 @@ static void test_ui_pty(void) {
     const char *argv_c[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_c, NULL};
     CHECK(pty_spawn(&t, argv_c, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 2500));
     CHECK(pty_wait_text(&t, "History shorter than 1h", 2000));
@@ -19718,7 +19718,7 @@ static void test_ui_pty(void) {
         const char *argv_d[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_d, NULL};
         CHECK(pty_spawn(&t, argv_d, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         /* Mount refresh period follows cfg.disk_usage_seconds (10s, not 5s). */
@@ -19756,7 +19756,7 @@ static void test_ui_pty(void) {
         const char *argv_s[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         int sigsent = si == 0 ? SIGINT : SIGTERM;
@@ -19794,7 +19794,7 @@ static void test_ui_pty(void) {
         const char *argv_e[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_e, "vt100", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 3000));
         CHECK(t.raw != NULL && strstr(t.raw, "\x1b[31m") == NULL);
@@ -21173,7 +21173,7 @@ static void test_production_hooks_ignored(void) {
     const char *prod_tui[] = {prodbin, "tui", "--config", tcfg, NULL};
     CHECK(pty_spawn(&t, prod_tui, "xterm-256color", 24, 100) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1500));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1500));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 3000));
     pty_send_str(&t, "5");
@@ -21254,7 +21254,7 @@ static void test_ui_hostile_names_pty(void) {
     const char *argv[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg, NULL};
     CHECK(pty_spawn(&t, argv, "xterm-256color", 24, 100) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.4", 1500));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1500));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 3000));
     pty_send_str(&t, "5");
@@ -22887,6 +22887,556 @@ static void test_report_round11_timestamps_and_shutdown_budget(void) {
     remove_tree(root);
 }
 
+/* ---------------- 0.5.5 review-fix tests ---------------- */
+
+static void test_export_root_identity_race(void) {
+    saved_env_t saved[FAKE_ENV_COUNT];
+    save_fake_env_all(saved);
+    unsetenv("MTRTOOL_FEISHU_WEBHOOK");
+    unsetenv("MTRTOOL_FEISHU_SECRET");
+    unsetenv("MTRTOOL_STORAGE_DIR");
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) {
+        write_fake_env_restore_all(saved);
+        return;
+    }
+    char root_abs[400];
+    abs_from_cwd(root, root_abs, sizeof(root_abs));
+    char out[1024], err[1024], errbuf[4096];
+    snprintf(out, sizeof(out), "%s/out.txt", root_abs);
+    snprintf(err, sizeof(err), "%s/err.txt", root_abs);
+    const int64_t now = local_epoch(2026, 12, 22, 12, 0, 0);
+    char from_s[32], to_s[32];
+    snprintf(from_s, sizeof(from_s), "%lld", (long long)(now - 600));
+    snprintf(to_s, sizeof(to_s), "%lld", (long long)(now + 600));
+    int code = -1, sig = 0;
+    saved_env_t s_ba =
+        save_env_var("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER");
+    saved_env_t s_pb = save_env_var("MTRTOOL_TEST_EXPORT_PARENT_BARRIER");
+    unsetenv("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER");
+    unsetenv("MTRTOOL_TEST_EXPORT_PARENT_BARRIER");
+    char cerr[256];
+
+    /* Case A: storage root is replaced between root pinning and the alias
+       check. The output path points into the original storage tree; the
+       export must reject against the held root and leave both trees intact. */
+    {
+        char stor[1024], stor_abs[400], moved[1024], moved_abs[400];
+        char cfg[1200], state_a[1400], moved_state[1400];
+        char new_state[1400], barrier[1200], ready[1300], go[1300];
+        snprintf(stor, sizeof(stor), "%s/stor_a", root_abs);
+        abs_from_cwd(stor, stor_abs, sizeof(stor_abs));
+        snprintf(moved, sizeof(moved), "%s/stor_a_orig", root_abs);
+        abs_from_cwd(moved, moved_abs, sizeof(moved_abs));
+        snprintf(cfg, sizeof(cfg), "%s/cfg_a.ini", root_abs);
+        CHECK(write_role_config(cfg, "en", stor_abs, 1, 5, "10:00", 0, 0,
+                                "", "", 0, 0.1, 99.0, 1, 60) == 0);
+        CHECK(storage_ensure_dirs(stor_abs, cerr, sizeof(cerr)) ==
+              STORAGE_OK);
+        storage_host_record_t hr =
+            host_rec_default(now - 100, 12.5, 1000.0, 25.0);
+        CHECK(storage_append_host(stor_abs, &hr) == STORAGE_OK);
+        fmt_path_buf(state_a, sizeof(state_a), "%s/state", stor_abs);
+        CHECK(write_text_file(state_a, "ORIGINAL-STATE\n") == 0);
+        int rfd = storage_open_root(stor_abs);
+        CHECK(rfd >= 0);
+        if (rfd >= 0) {
+            CHECK(storage_root_identity_matches(stor_abs, rfd) == 1);
+            close(rfd);
+        }
+        snprintf(barrier, sizeof(barrier), "%s/barrier_a", root_abs);
+        CHECK(mkdir(barrier, 0755) == 0);
+        fmt_path_buf(ready, sizeof(ready), "%s/ready", barrier);
+        fmt_path_buf(go, sizeof(go), "%s/go", barrier);
+        setenv("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER", barrier, 1);
+        const char *argv[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
+                              "--from", from_s, "--to", to_s, "--type", "host",
+                              "--out", state_a, NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        double w0 = test_mono_s();
+        while (pid > 0 && access(ready, F_OK) != 0 &&
+               (test_mono_s() - w0) < 3.0) {
+            usleep(5000);
+        }
+        CHECK(access(ready, F_OK) == 0);
+        CHECK(rename(stor_abs, moved_abs) == 0);
+        CHECK(mkdir(stor_abs, 0700) == 0);
+        CHECK(storage_ensure_dirs(stor_abs, cerr, sizeof(cerr)) ==
+              STORAGE_OK);
+        storage_host_record_t nr =
+            host_rec_default(now - 100, 77.5, 2000.0, 50.0);
+        CHECK(storage_append_host(stor_abs, &nr) == STORAGE_OK);
+        fmt_path_buf(new_state, sizeof(new_state), "%s/state", stor_abs);
+        CHECK(write_text_file(new_state, "NEW-ROOT-STATE\n") == 0);
+        CHECK(write_text_file(go, "go") == 0);
+        if (pid > 0) {
+            CHECK(wait_child_exit(pid, 5000, &code, &sig));
+            CHECK(code == 1 && sig == 0);
+        }
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "history storage") != NULL);
+        char buf[256];
+        fmt_path_buf(moved_state, sizeof(moved_state), "%s/state", moved_abs);
+        CHECK(read_text_file_test(moved_state, buf, sizeof(buf)) > 0);
+        CHECK(strcmp(buf, "ORIGINAL-STATE\n") == 0);
+        CHECK(read_text_file_test(new_state, buf, sizeof(buf)) > 0);
+        CHECK(strcmp(buf, "NEW-ROOT-STATE\n") == 0);
+        unsetenv("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER");
+    }
+
+    /* Case B: storage root is replaced after the alias check (at the parent
+       barrier). The export must fail before reading the new root and leave a
+       pre-existing target untouched. */
+    {
+        char stor[1024], stor_abs[400], moved[1024], moved_abs[400];
+        char cfg[1200], target[1300], barrier[1200], ready[1300], go[1300];
+        snprintf(stor, sizeof(stor), "%s/stor_b", root_abs);
+        abs_from_cwd(stor, stor_abs, sizeof(stor_abs));
+        snprintf(moved, sizeof(moved), "%s/stor_b_orig", root_abs);
+        abs_from_cwd(moved, moved_abs, sizeof(moved_abs));
+        snprintf(cfg, sizeof(cfg), "%s/cfg_b.ini", root_abs);
+        CHECK(write_role_config(cfg, "en", stor_abs, 1, 5, "10:00", 0, 0,
+                                "", "", 0, 0.1, 99.0, 1, 60) == 0);
+        CHECK(storage_ensure_dirs(stor_abs, cerr, sizeof(cerr)) ==
+              STORAGE_OK);
+        storage_host_record_t hr =
+            host_rec_default(now - 100, 12.5, 1000.0, 25.0);
+        CHECK(storage_append_host(stor_abs, &hr) == STORAGE_OK);
+        snprintf(target, sizeof(target), "%s/export_out.csv", root_abs);
+        CHECK(write_text_file(target, "KEEP-TARGET") == 0);
+        snprintf(barrier, sizeof(barrier), "%s/barrier_b", root_abs);
+        CHECK(mkdir(barrier, 0755) == 0);
+        fmt_path_buf(ready, sizeof(ready), "%s/ready", barrier);
+        fmt_path_buf(go, sizeof(go), "%s/go", barrier);
+        setenv("MTRTOOL_TEST_EXPORT_PARENT_BARRIER", barrier, 1);
+        const char *argv[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
+                              "--from", from_s, "--to", to_s, "--type", "host",
+                              "--out", target, NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        double w0 = test_mono_s();
+        while (pid > 0 && access(ready, F_OK) != 0 &&
+               (test_mono_s() - w0) < 3.0) {
+            usleep(5000);
+        }
+        CHECK(access(ready, F_OK) == 0);
+        CHECK(rename(stor_abs, moved_abs) == 0);
+        CHECK(mkdir(stor_abs, 0700) == 0);
+        CHECK(storage_ensure_dirs(stor_abs, cerr, sizeof(cerr)) ==
+              STORAGE_OK);
+        storage_host_record_t nr =
+            host_rec_default(now - 100, 66.5, 3000.0, 75.0);
+        CHECK(storage_append_host(stor_abs, &nr) == STORAGE_OK);
+        CHECK(write_text_file(go, "go") == 0);
+        if (pid > 0) {
+            CHECK(wait_child_exit(pid, 5000, &code, &sig));
+            CHECK(code == 1 && sig == 0);
+        }
+        CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+        CHECK(strstr(errbuf, "history storage") != NULL);
+        char buf[256];
+        CHECK(read_text_file_test(target, buf, sizeof(buf)) > 0);
+        CHECK(strcmp(buf, "KEEP-TARGET") == 0);
+        unsetenv("MTRTOOL_TEST_EXPORT_PARENT_BARRIER");
+    }
+
+    restore_env_var("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER", &s_ba);
+    restore_env_var("MTRTOOL_TEST_EXPORT_PARENT_BARRIER", &s_pb);
+    write_fake_env_restore_all(saved);
+    remove_tree(root);
+}
+
+static void test_event_json_validation(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char root_abs[400], dir[1024], absdir[400], evpath[1400];
+    abs_from_cwd(root, root_abs, sizeof(root_abs));
+    snprintf(dir, sizeof(dir), "%s/storage", root_abs);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    char cerr[256];
+    CHECK(storage_ensure_dirs(absdir, cerr, sizeof(cerr)) == STORAGE_OK);
+    const int64_t now = local_epoch(2026, 12, 22, 12, 0, 0);
+    CHECK(storage_event_append(absdir, now - 100, "alert_triggered", "warn",
+                               "one", NULL) == STORAGE_OK);
+    fmt_path_buf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+                 absdir);
+    FILE *fp = fopen(evpath, "ab");
+    CHECK(fp != NULL);
+    if (fp) {
+        (void)fchmod(fileno(fp), 0600);
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"sampling_gap\",\"level\":\"warn\","
+                "\"message\":\"trail\"}\t  \n",
+                (long long)(now - 90));
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"alert_triggered\",\"level\":\"warn\","
+                "\"message\":\"esc\\n\\t\\\"q\\\"\\u4e2d\","
+                "\"details\":{\"list\":[1,-2.5e+3,true,false,null,"
+                "{\"s\":\"x\\\\y\"}],\"utf8\":\"\xe4\xb8\xad\xe6\x96\x87\"}}\n",
+                (long long)(now - 80));
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"sampling_gap\",\"level\":\"warn\","
+                "\"message\":\"suffix\"}garbage\n",
+                (long long)(now - 70));
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"alert_triggered\"}{\"a\":1}\n",
+                (long long)(now - 60));
+        fprintf(fp, "{\"ts\":%lld,\"type\":\"alert_triggered\",\"message\":\"",
+                (long long)(now - 50));
+        fputc(0xff, fp);
+        fputs("\"}\n", fp);
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"sampling_gap\",\"message\":\"trunc\"\n",
+                (long long)(now - 40));
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"x\",\"message\":\"\\uD800\"}\n",
+                (long long)(now - 30));
+        fprintf(fp, "{\"ts\":%lld,\"type\":\"sampling_gap\",\"d\":",
+                (long long)(now - 20));
+        for (int i = 0; i < 40; i++) fputc('[', fp);
+        for (int i = 0; i < 40; i++) fputc(']', fp);
+        fputs("}\n", fp);
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"sampling_gap\",\"message\":\"ctl\"}",
+                (long long)(now - 10));
+        fputc(0x01, fp);
+        fputc('\n', fp);
+        fprintf(fp, "{\"ts\":%lld,\"type\":\"x\"}", (long long)(now - 5));
+        fputc('\0', fp);
+        fputs("junk\n", fp);
+        for (int i = 0; i < 40000; i++) fputc('x', fp);
+        fputc('\n', fp);
+        fputc('\n', fp);
+        fclose(fp);
+    }
+    int count = 0;
+    storage_read_stats_t st;
+    storage_read_stats_reset(&st);
+    CHECK(storage_read_event_lines(absdir, now - 1000, now + 1000,
+                                   test_count_event_lines_cb, &count,
+                                   &st) == STORAGE_OK);
+    CHECK(count == 3);
+    CHECK(st.records_read == 3);
+    CHECK(st.lines_rejected == 9);
+
+    /* Report event counting only sees validated lines: malformed
+       sampling_gap lines with non-NUL garbage suffixes are skipped. */
+    char rdir[1024], rabs[400], rev[1400];
+    snprintf(rdir, sizeof(rdir), "%s/report_events", root_abs);
+    abs_from_cwd(rdir, rabs, sizeof(rabs));
+    CHECK(storage_ensure_dirs(rabs, cerr, sizeof(cerr)) == STORAGE_OK);
+    storage_event_extra_t gx;
+    memset(&gx, 0, sizeof(gx));
+    gx.has_gap_seconds = 1;
+    gx.gap_seconds = 12.0;
+    CHECK(storage_event_append(rabs, now - 100, "sampling_gap", "warn", "gap",
+                               &gx) == STORAGE_OK);
+    fmt_path_buf(rev, sizeof(rev), "%s/events/events-20261222.log", rabs);
+    fp = fopen(rev, "ab");
+    CHECK(fp != NULL);
+    if (fp) {
+        (void)fchmod(fileno(fp), 0600);
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"sampling_gap\",\"level\":\"warn\","
+                "\"message\":\"bad\"}junk\n",
+                (long long)(now - 50));
+        fprintf(fp,
+                "{\"ts\":%lld,\"type\":\"sampling_gap\",\"level\":\"warn\"}"
+                " trailing-not-ws-here\n",
+                (long long)(now - 40));
+        fclose(fp);
+    }
+    config_t cfg;
+    config_set_defaults(&cfg);
+    snprintf(cfg.storage_dir, sizeof(cfg.storage_dir), "%s", rabs);
+    cfg.raw_interval_seconds = 5;
+    cfg.interval_seconds = 1;
+    snprintf(cfg.language, sizeof(cfg.language), "en");
+    char *text = NULL;
+    report_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    CHECK(report_generate(&cfg, I18N_LANG_EN, now, 3600, &text, &meta) ==
+          STORAGE_OK);
+    CHECK(meta.sampling_gaps == 1);
+    free(text);
+    remove_tree(root);
+}
+
+static void test_sampling_gap_no_new_sample(void) {
+    /* Injected-clock helper check for interval_seconds=30 / raw=5. */
+    double last = 0.0, gap = 0.0;
+    for (int t = 5; t <= 35; t += 5) {
+        CHECK(daemon_gap_tick_advance(&last, (double)t, 5, &gap) == 0);
+        CHECK(last == (double)t);
+    }
+    last = 1.0;
+    CHECK(daemon_gap_tick_advance(&last, 21.0, 5, &gap) == 1);
+    CHECK(gap > 12.5 && gap < 21.0);
+    CHECK(last == 21.0);
+    CHECK(daemon_gap_tick_advance(&last, 26.0, 5, &gap) == 0);
+    CHECK(last == 26.0);
+    /* Failed write leaves baseline unchanged; the next healthy tick reports
+       the full gap once and advances. */
+    last = 1.0;
+    CHECK(daemon_gap_tick_advance(&last, 26.0, 5, &gap) == 1);
+    CHECK(gap > 24.0 && gap < 26.0);
+    CHECK(last == 26.0);
+    CHECK(daemon_gap_tick_advance(&last, 31.0, 5, &gap) == 0);
+
+    saved_env_t saved[FAKE_ENV_COUNT];
+    save_fake_env_all(saved);
+    unsetenv("MTRTOOL_FEISHU_WEBHOOK");
+    unsetenv("MTRTOOL_FEISHU_SECRET");
+    unsetenv("MTRTOOL_STORAGE_DIR");
+    config_set_warnings_enabled(0);
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) {
+        write_fake_env_restore_all(saved);
+        return;
+    }
+    char root_abs[400], err[1200], out[1200], cfg[1200], errbuf[8192];
+    abs_from_cwd(root, root_abs, sizeof(root_abs));
+    snprintf(out, sizeof(out), "%s/out.txt", root_abs);
+    snprintf(err, sizeof(err), "%s/err.txt", root_abs);
+    snprintf(cfg, sizeof(cfg), "%s/gap30.ini", root_abs);
+    char cgroot[1024], abscg[400];
+    snprintf(cgroot, sizeof(cgroot), "%s/cgroup_fixture", root_abs);
+    CHECK(mkdir(cgroot, 0755) == 0);
+    write_cgroup_files(cgroot, "system.slice/fixture.service", "1\n",
+                       "1048576\n", "usage_usec 100000\n",
+                       "8:0 rbytes=10 wbytes=20\n");
+    abs_from_cwd(cgroot, abscg, sizeof(abscg));
+    setenv("MTRTOOL_CGROUP_ROOT", abscg, 1);
+    setenv("MTRTOOL_PROC_MOUNTS", "tests/fixtures/mounts.txt", 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER",
+           "tests/fixtures/mount_probe_ok.sh", 1);
+    setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+    char dir[1024], absdir[400];
+    snprintf(dir, sizeof(dir), "%s/gap30_storage", root_abs);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    int64_t base = local_epoch(2026, 12, 22, 15, 0, 0);
+    char basestr[32];
+    snprintf(basestr, sizeof(basestr), "%lld", (long long)base);
+    setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
+    CHECK(write_role_config_ex(cfg, "en", absdir, 1, 5, 30, "10:00", 0, 0,
+                               "", "", 0, 0.1, 99.0, 1, 60) == 0);
+    const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
+    pid_t pid = spawn_capture_argv(argv, out, err);
+    CHECK(pid > 0);
+    char hpath[1300], evpath[1300];
+    fmt_path_buf(hpath, sizeof(hpath), "%s/history/host-20261222.bin",
+                 absdir);
+    fmt_path_buf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+                 absdir);
+    CHECK(wait_file_size_ge(
+        hpath, (long)(STORAGE_HEADER_SIZE + STORAGE_HOST_RECORD_SIZE), 5000));
+    usleep(300000);
+    CHECK(wait_file_contains(evpath, "\"type\":\"sampling_gap\"", 250) == 0);
+    CHECK(kill(pid, SIGSTOP) == 0);
+    usleep(13000000);
+    CHECK(kill(pid, SIGCONT) == 0);
+    CHECK(wait_file_contains(evpath, "\"type\":\"sampling_gap\"", 4000));
+    CHECK(kill(pid, SIGTERM) == 0);
+    int code = -1, sig = 0;
+    CHECK(wait_child_exit(pid, 5000, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    CHECK(read_text_file_test(evpath, errbuf, sizeof(errbuf)) > 0);
+    CHECK(count_substr_test(errbuf, "\"type\":\"sampling_gap\"") == 1);
+    char *gp = strstr(errbuf, "\"gap_seconds\":");
+    CHECK(gp != NULL);
+    if (gp) {
+        double g = strtod(gp + strlen("\"gap_seconds\":"), NULL);
+        CHECK(g > 12.5 && g < 25.0);
+    }
+    /* Stall ended before the next 30 s fast sample: no new host record was
+       written by the no-new-sample tick. */
+    CHECK(file_size_test(hpath) ==
+          (long)(STORAGE_HEADER_SIZE + STORAGE_HOST_RECORD_SIZE));
+    write_fake_env_restore_all(saved);
+    remove_tree(root);
+}
+
+static void test_service_meta_bounded_batch(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char root_abs[400], dir[1024], absdir[400], metap[1400], cerr[256];
+    abs_from_cwd(root, root_abs, sizeof(root_abs));
+    snprintf(dir, sizeof(dir), "%s/storage", root_abs);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    CHECK(storage_ensure_dirs(absdir, cerr, sizeof(cerr)) == STORAGE_OK);
+    const int n = 4096;
+    storage_service_meta_view_t *views =
+        calloc((size_t)n, sizeof(*views));
+    char (*hashes)[STORAGE_HASH_HEX_SIZE] =
+        calloc((size_t)n, sizeof(*hashes));
+    char (*paths)[64] = calloc((size_t)n, sizeof(*paths));
+    char (*names)[32] = calloc((size_t)n, sizeof(*names));
+    CHECK(views && hashes && paths && names);
+    if (views && hashes && paths && names) {
+        for (int i = 0; i < n; i++) {
+            snprintf(paths[i], sizeof(paths[i]),
+                     "system.slice/cmp-%05d.service", i);
+            snprintf(names[i], sizeof(names[i]), "cmp-%05d.service", i);
+            storage_hash_hex(paths[i], hashes[i]);
+            views[i].hash = hashes[i];
+            views[i].path = paths[i];
+            views[i].name = names[i];
+        }
+        long rss0 = current_rss_kb();
+        int rc = storage_meta_upsert_services_view(absdir, views, (size_t)n);
+        long rss1 = current_rss_kb();
+        CHECK(rc == STORAGE_OK);
+        fmt_path_buf(metap, sizeof(metap), "%s/meta/services.tsv", absdir);
+        CHECK(count_file_lines(metap) == n);
+        CHECK(rss0 > 0 && rss1 > 0);
+        if (rss0 > 0 && rss1 > 0) CHECK(rss1 - rss0 < 8192);
+        char *mbuf = malloc(1024 * 1024);
+        CHECK(mbuf != NULL);
+        if (mbuf) {
+            CHECK(read_text_file_test(metap, mbuf, 1024 * 1024) > 0);
+            CHECK(strstr(mbuf, "cmp-00000.service") != NULL);
+            CHECK(strstr(mbuf, "cmp-04095.service") != NULL);
+            free(mbuf);
+        }
+    }
+    free(views);
+    free(hashes);
+    free(paths);
+    free(names);
+
+    /* View upsert dedupes by hash (last occurrence wins) and rejects bad
+     * hashes like the full-struct API. */
+    storage_service_meta_view_t dup_views[2];
+    char dh[STORAGE_HASH_HEX_SIZE];
+    storage_hash_hex("system.slice/dup.service", dh);
+    dup_views[0].hash = dh;
+    dup_views[0].path = "system.slice/dup.service";
+    dup_views[0].name = "first.service";
+    dup_views[1].hash = dh;
+    dup_views[1].path = "system.slice/dup.service";
+    dup_views[1].name = "second.service";
+    CHECK(storage_meta_upsert_services_view(absdir, dup_views, 2) ==
+          STORAGE_OK);
+    CHECK(count_file_lines(metap) == n + 1);
+    char *dbuf = malloc(1024 * 1024);
+    CHECK(dbuf != NULL);
+    if (dbuf) {
+        CHECK(read_text_file_test(metap, dbuf, 1024 * 1024) > 0);
+        CHECK(strstr(dbuf, "second.service") != NULL);
+        CHECK(strstr(dbuf, "first.service") == NULL);
+        free(dbuf);
+    }
+    storage_service_meta_view_t bad;
+    bad.hash = "zzzzzzzzzzzzzzzz";
+    bad.path = "x";
+    bad.name = "y";
+    CHECK(storage_meta_upsert_services_view(absdir, &bad, 1) ==
+          STORAGE_ERR_INVALID);
+
+    saved_env_t saved[FAKE_ENV_COUNT];
+    save_fake_env_all(saved);
+    saved_env_t s_mstats =
+        save_env_var("MTRTOOL_TEST_DAEMON_META_STATS");
+    saved_env_t s_cstats =
+        save_env_var("MTRTOOL_TEST_DAEMON_CACHE_STATS");
+    saved_env_t s_clookup =
+        save_env_var("MTRTOOL_TEST_DAEMON_CACHE_LOOKUP");
+    unsetenv("MTRTOOL_FEISHU_WEBHOOK");
+    unsetenv("MTRTOOL_FEISHU_SECRET");
+    unsetenv("MTRTOOL_STORAGE_DIR");
+    unsetenv("MTRTOOL_TEST_DAEMON_CACHE_STATS");
+    unsetenv("MTRTOOL_TEST_DAEMON_CACHE_LOOKUP");
+    config_set_warnings_enabled(0);
+    /* Daemon batches 300 changed services through the compact view API in
+       bounded chunks; verify batching limits via the test-only stats hook. */
+    {
+        char cgroot[1024], abscg[400], cfg[1200], out[1200], err[1200];
+        char sdir[1024], sabs[400], smetap[1400], statp[1300];
+        snprintf(cgroot, sizeof(cgroot), "%s/cgroup_many", root_abs);
+        CHECK(mkdir(cgroot, 0755) == 0);
+        for (int i = 0; i < 300; i++) {
+            char rel[128];
+            snprintf(rel, sizeof(rel), "system.slice/many%03d.service", i);
+            write_cgroup_files(cgroot, rel, "1\n", "2048\n",
+                               "usage_usec 100000\n",
+                               "8:0 rbytes=10 wbytes=20\n");
+        }
+        abs_from_cwd(cgroot, abscg, sizeof(abscg));
+        setenv("MTRTOOL_CGROUP_ROOT", abscg, 1);
+        setenv("MTRTOOL_PROC_MOUNTS", "tests/fixtures/mounts.txt", 1);
+        setenv("MTRTOOL_MOUNT_PROBE_HELPER",
+               "tests/fixtures/mount_probe_ok.sh", 1);
+        setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+        setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+        snprintf(sdir, sizeof(sdir), "%s/many_storage", root_abs);
+        abs_from_cwd(sdir, sabs, sizeof(sabs));
+        snprintf(cfg, sizeof(cfg), "%s/many.ini", root_abs);
+        snprintf(out, sizeof(out), "%s/many.out", root_abs);
+        snprintf(err, sizeof(err), "%s/many.err", root_abs);
+        fmt_path_buf(statp, sizeof(statp), "%s/meta_stats.txt", root_abs);
+        CHECK(write_text_file(statp, "") == 0);
+        setenv("MTRTOOL_TEST_DAEMON_META_STATS", statp, 1);
+        int64_t base = local_epoch(2026, 12, 22, 12, 0, 0);
+        char basestr[32];
+        snprintf(basestr, sizeof(basestr), "%lld", (long long)base);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
+        CHECK(write_role_config_ex(cfg, "en", sabs, 1, 1, 1, "10:00", 0, 0,
+                                   "", "", 0, 0.1, 99.0, 1, 60) == 0);
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg,
+                              NULL};
+        pid_t pid = spawn_capture_argv(argv, out, err);
+        CHECK(pid > 0);
+        fmt_path_buf(smetap, sizeof(smetap), "%s/meta/services.tsv", sabs);
+        CHECK(wait_file_lines_ge(smetap, 300, 10000));
+        CHECK(wait_file_lines_ge(statp, 1, 10000));
+        CHECK(kill(pid, SIGTERM) == 0);
+        int code = -1, sig = 0;
+        CHECK(wait_child_exit(pid, 5000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        char sbuf[8192];
+        CHECK(read_text_file_test(statp, sbuf, sizeof(sbuf)) > 0);
+        char *lastln = strrchr(sbuf, '\n');
+        if (lastln) *lastln = '\0';
+        lastln = strrchr(sbuf, '\n');
+        const char *line = lastln ? lastln + 1 : sbuf;
+        size_t batches = 0, max_items = 0, max_bytes = 0, pitems = 0,
+               pbytes = 0;
+        CHECK(sscanf(line,
+                     "meta_batches=%zu max_batch_items=%zu "
+                     "max_batch_bytes=%zu pending_items=%zu "
+                     "pending_bytes=%zu",
+                     &batches, &max_items, &max_bytes, &pitems,
+                     &pbytes) == 5);
+        CHECK(batches >= 2);
+        CHECK(max_items > 0 && max_items <= 256);
+        CHECK(max_bytes > 0 && max_bytes <= 262144);
+        CHECK(pitems == 0 && pbytes == 0);
+        char *mbuf2 = malloc(262144);
+        CHECK(mbuf2 != NULL);
+        if (mbuf2) {
+            CHECK(read_text_file_test(smetap, mbuf2, 262144) > 0);
+            CHECK(strstr(mbuf2, "many000.service") != NULL);
+            CHECK(strstr(mbuf2, "many299.service") != NULL);
+            free(mbuf2);
+        }
+    }
+    restore_env_var("MTRTOOL_TEST_DAEMON_META_STATS", &s_mstats);
+    restore_env_var("MTRTOOL_TEST_DAEMON_CACHE_STATS", &s_cstats);
+    restore_env_var("MTRTOOL_TEST_DAEMON_CACHE_LOOKUP", &s_clookup);
+    write_fake_env_restore_all(saved);
+    remove_tree(root);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--mount-probe-helper") == 0) {
         return collectors_mount_probe_helper_main(argc, argv);
@@ -23043,6 +23593,11 @@ int main(int argc, char **argv) {
              test_report_round11_fsync_canonical_and_finalize);
     run_test("report_round11_timestamps_and_shutdown_budget",
              test_report_round11_timestamps_and_shutdown_budget);
+    run_test("export_root_identity_race", test_export_root_identity_race);
+    run_test("event_json_validation", test_event_json_validation);
+    run_test("sampling_gap_no_new_sample", test_sampling_gap_no_new_sample);
+    run_test("service_meta_bounded_batch",
+             test_service_meta_bounded_batch);
 
     printf("\n------------------------------------------------------------\n");
     printf("Total: %d tests, %d checks, %d failures\n", g_tests, g_checks, g_failures);

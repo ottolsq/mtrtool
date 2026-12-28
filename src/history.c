@@ -761,14 +761,15 @@ static int export_fd_tree_matches(int dirfd, int depth,
 
 /* Return 1 when the held output parent dirfd itself is the storage root or a
  * directory inside it, or when the destination entry (or its dereferenced
- * symlink target) matches an inode/symlink-target under storage. */
-static int export_out_aliases_storage_fd(const char *storage_dir, int pfd,
-                                         const char *out_base) {
-    int sroot = open(storage_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+ * symlink target) matches an inode/symlink-target under the held storage
+ * root dirfd. The same validated root dirfd is used for history/meta reads
+ * by the export path so a replaced storage path cannot redirect the check or
+ * the read to a different tree. */
+static int export_out_aliases_storage_root(int sroot, int pfd,
+                                           const char *out_base) {
     if (sroot < 0) return 0;
     struct stat pst;
     if (fstat(pfd, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
-        close(sroot);
         return 1;
     }
     struct stat est;
@@ -786,11 +787,10 @@ static int export_out_aliases_storage_fd(const char *storage_dir, int pfd,
     int found = export_fd_tree_matches(
         sroot, 0, &pst, have_target, tst.st_dev, tst.st_ino, have_entry,
         est.st_dev, est.st_ino);
-    close(sroot);
     return found;
 }
 
-static int export_host(csv_ctx_t *csv, const char *storage_dir, int64_t start,
+static int export_host(csv_ctx_t *csv, int sroot, int64_t start,
                        int64_t end, const char *name, char *errbuf,
                        size_t errbuf_sz, i18n_lang_t lang,
                        storage_read_stats_t *stats) {
@@ -799,8 +799,8 @@ static int export_host(csv_ctx_t *csv, const char *storage_dir, int64_t start,
         csv->write_error = 1;
         return -1;
     }
-    int rc = storage_read_host_range(storage_dir, start, end, csv_host_cb, csv,
-                                     stats);
+    int rc = storage_read_host_range_at(sroot, start, end, csv_host_cb, csv,
+                                        stats);
     if (rc == 1 && csv->write_error) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                         strerror(errno));
@@ -814,7 +814,7 @@ static int export_host(csv_ctx_t *csv, const char *storage_dir, int64_t start,
     return 0;
 }
 
-static int export_disk(csv_ctx_t *csv, const char *storage_dir, int64_t start,
+static int export_disk(csv_ctx_t *csv, int sroot, int64_t start,
                        int64_t end, const char *name, char *errbuf,
                        size_t errbuf_sz, i18n_lang_t lang,
                        storage_read_stats_t *stats) {
@@ -839,8 +839,8 @@ static int export_disk(csv_ctx_t *csv, const char *storage_dir, int64_t start,
         list.count = 1;
         list.cap = 1;
     } else {
-        rc = storage_list_series(storage_dir, STORAGE_KIND_DISK,
-                                 collect_series_cb, &list);
+        rc = storage_list_series_at(sroot, STORAGE_KIND_DISK,
+                                    collect_series_cb, &list);
         if (rc != STORAGE_OK) {
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.read",
                             storage_strerror(rc));
@@ -853,8 +853,8 @@ static int export_disk(csv_ctx_t *csv, const char *storage_dir, int64_t start,
         memset(&ctx, 0, sizeof(ctx));
         ctx.csv = csv;
         ctx.disk = list.items[i];
-        rc = storage_read_disk_range(storage_dir, list.items[i], start, end,
-                                     csv_disk_cb, &ctx, stats);
+        rc = storage_read_disk_range_at(sroot, list.items[i], start, end,
+                                        csv_disk_cb, &ctx, stats);
         if (rc == 1 && csv->write_error) {
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                             strerror(errno));
@@ -872,7 +872,7 @@ static int export_disk(csv_ctx_t *csv, const char *storage_dir, int64_t start,
     return rc;
 }
 
-static int export_mount(csv_ctx_t *csv, const char *storage_dir, int64_t start,
+static int export_mount(csv_ctx_t *csv, int sroot, int64_t start,
                         int64_t end, const char *name, char *errbuf,
                         size_t errbuf_sz, i18n_lang_t lang,
                         storage_read_stats_t *stats) {
@@ -899,8 +899,8 @@ static int export_mount(csv_ctx_t *csv, const char *storage_dir, int64_t start,
         }
         rc = collect_series_cb(norm, &hashes);
     } else {
-        rc = storage_list_series(storage_dir, STORAGE_KIND_MOUNT,
-                                 collect_series_cb, &hashes);
+        rc = storage_list_series_at(sroot, STORAGE_KIND_MOUNT,
+                                    collect_series_cb, &hashes);
     }
     if (rc != STORAGE_OK) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.read",
@@ -915,8 +915,8 @@ static int export_mount(csv_ctx_t *csv, const char *storage_dir, int64_t start,
         snprintf(ctx.hash, sizeof(ctx.hash), "%s", hashes.items[i]);
         storage_mount_meta_t meta;
         memset(&meta, 0, sizeof(meta));
-        int found = storage_meta_lookup_mount(storage_dir, hashes.items[i],
-                                              &meta);
+        int found = storage_meta_lookup_mount_at(sroot, hashes.items[i],
+                                                 &meta);
         if (found > 0) {
             snprintf(ctx.key, sizeof(ctx.key), "%s", meta.key);
             snprintf(ctx.mount, sizeof(ctx.mount), "%s", meta.mount);
@@ -924,8 +924,8 @@ static int export_mount(csv_ctx_t *csv, const char *storage_dir, int64_t start,
             snprintf(ctx.key, sizeof(ctx.key), "%s",
                      explicit_key[0] ? explicit_key : hashes.items[i]);
         }
-        rc = storage_read_mount_range(storage_dir, hashes.items[i], start, end,
-                                      csv_mount_cb, &ctx, stats);
+        rc = storage_read_mount_range_at(sroot, hashes.items[i], start, end,
+                                         csv_mount_cb, &ctx, stats);
         if (rc == 1 && csv->write_error) {
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                             strerror(errno));
@@ -943,7 +943,7 @@ static int export_mount(csv_ctx_t *csv, const char *storage_dir, int64_t start,
     return rc;
 }
 
-static int export_service(csv_ctx_t *csv, const char *storage_dir,
+static int export_service(csv_ctx_t *csv, int sroot,
                           int64_t start, int64_t end, const char *name,
                           char *errbuf, size_t errbuf_sz, i18n_lang_t lang,
                           storage_read_stats_t *stats) {
@@ -970,8 +970,8 @@ static int export_service(csv_ctx_t *csv, const char *storage_dir,
         }
         rc = collect_series_cb(norm, &hashes);
     } else {
-        rc = storage_list_series(storage_dir, STORAGE_KIND_SERVICE,
-                                 collect_series_cb, &hashes);
+        rc = storage_list_series_at(sroot, STORAGE_KIND_SERVICE,
+                                    collect_series_cb, &hashes);
     }
     if (rc != STORAGE_OK) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.read",
@@ -986,8 +986,8 @@ static int export_service(csv_ctx_t *csv, const char *storage_dir,
         snprintf(ctx.hash, sizeof(ctx.hash), "%s", hashes.items[i]);
         storage_service_meta_t meta;
         memset(&meta, 0, sizeof(meta));
-        int found = storage_meta_lookup_service(storage_dir, hashes.items[i],
-                                                &meta);
+        int found = storage_meta_lookup_service_at(sroot, hashes.items[i],
+                                                   &meta);
         if (found > 0) {
             snprintf(ctx.path, sizeof(ctx.path), "%s", meta.path);
             snprintf(ctx.name, sizeof(ctx.name), "%s", meta.name);
@@ -995,8 +995,8 @@ static int export_service(csv_ctx_t *csv, const char *storage_dir,
             snprintf(ctx.path, sizeof(ctx.path), "%s", explicit_path);
             snprintf(ctx.name, sizeof(ctx.name), "%s", hashes.items[i]);
         }
-        rc = storage_read_service_range(storage_dir, hashes.items[i], start,
-                                        end, csv_service_cb, &ctx, stats);
+        rc = storage_read_service_range_at(sroot, hashes.items[i], start,
+                                           end, csv_service_cb, &ctx, stats);
         if (rc == 1 && csv->write_error) {
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                             strerror(errno));
@@ -1137,23 +1137,49 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
                         strerror(EINVAL));
         return -1;
     }
+    /* Pin the validated storage root identity (dirfd/dev/ino) before alias
+       checking; the alias check, series/meta lookups and history reads all
+       use this same held rootfd. If the storage path is replaced later,
+       identity rechecks fail safely before reading/committing. */
+    int sroot = storage_open_root(cfg->storage_dir);
+    int sroot_errno = errno;
+    if (sroot < 0 && sroot_errno != ENOENT) {
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.read",
+                        strerror(sroot_errno));
+        return -1;
+    }
     /* Hold the actual output parent directory dirfd from before alias
        checking through temp creation/commit/cleanup: replacing the parent
        path afterwards cannot redirect temp/rename into storage. */
     int pfd = open(parent_raw, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pfd < 0) {
         int saved = errno;
+        if (sroot >= 0) close(sroot);
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
                         strerror(saved));
         return -1;
     }
-    export_before_alias_test_barrier();
-    if (export_out_aliases_storage_fd(cfg->storage_dir, pfd, out_base)) {
+    if (sroot < 0) {
+        /* Missing storage root: no data (never create/touch the target). */
         close(pfd);
+        if (stats_out) *stats_out = stats;
+        return HISTORY_EXPORT_NO_DATA;
+    }
+    export_before_alias_test_barrier();
+    if (export_out_aliases_storage_root(sroot, pfd, out_base) ||
+        !storage_root_identity_matches(cfg->storage_dir, sroot)) {
+        close(pfd);
+        close(sroot);
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
         return -1;
     }
     export_parent_test_barrier();
+    if (!storage_root_identity_matches(cfg->storage_dir, sroot)) {
+        close(pfd);
+        close(sroot);
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
+        return -1;
+    }
     /* Create the temporary file relative to the held parent dirfd with
        O_EXCL|O_NOFOLLOW; keep it private (0600) and commit with renameat. */
     static unsigned long export_seq = 0;
@@ -1176,6 +1202,7 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
     if (tfd < 0) {
         int saved = errno;
         close(pfd);
+        close(sroot);
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
                         strerror(saved));
         return -1;
@@ -1186,6 +1213,7 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
         close(tfd);
         (void)unlinkat(pfd, tmpname, 0);
         close(pfd);
+        close(sroot);
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.open", out_path,
                         strerror(saved));
         return -1;
@@ -1196,19 +1224,19 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
     int rc = STORAGE_OK;
     switch (kind) {
     case STORAGE_KIND_HOST:
-        rc = export_host(&csv, cfg->storage_dir, start, end, name, errbuf,
+        rc = export_host(&csv, sroot, start, end, name, errbuf,
                          errbuf_sz, lang, &stats);
         break;
     case STORAGE_KIND_DISK:
-        rc = export_disk(&csv, cfg->storage_dir, start, end, name, errbuf,
+        rc = export_disk(&csv, sroot, start, end, name, errbuf,
                          errbuf_sz, lang, &stats);
         break;
     case STORAGE_KIND_MOUNT:
-        rc = export_mount(&csv, cfg->storage_dir, start, end, name, errbuf,
+        rc = export_mount(&csv, sroot, start, end, name, errbuf,
                           errbuf_sz, lang, &stats);
         break;
     case STORAGE_KIND_SERVICE:
-        rc = export_service(&csv, cfg->storage_dir, start, end, name, errbuf,
+        rc = export_service(&csv, sroot, start, end, name, errbuf,
                             errbuf_sz, lang, &stats);
         break;
     }
@@ -1220,6 +1248,10 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
             i18n_format_for(lang, errbuf, errbuf_sz, "export.err.write",
                             strerror(errno));
         }
+        rc = -1;
+    }
+    if (rc == 0 && !storage_root_identity_matches(cfg->storage_dir, sroot)) {
+        i18n_format_for(lang, errbuf, errbuf_sz, "export.err.alias", out_path);
         rc = -1;
     }
     if (rc == 0 && csv.rows == 0) {
@@ -1237,6 +1269,7 @@ int history_export_run(const config_t *cfg, int64_t start, int64_t end,
         (void)unlinkat(pfd, tmpname, 0);
     }
     close(pfd);
+    close(sroot);
     if (rc == -2 && errbuf && errbuf_sz > 0) {
         i18n_format_for(lang, errbuf, errbuf_sz, "export.err.read",
                         "invalid arguments");

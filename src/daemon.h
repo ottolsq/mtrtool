@@ -32,11 +32,15 @@ int daemon_run(const config_t *cfg);
  *  - daemon_is_sampling_gap(): returns 1 and writes the monotonic gap seconds
  *    when the interval between two history writes exceeds
  *    raw_interval_seconds * 2.5.
+ *  - daemon_gap_tick_advance(): checks the same gap for a healthy history
+ *    tick and advances *last_healthy_mono to mono (returns 1 + gap on gap).
  */
 int daemon_clock_jump_delta(int64_t prev_wall, double prev_mono, int64_t wall,
                             double mono, double *out_delta);
 int daemon_is_sampling_gap(double prev_mono, double mono,
                            int raw_interval_seconds, double *out_gap_seconds);
+int daemon_gap_tick_advance(double *last_healthy_mono, double mono,
+                            int raw_interval_seconds, double *out_gap_seconds);
 
 #ifdef __cplusplus
 }
