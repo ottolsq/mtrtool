@@ -99,6 +99,18 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
                               metrics_snapshot_t *out,
                               char *errbuf, size_t errbuf_sz);
 
+/*
+ * Like collectors_ctx_collect_at(), but copies the internal snapshot into
+ * *out only when a collector group actually updated (or an async GPU/mount
+ * result/stale state changed); *changed receives 1 in that case and 0 when
+ * *out was left untouched. Used by the TUI to avoid copying the large
+ * snapshot on idle poll ticks while preserving the full-copy collect_at()
+ * contract for other callers/tests.
+ */
+int collectors_ctx_collect_at_changed(collectors_ctx_t *ctx, double now,
+                                      metrics_snapshot_t *out, int *changed,
+                                      char *errbuf, size_t errbuf_sz);
+
 /* Same as collectors_ctx_collect_at using CLOCK_MONOTONIC. */
 int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
                            char *errbuf, size_t errbuf_sz);

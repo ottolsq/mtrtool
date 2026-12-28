@@ -908,6 +908,9 @@ static int export_mount(csv_ctx_t *csv, int sroot, int64_t start,
         export_names_free(&hashes);
         return -1;
     }
+    storage_meta_index_t *meta_idx = NULL;
+    int use_idx = storage_meta_index_load_at(sroot, STORAGE_KIND_MOUNT,
+                                             &meta_idx) == STORAGE_OK;
     for (size_t i = 0; rc == STORAGE_OK && i < hashes.count; i++) {
         mount_export_ctx_t ctx;
         memset(&ctx, 0, sizeof(ctx));
@@ -915,8 +918,13 @@ static int export_mount(csv_ctx_t *csv, int sroot, int64_t start,
         snprintf(ctx.hash, sizeof(ctx.hash), "%s", hashes.items[i]);
         storage_mount_meta_t meta;
         memset(&meta, 0, sizeof(meta));
-        int found = storage_meta_lookup_mount_at(sroot, hashes.items[i],
-                                                 &meta);
+        int found = use_idx
+                        ? storage_meta_index_lookup_mount(meta_idx,
+                                                          hashes.items[i],
+                                                          &meta)
+                        : storage_meta_lookup_mount_at(sroot,
+                                                       hashes.items[i],
+                                                       &meta);
         if (found > 0) {
             snprintf(ctx.key, sizeof(ctx.key), "%s", meta.key);
             snprintf(ctx.mount, sizeof(ctx.mount), "%s", meta.mount);
@@ -939,6 +947,7 @@ static int export_mount(csv_ctx_t *csv, int sroot, int64_t start,
             break;
         }
     }
+    storage_meta_index_free(meta_idx);
     export_names_free(&hashes);
     return rc;
 }
@@ -979,6 +988,9 @@ static int export_service(csv_ctx_t *csv, int sroot,
         export_names_free(&hashes);
         return -1;
     }
+    storage_meta_index_t *meta_idx = NULL;
+    int use_idx = storage_meta_index_load_at(sroot, STORAGE_KIND_SERVICE,
+                                             &meta_idx) == STORAGE_OK;
     for (size_t i = 0; rc == STORAGE_OK && i < hashes.count; i++) {
         service_export_ctx_t ctx;
         memset(&ctx, 0, sizeof(ctx));
@@ -986,8 +998,13 @@ static int export_service(csv_ctx_t *csv, int sroot,
         snprintf(ctx.hash, sizeof(ctx.hash), "%s", hashes.items[i]);
         storage_service_meta_t meta;
         memset(&meta, 0, sizeof(meta));
-        int found = storage_meta_lookup_service_at(sroot, hashes.items[i],
-                                                   &meta);
+        int found = use_idx
+                        ? storage_meta_index_lookup_service(meta_idx,
+                                                            hashes.items[i],
+                                                            &meta)
+                        : storage_meta_lookup_service_at(sroot,
+                                                         hashes.items[i],
+                                                         &meta);
         if (found > 0) {
             snprintf(ctx.path, sizeof(ctx.path), "%s", meta.path);
             snprintf(ctx.name, sizeof(ctx.name), "%s", meta.name);
@@ -1010,6 +1027,7 @@ static int export_service(csv_ctx_t *csv, int sroot,
             break;
         }
     }
+    storage_meta_index_free(meta_idx);
     export_names_free(&hashes);
     return rc;
 }

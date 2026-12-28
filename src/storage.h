@@ -312,6 +312,44 @@ int storage_read_service_range(const char *storage_dir,
 int storage_read_host_range_at(int rootfd, int64_t start, int64_t end,
                                storage_host_cb_t cb, void *user,
                                storage_read_stats_t *stats);
+
+/*
+ * Host-file metadata/offset helpers for incremental UI history caching.
+ * storage_host_file_info_at inspects host-<date>.bin relative to the held
+ * storage root dirfd: file identity (dev/ino), size, mtime, header validity,
+ * complete-record count and the byte offset just past the last complete
+ * record (valid_end; a trailing partial record is ignored). Missing files
+ * yield STORAGE_OK with exists=0.
+ *
+ * storage_read_host_from_at reads complete host records starting at byte
+ * offset (must be STORAGE_HEADER_SIZE + N*STORAGE_HOST_RECORD_SIZE) through
+ * the file's current complete-record end, filtering start <= epoch <= end.
+ * next_offset receives the offset after the records actually read and
+ * info_out the identity/valid_end observed for the opened fd. When out_future
+ * is non-NULL it is set to 1 if any scanned complete record had epoch > end
+ * (used by the UI cache to detect already-stored future records).
+ */
+typedef struct {
+    int exists;
+    int corrupt;
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    uint64_t valid_end;
+    uint64_t record_count;
+} storage_host_file_info_t;
+
+int storage_host_file_info_at(int rootfd, const char *date,
+                              storage_host_file_info_t *info);
+int storage_read_host_from_at(int rootfd, const char *date, uint64_t offset,
+                              int64_t start, int64_t end,
+                              storage_host_cb_t cb, void *user,
+                              storage_read_stats_t *stats,
+                              uint64_t *next_offset,
+                              storage_host_file_info_t *info_out,
+                              int *out_future);
 int storage_read_disk_range_at(int rootfd, const char *device, int64_t start,
                                int64_t end, storage_disk_cb_t cb, void *user,
                                storage_read_stats_t *stats);
@@ -388,6 +426,25 @@ int storage_meta_lookup_mount_at(int rootfd, const char *hash,
                                  storage_mount_meta_t *out);
 int storage_meta_lookup_service_at(int rootfd, const char *hash,
                                    storage_service_meta_t *out);
+
+/*
+ * Compact single-load metadata index used by export to avoid re-reading the
+ * TSV files for every series (worst case O(series * metadata rows)). Load
+ * parses the held rootfd's meta file once; lookup preserves the existing
+ * first-valid-row-wins semantics and returns 1 found, 0 absent, negative on
+ * invalid arguments. Load returns STORAGE_OK (empty index when meta or file
+ * is missing), STORAGE_ERR_INVALID/IO/NOMEM on failure.
+ */
+typedef struct storage_meta_index storage_meta_index_t;
+int storage_meta_index_load_at(int rootfd, storage_kind_t kind,
+                               storage_meta_index_t **out);
+int storage_meta_index_lookup_mount(const storage_meta_index_t *idx,
+                                    const char *hash,
+                                    storage_mount_meta_t *out);
+int storage_meta_index_lookup_service(const storage_meta_index_t *idx,
+                                      const char *hash,
+                                      storage_service_meta_t *out);
+void storage_meta_index_free(storage_meta_index_t *idx);
 
 /* ---------------- event log ---------------- */
 

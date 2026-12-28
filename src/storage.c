@@ -1400,6 +1400,176 @@ int storage_read_host_range_at(int rootfd, int64_t start, int64_t end,
                                 decode_host_trampoline, &ctx, stats);
 }
 
+static int host_info_from_stat(const uint8_t *hdr, int have_header,
+                               const struct stat *st,
+                               storage_host_file_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    if (!st) return STORAGE_OK;
+    info->exists = 1;
+    info->dev = (uint64_t)st->st_dev;
+    info->ino = (uint64_t)st->st_ino;
+    info->size = st->st_size > 0 ? (uint64_t)st->st_size : 0;
+    info->mtime_sec = (int64_t)st->st_mtim.tv_sec;
+    info->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+    if (info->size < STORAGE_HEADER_SIZE || !have_header ||
+        storage_header_decode(hdr, STORAGE_MAGIC_HOST,
+                              STORAGE_HOST_RECORD_SIZE, NULL, NULL, NULL) !=
+            STORAGE_OK) {
+        info->corrupt = 1;
+        info->valid_end = 0;
+        info->record_count = 0;
+        return STORAGE_OK;
+    }
+    uint64_t count =
+        (info->size - STORAGE_HEADER_SIZE) / STORAGE_HOST_RECORD_SIZE;
+    info->record_count = count;
+    info->valid_end = STORAGE_HEADER_SIZE +
+                      count * (uint64_t)STORAGE_HOST_RECORD_SIZE;
+    return STORAGE_OK;
+}
+
+int storage_host_file_info_at(int rootfd, const char *date,
+                              storage_host_file_info_t *info) {
+    if (rootfd < 0 || !date || !info || !util_date_valid(date)) {
+        return STORAGE_ERR_INVALID;
+    }
+    memset(info, 0, sizeof(*info));
+    int hfd = open_storage_subdir_at(rootfd, "history");
+    if (hfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    char filename[64];
+    snprintf(filename, sizeof(filename), "host-%s.bin", date);
+    int fd = open_regular_at(hfd, filename, O_RDONLY);
+    int saved = errno;
+    close(hfd);
+    if (fd < 0) return saved == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    uint8_t hdr[STORAGE_HEADER_SIZE];
+    int have_header = 0;
+    if ((uint64_t)st.st_size >= STORAGE_HEADER_SIZE) {
+        ssize_t r = pread(fd, hdr, sizeof(hdr), 0);
+        if (r == (ssize_t)sizeof(hdr)) have_header = 1;
+    }
+    close(fd);
+    return host_info_from_stat(hdr, have_header, &st, info);
+}
+
+int storage_read_host_from_at(int rootfd, const char *date, uint64_t offset,
+                              int64_t start, int64_t end,
+                              storage_host_cb_t cb, void *user,
+                              storage_read_stats_t *stats,
+                              uint64_t *next_offset,
+                              storage_host_file_info_t *info_out,
+                              int *out_future) {
+    if (rootfd < 0 || !date || !util_date_valid(date) || start < 0 ||
+        end < 0 || start > end || offset < STORAGE_HEADER_SIZE ||
+        (offset - STORAGE_HEADER_SIZE) % STORAGE_HOST_RECORD_SIZE != 0) {
+        return STORAGE_ERR_INVALID;
+    }
+    if (out_future) *out_future = 0;
+    int hfd = open_storage_subdir_at(rootfd, "history");
+    if (hfd < 0) {
+        if (errno == ENOENT) {
+            if (info_out) memset(info_out, 0, sizeof(*info_out));
+            if (next_offset) *next_offset = offset;
+            if (stats) stats->files_missing++;
+            return STORAGE_OK;
+        }
+        return STORAGE_ERR_IO;
+    }
+    char filename[64];
+    snprintf(filename, sizeof(filename), "host-%s.bin", date);
+    int fd = open_regular_at(hfd, filename, O_RDONLY);
+    int saved = errno;
+    close(hfd);
+    if (fd < 0) {
+        if (saved == ENOENT) {
+            if (info_out) memset(info_out, 0, sizeof(*info_out));
+            if (next_offset) *next_offset = offset;
+            if (stats) stats->files_missing++;
+            return STORAGE_OK;
+        }
+        return STORAGE_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    uint8_t hdr[STORAGE_HEADER_SIZE];
+    int have_header = 0;
+    if ((uint64_t)st.st_size >= STORAGE_HEADER_SIZE) {
+        ssize_t r = pread(fd, hdr, sizeof(hdr), 0);
+        if (r == (ssize_t)sizeof(hdr)) have_header = 1;
+    }
+    storage_host_file_info_t info;
+    host_info_from_stat(hdr, have_header, &st, &info);
+    if (info_out) *info_out = info;
+    if (next_offset) *next_offset = offset;
+    if (info.corrupt) {
+        if (stats) stats->files_corrupt++;
+        close(fd);
+        return STORAGE_OK;
+    }
+    if (stats) stats->files_opened++;
+    if (offset > info.valid_end) {
+        close(fd);
+        return STORAGE_ERR_INVALID;
+    }
+    if (offset == info.valid_end) {
+        close(fd);
+        return STORAGE_OK;
+    }
+    uint64_t pos = offset;
+    uint8_t buf[64 * STORAGE_HOST_RECORD_SIZE];
+    while (pos < info.valid_end) {
+        size_t chunk = sizeof(buf);
+        uint64_t remain = info.valid_end - pos;
+        if ((uint64_t)chunk > remain) chunk = (size_t)remain;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        size_t got = 0;
+        while (got < chunk) {
+            size_t want = chunk - got;
+            if (want > sizeof(buf) - got) want = sizeof(buf) - got;
+            ssize_t r = pread(fd, buf + got, want,
+                              (off_t)(pos + got));
+            if (r > 0) {
+                got += (size_t)r;
+                continue;
+            }
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (got < (size_t)STORAGE_HOST_RECORD_SIZE) break;
+        size_t nrec = got / STORAGE_HOST_RECORD_SIZE;
+        for (size_t i = 0; i < nrec; i++) {
+            const uint8_t *raw = buf + i * STORAGE_HOST_RECORD_SIZE;
+            if (stats) stats->records_read++;
+            int64_t epoch = get_i64_le(raw);
+            pos += STORAGE_HOST_RECORD_SIZE;
+            if (next_offset) *next_offset = pos;
+            if (epoch < start || epoch > end) {
+                if (epoch > end && out_future) *out_future = 1;
+                continue;
+            }
+            if (stats) stats->records_in_range++;
+            storage_host_record_t rec;
+            if (storage_host_decode(raw, &rec) != STORAGE_OK) continue;
+            int crc = cb ? cb(&rec, user) : 0;
+            if (crc != 0) {
+                close(fd);
+                return crc;
+            }
+        }
+        if (got < chunk) break;
+    }
+    close(fd);
+    return STORAGE_OK;
+}
+
 int storage_read_disk_range_at(int rootfd, const char *device, int64_t start,
                                int64_t end, storage_disk_cb_t cb, void *user,
                                storage_read_stats_t *stats) {
@@ -2778,6 +2948,249 @@ int storage_meta_lookup_service(const char *storage_dir, const char *hash,
 int storage_meta_lookup_service_at(int rootfd, const char *hash,
                                    storage_service_meta_t *out) {
     return meta_lookup_service_root(rootfd, hash, out);
+}
+
+/* ---------------- export metadata index ---------------- */
+
+typedef struct {
+    char hash[STORAGE_HASH_HEX_SIZE];
+    char *a;
+    char *b;
+    char *c;
+    char *d;
+} meta_index_row_t;
+
+struct storage_meta_index {
+    storage_kind_t kind;
+    meta_index_row_t *rows;
+    size_t count;
+    size_t cap;
+    size_t *slots; /* row index + 1, 0 empty */
+    size_t slot_cap;
+};
+
+static int meta_index_rehash(storage_meta_index_t *idx, size_t ncap) {
+    size_t *slots = (size_t *)calloc(ncap, sizeof(*slots));
+    if (!slots) return -1;
+    for (size_t i = 0; i < idx->count; i++) {
+        size_t pos = (size_t)storage_hash_fnv1a64(idx->rows[i].hash) &
+                     (ncap - 1);
+        while (slots[pos]) pos = (pos + 1) & (ncap - 1);
+        slots[pos] = i + 1;
+    }
+    free(idx->slots);
+    idx->slots = slots;
+    idx->slot_cap = ncap;
+    return 0;
+}
+
+static int meta_index_add(storage_meta_index_t *idx, const char *hash,
+                          const char *a, const char *b, const char *c,
+                          const char *d) {
+    if (!idx || !hash || !a || !b) return -1;
+    if (!idx->slots) {
+        if (meta_index_rehash(idx, 64) != 0) return -1;
+    } else if ((idx->count + 1) * 10 >= idx->slot_cap * 7) {
+        if (meta_index_rehash(idx, idx->slot_cap * 2) != 0) return -1;
+    }
+    size_t pos = (size_t)storage_hash_fnv1a64(hash) & (idx->slot_cap - 1);
+    while (idx->slots[pos]) {
+        if (strcmp(idx->rows[idx->slots[pos] - 1].hash, hash) == 0) {
+            return 0; /* first valid row wins, like the lookup paths */
+        }
+        pos = (pos + 1) & (idx->slot_cap - 1);
+    }
+    if (idx->count == idx->cap) {
+        size_t ncap = idx->cap ? idx->cap * 2 : 16;
+        meta_index_row_t *rows = (meta_index_row_t *)realloc(
+            idx->rows, ncap * sizeof(*rows));
+        if (!rows) return -1;
+        idx->rows = rows;
+        idx->cap = ncap;
+    }
+    char *sa = strdup(a);
+    char *sb = strdup(b);
+    char *sc = c ? strdup(c) : NULL;
+    char *sd = d ? strdup(d) : NULL;
+    if (!sa || !sb || (c && !sc) || (d && !sd)) {
+        free(sa);
+        free(sb);
+        free(sc);
+        free(sd);
+        return -1;
+    }
+    meta_index_row_t *row = &idx->rows[idx->count];
+    memset(row, 0, sizeof(*row));
+    copy_field(row->hash, sizeof(row->hash), hash);
+    row->a = sa;
+    row->b = sb;
+    row->c = sc;
+    row->d = sd;
+    idx->count++;
+    idx->slots[pos] = idx->count;
+    return 0;
+}
+
+static const meta_index_row_t *meta_index_find(
+    const storage_meta_index_t *idx, const char *hash) {
+    if (!idx || !idx->slots || !hash) return NULL;
+    size_t pos = (size_t)storage_hash_fnv1a64(hash) & (idx->slot_cap - 1);
+    for (size_t n = 0; n < idx->slot_cap; n++) {
+        size_t v = idx->slots[pos];
+        if (!v) return NULL;
+        const meta_index_row_t *row = &idx->rows[v - 1];
+        if (strcmp(row->hash, hash) == 0) return row;
+        pos = (pos + 1) & (idx->slot_cap - 1);
+    }
+    return NULL;
+}
+
+static int meta_index_load_mounts(int meta_fd, storage_meta_index_t *idx) {
+    tsv_fields_t *rows = NULL;
+    size_t row_count = 0;
+    int rc = load_tsv_at(meta_fd, "mounts.tsv", &rows, &row_count);
+    if (rc != STORAGE_OK) return rc;
+    for (size_t i = 0; i < row_count; i++) {
+        storage_mount_meta_t m;
+        if (parse_mount_row(&rows[i], &m) != 0) continue;
+        if (meta_index_add(idx, m.hash, m.key, m.mount, m.device, m.fstype) !=
+            0) {
+            rc = STORAGE_ERR_NOMEM;
+            break;
+        }
+    }
+    free_tsv_rows(rows, row_count);
+    return rc;
+}
+
+static int meta_index_load_services(int meta_fd, storage_meta_index_t *idx) {
+    int fd = open_regular_at(meta_fd, "services.tsv", O_RDONLY);
+    if (fd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nread;
+    int rc = STORAGE_OK;
+    while ((nread = getline(&line, &cap, fp)) != -1) {
+        if ((size_t)nread > STORAGE_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue;
+        }
+        while (nread > 0 &&
+               (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
+            line[--nread] = '\0';
+        }
+        if (nread == 0) continue;
+        const char *tab1 = strchr(line, '\t');
+        if (!tab1) continue;
+        size_t hlen = (size_t)(tab1 - line);
+        if (hlen == 0 || hlen >= STORAGE_HASH_HEX_SIZE) continue;
+        char raw[STORAGE_HASH_HEX_SIZE];
+        memcpy(raw, line, hlen);
+        raw[hlen] = '\0';
+        char hnorm[STORAGE_HASH_HEX_SIZE];
+        if (normalize_hash_hex(raw, hnorm) != 0) continue;
+        storage_service_meta_t s;
+        if (parse_service_line(line, &s) != 0) continue;
+        if (meta_index_add(idx, hnorm, s.path, s.name, NULL, NULL) != 0) {
+            rc = STORAGE_ERR_NOMEM;
+            break;
+        }
+    }
+    free(line);
+    if (rc == STORAGE_OK && ferror(fp)) rc = STORAGE_ERR_IO;
+    fclose(fp);
+    return rc;
+}
+
+int storage_meta_index_load_at(int rootfd, storage_kind_t kind,
+                               storage_meta_index_t **out) {
+    if (!out || rootfd < 0 ||
+        (kind != STORAGE_KIND_MOUNT && kind != STORAGE_KIND_SERVICE)) {
+        return STORAGE_ERR_INVALID;
+    }
+    *out = NULL;
+    storage_meta_index_t *idx =
+        (storage_meta_index_t *)calloc(1, sizeof(*idx));
+    if (!idx) return STORAGE_ERR_NOMEM;
+    idx->kind = kind;
+    int meta_fd = open_storage_subdir_at(rootfd, "meta");
+    if (meta_fd < 0) {
+        if (errno == ENOENT) {
+            *out = idx;
+            return STORAGE_OK;
+        }
+        free(idx);
+        return STORAGE_ERR_IO;
+    }
+    int rc = kind == STORAGE_KIND_MOUNT ? meta_index_load_mounts(meta_fd, idx)
+                                        : meta_index_load_services(meta_fd, idx);
+    close(meta_fd);
+    if (rc != STORAGE_OK) {
+        storage_meta_index_free(idx);
+        return rc;
+    }
+    *out = idx;
+    return STORAGE_OK;
+}
+
+int storage_meta_index_lookup_mount(const storage_meta_index_t *idx,
+                                    const char *hash,
+                                    storage_mount_meta_t *out) {
+    if (!idx || idx->kind != STORAGE_KIND_MOUNT ||
+        !storage_is_hash_hex(hash)) {
+        return STORAGE_ERR_INVALID;
+    }
+    char norm[STORAGE_HASH_HEX_SIZE];
+    if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
+    const meta_index_row_t *row = meta_index_find(idx, norm);
+    if (!row) return 0;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        copy_field(out->hash, sizeof(out->hash), row->hash);
+        copy_field(out->key, sizeof(out->key), row->a);
+        copy_field(out->mount, sizeof(out->mount), row->b);
+        copy_field(out->device, sizeof(out->device), row->c);
+        copy_field(out->fstype, sizeof(out->fstype), row->d);
+    }
+    return 1;
+}
+
+int storage_meta_index_lookup_service(const storage_meta_index_t *idx,
+                                      const char *hash,
+                                      storage_service_meta_t *out) {
+    if (!idx || idx->kind != STORAGE_KIND_SERVICE ||
+        !storage_is_hash_hex(hash)) {
+        return STORAGE_ERR_INVALID;
+    }
+    char norm[STORAGE_HASH_HEX_SIZE];
+    if (normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
+    const meta_index_row_t *row = meta_index_find(idx, norm);
+    if (!row) return 0;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        copy_field(out->hash, sizeof(out->hash), row->hash);
+        copy_field(out->path, sizeof(out->path), row->a);
+        copy_field(out->name, sizeof(out->name), row->b);
+    }
+    return 1;
+}
+
+void storage_meta_index_free(storage_meta_index_t *idx) {
+    if (!idx) return;
+    for (size_t i = 0; i < idx->count; i++) {
+        free(idx->rows[i].a);
+        free(idx->rows[i].b);
+        free(idx->rows[i].c);
+        free(idx->rows[i].d);
+    }
+    free(idx->rows);
+    free(idx->slots);
+    free(idx);
 }
 
 /* ---------------- event log ---------------- */

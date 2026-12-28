@@ -6570,7 +6570,7 @@ static void test_cli_help_version(void) {
     CHECK(run_mtrtool_capture_helper(v_argv, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, buf, sizeof(buf)) > 0);
-    CHECK(strstr(buf, "mtrtool 0.5.5") != NULL);
+    CHECK(strstr(buf, "mtrtool 0.5.6") != NULL);
 
     const char *h_en[] = {MTRTOOL_TEST_BIN, "--help", "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(h_en, 5000, out, err, &code, &sig));
@@ -17547,7 +17547,7 @@ static void test_logo_and_ui_model(void) {
     /* Help/about shows only the version: no retired tagline or version slogan. */
     i18n_set_lang(I18N_LANG_EN);
     const char *about_en = i18n_get("help.about");
-    CHECK(strcmp(about_en, "mtrtool 0.5.5") == 0);
+    CHECK(strcmp(about_en, "mtrtool 0.5.6") == 0);
     CHECK(strstr(about_en, "v0.4b") == NULL);
     CHECK(strstr(about_en, "five-page") == NULL);
     CHECK(strstr(about_en, "TUI") == NULL);
@@ -17555,7 +17555,7 @@ static void test_logo_and_ui_model(void) {
     CHECK(strstr(about_en, "lightweight") == NULL);
     i18n_set_lang(I18N_LANG_ZH);
     const char *about_zh = i18n_get("help.about");
-    CHECK(strcmp(about_zh, "mtrtool 0.5.5") == 0);
+    CHECK(strcmp(about_zh, "mtrtool 0.5.6") == 0);
     CHECK(strstr(about_zh, "v0.4b") == NULL);
     CHECK(strstr(about_zh,
                  "\xE4\xBA\x94\xE9\xA1\xB5") == NULL); /* 五页 */
@@ -19049,13 +19049,13 @@ static void test_ui_pty(void) {
     const char *argv_a[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
     CHECK(pty_spawn(&t, argv_a, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
     {
         char splash[32768];
         pty_drain(&t, 100);
         pty_grid_text(&t, splash, sizeof(splash));
         CHECK(strstr(splash, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
-        CHECK(strstr(splash, "mtrtool 0.5.5") != NULL);
+        CHECK(strstr(splash, "mtrtool 0.5.6") != NULL);
         CHECK(strstr(splash, "Press any key to continue") == NULL);
         CHECK(strstr(splash, "entering dashboard") == NULL);
         CHECK(strstr(splash,
@@ -19075,7 +19075,7 @@ static void test_ui_pty(void) {
     {
         char screen[32768];
         pty_grid_text(&t, screen, sizeof(screen));
-        CHECK(strstr(screen, "mtrtool 0.5.5") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.6") != NULL);
         CHECK(strstr(screen, "1/5") != NULL);
         CHECK(strstr(screen, "System") != NULL);
         CHECK(strstr(screen, "Quit") != NULL);
@@ -19216,7 +19216,7 @@ static void test_ui_pty(void) {
         CHECK(strstr(screen, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
         CHECK(strstr(screen, "Pages:") != NULL);
         CHECK(strstr(screen, "any other key closes") != NULL);
-        CHECK(strstr(screen, "mtrtool 0.5.5") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.6") != NULL);
         CHECK(strstr(screen, "v0.4b") == NULL);
         CHECK(strstr(screen, "five-page") == NULL);
         CHECK(strstr(screen, "Lightweight host monitor") == NULL);
@@ -19335,12 +19335,12 @@ static void test_ui_pty(void) {
                                  "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_a1, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
         {
             char splash[32768];
             pty_drain(&t, 100);
             pty_grid_text(&t, splash, sizeof(splash));
-            CHECK(strstr(splash, "mtrtool 0.5.5") != NULL);
+            CHECK(strstr(splash, "mtrtool 0.5.6") != NULL);
             CHECK(strstr(splash, "Press any key to continue") == NULL);
             CHECK(strstr(splash, "entering dashboard") == NULL);
             CHECK(strstr(splash,
@@ -19380,7 +19380,7 @@ static void test_ui_pty(void) {
         const char *argv_s2[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s2, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         CHECK(pty_wait_text(&t, "Daemon not running or history stale", 2000));
@@ -19438,12 +19438,12 @@ static void test_ui_pty(void) {
     const char *argv_b[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_b, NULL};
     CHECK(pty_spawn(&t, argv_b, "xterm-256color", 30, 120) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
     {
         char splash[32768];
         pty_drain(&t, 100);
         pty_grid_text(&t, splash, sizeof(splash));
-        CHECK(strstr(splash, "mtrtool 0.5.5") != NULL);
+        CHECK(strstr(splash, "mtrtool 0.5.6") != NULL);
         CHECK(strstr(splash, "Press any key to continue") == NULL);
         CHECK(strstr(splash, "entering dashboard") == NULL);
         CHECK(strstr(splash,
@@ -19557,7 +19557,7 @@ static void test_ui_pty(void) {
     const char *argv_c[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_c, NULL};
     CHECK(pty_spawn(&t, argv_c, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 2500));
     CHECK(pty_wait_text(&t, "History shorter than 1h", 2000));
@@ -19718,7 +19718,7 @@ static void test_ui_pty(void) {
         const char *argv_d[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_d, NULL};
         CHECK(pty_spawn(&t, argv_d, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         /* Mount refresh period follows cfg.disk_usage_seconds (10s, not 5s). */
@@ -19756,7 +19756,7 @@ static void test_ui_pty(void) {
         const char *argv_s[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         int sigsent = si == 0 ? SIGINT : SIGTERM;
@@ -19794,7 +19794,7 @@ static void test_ui_pty(void) {
         const char *argv_e[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_e, "vt100", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 3000));
         CHECK(t.raw != NULL && strstr(t.raw, "\x1b[31m") == NULL);
@@ -21173,7 +21173,7 @@ static void test_production_hooks_ignored(void) {
     const char *prod_tui[] = {prodbin, "tui", "--config", tcfg, NULL};
     CHECK(pty_spawn(&t, prod_tui, "xterm-256color", 24, 100) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1500));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1500));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 3000));
     pty_send_str(&t, "5");
@@ -21254,7 +21254,7 @@ static void test_ui_hostile_names_pty(void) {
     const char *argv[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg, NULL};
     CHECK(pty_spawn(&t, argv, "xterm-256color", 24, 100) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.5", 1500));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.6", 1500));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 3000));
     pty_send_str(&t, "5");
@@ -23521,6 +23521,638 @@ static void test_service_meta_bounded_batch(void) {
     remove_tree(root);
 }
 
+/* ---------------- performance-path regression tests ---------------- */
+
+static void test_collectors_disk_topology_cache(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dev_vda[1300], part_vda1[1300], stacked_slave[1300];
+    char diskstats[1300];
+    snprintf(dev_vda, sizeof(dev_vda), "%s/sys/block/vda/device", root);
+    snprintf(part_vda1, sizeof(part_vda1), "%s/sys/block/vda1/partition",
+             root);
+    snprintf(stacked_slave, sizeof(stacked_slave),
+             "%s/sys/block/stacked/slaves/sda", root);
+    snprintf(diskstats, sizeof(diskstats), "%s/diskstats", root);
+    CHECK(write_nested_file(dev_vda, "dev\n") == 0);
+    CHECK(write_nested_file(part_vda1, "1\n") == 0);
+    CHECK(write_nested_file(stacked_slave, "x\n") == 0);
+
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 1;
+    cfg.services_seconds = 100000;
+    cfg.disk_usage_seconds = 100000;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.proc_diskstats, sizeof(paths.proc_diskstats), "%.500s",
+             diskstats);
+    char sysdir[1300];
+    snprintf(sysdir, sizeof(sysdir), "%s/sys/block", root);
+    snprintf(paths.sys_block_root, sizeof(paths.sys_block_root), "%.500s",
+             sysdir);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (!ctx) {
+        remove_tree(root);
+        return;
+    }
+    collectors_ctx_set_paths(ctx, &paths);
+    metrics_snapshot_t snap;
+    char err[128];
+    CHECK(write_text_file(
+              diskstats,
+              " 7 0 loop0 1 0 10 1 0 0 0 0 0 2 2 0\n"
+              "253 0 vda 100 0 2000 1000 50 0 1000 500 0 1200 2000 0\n"
+              "253 1 vda1 10 0 200 100 5 0 100 50 0 100 200 0\n"
+              "259 0 stacked 100 0 2000 1000 50 0 1000 500 0 1200 2000 0\n") ==
+          0);
+    CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 1);
+    CHECK(find_disk_io(&snap, "vda") != NULL);
+    CHECK(isnan(snap.disks[0].read_kbps));
+
+    /* Same device identity on the next sample reuses the topology verdict. */
+    CHECK(write_text_file(
+              diskstats,
+              "253 0 vda 110 0 4000 1500 60 0 2000 700 0 1800 2500 0\n"
+              "253 1 vda1 10 0 200 100 5 0 100 50 0 100 200 0\n"
+              "259 0 stacked 100 0 2000 1000 50 0 1000 500 0 1200 2000 0\n") ==
+          0);
+    CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 1);
+    CHECK(find_disk_io(&snap, "vda") != NULL);
+    CHECK(near(snap.disks[0].read_kbps, 1000.0));
+
+    /* Same name but a new major/minor identity resets the baseline. */
+    CHECK(write_text_file(
+              diskstats,
+              "254 0 vda 500 0 9000 3000 100 0 3000 1100 0 2000 3000 0\n") ==
+          0);
+    CHECK(test_collect_at(ctx, 102.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 1);
+    CHECK(isnan(snap.disks[0].read_kbps));
+
+    /* Same-name sysfs recreation (new inode) as a partition rejects it on
+       the very next sample despite the cache. */
+    char vda_dir[1300];
+    snprintf(vda_dir, sizeof(vda_dir), "%s/sys/block/vda", root);
+    remove_tree(vda_dir);
+    char part_path[1400];
+    snprintf(part_path, sizeof(part_path), "%s/sys/block/vda/partition", root);
+    CHECK(write_nested_file(part_path, "1\n") == 0);
+    CHECK(write_text_file(
+              diskstats,
+              "253 0 vda 600 0 9000 3000 100 0 3000 1100 0 2000 3000 0\n") ==
+          0);
+    CHECK(test_collect_at(ctx, 103.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 0);
+
+    /* Recreate the same name as a physical disk: accepted again, new
+       baseline (no pseudo rates across identities). */
+    remove_tree(vda_dir);
+    CHECK(write_nested_file(dev_vda, "dev\n") == 0);
+    char slaves_dir[1400];
+    snprintf(slaves_dir, sizeof(slaves_dir), "%s/sys/block/vda/slaves", root);
+    CHECK(mkdir_path_parts(slaves_dir) == 0);
+    CHECK(write_text_file(
+              diskstats,
+              "253 0 vda 100 0 2000 1000 50 0 1000 500 0 1200 2000 0\n") ==
+          0);
+    CHECK(test_collect_at(ctx, 104.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 1);
+    CHECK(isnan(snap.disks[0].read_kbps));
+
+    /* In-place topology change inside the existing sysfs directory: cache
+       hit within the revalidation TTL, then filtered after TTL expiry. */
+    char slave_path[1400];
+    snprintf(slave_path, sizeof(slave_path),
+             "%s/sys/block/vda/slaves/lower", root);
+    CHECK(write_nested_file(slave_path, "x\n") == 0);
+    CHECK(test_collect_at(ctx, 105.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 1);
+    CHECK(test_collect_at(ctx, 110.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 0);
+
+    /* Hotplug removal clears baselines; re-adding a disk starts fresh. */
+    CHECK(write_text_file(diskstats, "") == 0);
+    CHECK(test_collect_at(ctx, 111.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 0);
+    remove_tree(vda_dir);
+    CHECK(write_nested_file(dev_vda, "dev\n") == 0);
+    CHECK(write_text_file(
+              diskstats,
+              "253 0 vda 900 0 9000 4000 90 0 4000 900 0 2000 3000 0\n") ==
+          0);
+    CHECK(test_collect_at(ctx, 112.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.disk_io_count == 1);
+    CHECK(isnan(snap.disks[0].read_kbps));
+    collectors_ctx_destroy(ctx);
+    remove_tree(root);
+}
+
+typedef struct {
+    int count;
+} svc_count_ctx_t;
+
+static int svc_count_cb(const collectors_service_sample_t *sample,
+                        const char *path, void *user) {
+    (void)sample;
+    (void)path;
+    svc_count_ctx_t *c = (svc_count_ctx_t *)user;
+    c->count++;
+    return 0;
+}
+
+static void test_collectors_services_scratch_reuse(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char rel[256];
+    for (int i = 0; i < 180; i++) {
+        snprintf(rel, sizeof(rel), "system.slice/svc%03d.service", i);
+        write_cgroup_files(root, rel, "1\n", "1024\n",
+                           "usage_usec 100000\n",
+                           "8:0 rbytes=10 wbytes=20\n");
+    }
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.interval_seconds = 10;
+    cfg.services_seconds = 1;
+    cfg.disk_usage_seconds = 10;
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.cgroup_root, sizeof(paths.cgroup_root), "%.500s", root);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (!ctx) {
+        remove_tree(root);
+        return;
+    }
+    collectors_ctx_set_paths(ctx, &paths);
+    metrics_snapshot_t snap;
+    char err[128];
+    CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.service_count == 180);
+    svc_count_ctx_t sc = {0};
+    CHECK(collectors_ctx_for_each_service(ctx, svc_count_cb, &sc) ==
+          MTRTOOL_OK);
+    CHECK(sc.count == 180);
+    write_cgroup_files(root, "system.slice/svc179.service", NULL, NULL,
+                       "usage_usec 300000\n", NULL);
+    CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
+    const metrics_service_t *busy = find_service(&snap, "svc179.service");
+    CHECK(busy != NULL && near(busy->cpu_pct, 20.0));
+
+    /* High-water shrink: remove most cgroups and verify stale slots/paths and
+       top-K entries are gone; the reused scratch buffers stay valid. */
+    for (int i = 5; i < 180; i++) {
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/system.slice/svc%03d.service", root,
+                 i);
+        remove_tree(path);
+    }
+    CHECK(test_collect_at(ctx, 112.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.service_count == 5);
+    sc.count = 0;
+    CHECK(collectors_ctx_for_each_service(ctx, svc_count_cb, &sc) ==
+          MTRTOOL_OK);
+    CHECK(sc.count == 5);
+    CHECK(find_service(&snap, "svc179.service") == NULL);
+    CHECK(find_service(&snap, "svc000.service") != NULL);
+
+    /* Regrow with nested paths, including a path longer than 2047 bytes. */
+    for (int i = 0; i < 180; i++) {
+        snprintf(rel, sizeof(rel), "system.slice/g%02d/svc%03d.service",
+                 i % 9, i);
+        write_cgroup_files(root, rel, "1\n", "2048\n",
+                           "usage_usec 100000\n",
+                           "8:0 rbytes=10 wbytes=20\n");
+    }
+    char deep_rel[4096];
+    int pos = snprintf(deep_rel, sizeof(deep_rel), "system.slice");
+    for (int i = 0; i < 14 && pos > 0 &&
+                    (size_t)pos + 154 < sizeof(deep_rel);
+         i++) {
+        deep_rel[pos++] = '/';
+        for (int k = 0; k < 150; k++) deep_rel[pos++] = 'b';
+    }
+    snprintf(deep_rel + pos, sizeof(deep_rel) - (size_t)pos, "/deep2.service");
+    write_cgroup_files(root, deep_rel, "2\n", "4096\n",
+                       "usage_usec 100000\n",
+                       "8:0 rbytes=100 wbytes=200\n");
+    CHECK(test_collect_at(ctx, 122.0, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.service_count == 186);
+    sc.count = 0;
+    CHECK(collectors_ctx_for_each_service(ctx, svc_count_cb, &sc) ==
+          MTRTOOL_OK);
+    CHECK(sc.count == 186);
+    const metrics_service_t *deep = find_service(&snap, "deep2.service");
+    CHECK(deep != NULL);
+    if (deep) {
+        char fullpath[4096];
+        CHECK(collectors_ctx_service_path(ctx, deep->path_hash, fullpath,
+                                          sizeof(fullpath)) == 0);
+        CHECK(strcmp(fullpath, deep_rel) == 0);
+    }
+    collectors_ctx_destroy(ctx);
+    remove_tree(root);
+}
+
+static void test_storage_meta_index_behavior(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dir[1024], err[256], path[1300];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    CHECK(storage_ensure_dirs(dir, err, sizeof(err)) == STORAGE_OK);
+    const char *h1 = "0123456789abcdef";
+    const char *h2 = "fedcba9876543210";
+    const char *h3 = "0011223344556677";
+    const char *h4 = "8899aabbccddeeff";
+    snprintf(path, sizeof(path), "%s/meta/mounts.tsv", dir);
+    CHECK(write_text_file(
+              path,
+              "bad\trow\n"
+              "0123456789ABCDEF\t/mnt/a\tLabelA\t/dev/a\text4\n"
+              "0123456789abcdef\t/mnt/dup\tLabelDup\t/dev/dup\txfs\n"
+              "fedcba9876543210\t/mnt/b\tLabelB\t/dev/b\tbtrfs\n") == 0);
+    snprintf(path, sizeof(path), "%s/meta/services.tsv", dir);
+    CHECK(write_text_file(
+              path,
+              "malformed\n"
+              "0011223344556677\tsystem.slice/first.service\tfirst.service\n"
+              "0011223344556677\tsystem.slice/dup.service\tdup.service\n"
+              "8899aabbccddeeff\tsystem.slice/second.service\tsecond.service\n") ==
+          0);
+    int rootfd = storage_open_root(dir);
+    CHECK(rootfd >= 0);
+    if (rootfd >= 0) {
+        storage_meta_index_t *idx = NULL;
+        CHECK(storage_meta_index_load_at(rootfd, STORAGE_KIND_MOUNT, &idx) ==
+              STORAGE_OK);
+        CHECK(idx != NULL);
+        if (idx) {
+            storage_mount_meta_t m;
+            memset(&m, 0, sizeof(m));
+            CHECK(storage_meta_index_lookup_mount(idx, h1, &m) == 1);
+            CHECK(strcmp(m.key, "/mnt/a") == 0);
+            CHECK(strcmp(m.mount, "LabelA") == 0);
+            CHECK(strcmp(m.device, "/dev/a") == 0);
+            CHECK(strcmp(m.fstype, "ext4") == 0);
+            CHECK(storage_meta_index_lookup_mount(idx, h2, &m) == 1);
+            CHECK(strcmp(m.key, "/mnt/b") == 0);
+            CHECK(storage_meta_index_lookup_mount(idx, h3, &m) == 0);
+            CHECK(storage_meta_index_lookup_mount(idx, "nothex", &m) ==
+                  STORAGE_ERR_INVALID);
+            storage_service_meta_t sm;
+            memset(&sm, 0, sizeof(sm));
+            CHECK(storage_meta_index_lookup_service(idx, h3, &sm) ==
+                  STORAGE_ERR_INVALID);
+            storage_meta_index_free(idx);
+            idx = NULL;
+        }
+        CHECK(storage_meta_index_load_at(rootfd, STORAGE_KIND_SERVICE,
+                                         &idx) == STORAGE_OK);
+        CHECK(idx != NULL);
+        if (idx) {
+            storage_service_meta_t sm;
+            memset(&sm, 0, sizeof(sm));
+            CHECK(storage_meta_index_lookup_service(idx, h3, &sm) == 1);
+            CHECK(strcmp(sm.path, "system.slice/first.service") == 0);
+            CHECK(strcmp(sm.name, "first.service") == 0);
+            CHECK(storage_meta_index_lookup_service(idx, h4, &sm) == 1);
+            CHECK(strcmp(sm.name, "second.service") == 0);
+            CHECK(storage_meta_index_lookup_service(idx, h1, &sm) == 0);
+            storage_mount_meta_t mm;
+            CHECK(storage_meta_index_lookup_mount(idx, h1, &mm) ==
+                  STORAGE_ERR_INVALID);
+            storage_meta_index_free(idx);
+            idx = NULL;
+        }
+        close(rootfd);
+    }
+    /* Empty meta directory yields an empty index, not an error. */
+    char dir2[1024];
+    snprintf(dir2, sizeof(dir2), "%s/storage_empty", root);
+    CHECK(storage_ensure_dirs(dir2, err, sizeof(err)) == STORAGE_OK);
+    snprintf(path, sizeof(path), "%s/meta/mounts.tsv", dir2);
+    CHECK(unlink(path) == 0 || errno == ENOENT);
+    int rootfd2 = storage_open_root(dir2);
+    CHECK(rootfd2 >= 0);
+    if (rootfd2 >= 0) {
+        storage_meta_index_t *idx = NULL;
+        CHECK(storage_meta_index_load_at(rootfd2, STORAGE_KIND_MOUNT, &idx) ==
+              STORAGE_OK);
+        CHECK(idx != NULL);
+        if (idx) {
+            storage_mount_meta_t m;
+            CHECK(storage_meta_index_lookup_mount(idx, h1, &m) == 0);
+            storage_meta_index_free(idx);
+        }
+        close(rootfd2);
+    }
+    remove_tree(root);
+}
+
+static int cache_stat_close(double a, double b) {
+    if (isnan(a) && isnan(b)) return 1;
+    if (!isfinite(a) || !isfinite(b)) return 0;
+    return fabs(a - b) <= 1e-7 + 1e-9 * fabs(a);
+}
+
+static void check_host_matches_ref(const ui_history_t *h,
+                                   const char *storage_dir, int64_t start,
+                                   int64_t end, int bucket_seconds) {
+    history_host_bucket_t *ref = NULL;
+    size_t refn = 0;
+    storage_read_stats_t stats;
+    storage_read_stats_reset(&stats);
+    CHECK(history_aggregate_host(storage_dir, start, end, bucket_seconds,
+                                 &ref, &refn, &stats) == STORAGE_OK);
+    CHECK(ref != NULL);
+    CHECK(h->host != NULL && h->host_count == refn);
+    if (!ref || !h->host || h->host_count != refn) {
+        free(ref);
+        return;
+    }
+    size_t ref_records = 0;
+    for (size_t i = 0; i < refn; i++) {
+        ref_records += ref[i].record_count;
+        CHECK(h->host[i].bucket_start == ref[i].bucket_start);
+        CHECK(h->host[i].record_count == ref[i].record_count);
+        for (int m = 0; m < HISTORY_HOST_METRIC_COUNT; m++) {
+            const history_stat_t *a = &h->host[i].stats[m];
+            const history_stat_t *b = &ref[i].stats[m];
+            CHECK(a->count == b->count);
+            CHECK(cache_stat_close(a->avg, b->avg));
+            CHECK(cache_stat_close(a->min, b->min));
+            CHECK(cache_stat_close(a->max, b->max));
+        }
+    }
+    CHECK(ui_history_host_records(h) == ref_records);
+    free(ref);
+}
+
+static void append_host_cpu(const char *dir, int64_t epoch, double cpu) {
+    storage_host_record_t r =
+        host_rec_default(epoch, cpu, 2000.0, cpu / 100.0);
+    CHECK(storage_append_host(dir, &r) == STORAGE_OK);
+}
+
+static void test_ui_history_cache_refresh(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dir[1024], err[256];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    CHECK(storage_ensure_dirs(dir, err, sizeof(err)) == STORAGE_OK);
+    config_t cfg;
+    config_set_defaults(&cfg);
+    cfg.storage_enabled = 1;
+    snprintf(cfg.storage_dir, sizeof(cfg.storage_dir), "%.500s", dir);
+    int64_t t0 = ((local_epoch(2026, 12, 22, 12, 0, 0) + 9) / 10) * 10;
+    int64_t end0 = t0 + 3602;
+    append_host_cpu(dir, t0 - 5, 1.0);
+    append_host_cpu(dir, t0 + 5, 5.0);
+    append_host_cpu(dir, t0 + 100, 10.0);
+    append_host_cpu(dir, t0 + 3592, 20.0);
+    append_host_cpu(dir, t0 + 3601, 30.0);
+    ui_history_t h;
+    ui_history_init(&h);
+    CHECK(ui_history_load(&h, &cfg, 0, end0) == 0);
+    check_host_matches_ref(&h, dir, end0 - 3600, end0, 10);
+    const history_host_bucket_t *b = find_host_bucket(&h, t0);
+    CHECK(b != NULL && b->record_count == 1);
+    const history_host_bucket_t *b_mid = find_host_bucket(&h, t0 + 100);
+    CHECK(b_mid != NULL && b_mid->record_count == 1);
+    CHECK(b_mid != NULL &&
+          near(b_mid->stats[HISTORY_HOST_CPU_PCT].avg, 10.0));
+    history_host_bucket_t *host_ptr = h.host;
+    /* Identical window + unchanged files: served from cache without
+       reallocating the bucket array. */
+    CHECK(ui_history_load(&h, &cfg, 0, end0) == 0);
+    CHECK(h.host == host_ptr);
+    check_host_matches_ref(&h, dir, end0 - 3600, end0, 10);
+
+    /* Window slides within the same bucket layout, appends a new record and
+       trims the oldest record from the first bucket. */
+    append_host_cpu(dir, t0 + 3607, 40.0);
+    int64_t end1 = end0 + 5;
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    check_host_matches_ref(&h, dir, end1 - 3600, end1, 10);
+    b = find_host_bucket(&h, t0);
+    CHECK(b != NULL && b->record_count == 0);
+    b = find_host_bucket(&h, t0 + 100);
+    CHECK(b != NULL && b->record_count == 1);
+    CHECK(b != NULL && near(b->stats[HISTORY_HOST_CPU_PCT].avg, 10.0));
+    b = find_host_bucket(&h, t0 + 3600);
+    CHECK(b != NULL && b->record_count == 2);
+
+    /* Trailing partial bytes (tail repair case): ignored until the append
+       repairs the tail and writes a complete record. */
+    char date[9], histpath[1400];
+    util_format_local_date(end1, date);
+    snprintf(histpath, sizeof(histpath), "%s/history/host-%s.bin", dir, date);
+    int fd = open(histpath, O_WRONLY | O_APPEND);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(write(fd, "PARTIAL", 7) == 7);
+        close(fd);
+    }
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    check_host_matches_ref(&h, dir, end1 - 3600, end1, 10);
+    append_host_cpu(dir, t0 + 3605, 35.0);
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    check_host_matches_ref(&h, dir, end1 - 3600, end1, 10);
+    b = find_host_bucket(&h, t0 + 3600);
+    CHECK(b != NULL && b->record_count == 3);
+
+    /* Inode replacement of the date file invalidates the cache and reloads
+       the new file contents. */
+    CHECK(unlink(histpath) == 0);
+    append_host_cpu(dir, t0 + 100, 77.0);
+    append_host_cpu(dir, t0 + 3601, 31.0);
+    append_host_cpu(dir, t0 + 3605, 36.0);
+    append_host_cpu(dir, t0 + 3607, 41.0);
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    check_host_matches_ref(&h, dir, end1 - 3600, end1, 10);
+    b = find_host_bucket(&h, t0 + 100);
+    CHECK(b != NULL && near(b->stats[HISTORY_HOST_CPU_PCT].avg, 77.0));
+
+    /* Root directory replacement invalidates the cache (new dev/ino). */
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    char olddir[1200];
+    snprintf(olddir, sizeof(olddir), "%s/storage-old", root);
+    CHECK(rename(dir, olddir) == 0);
+    CHECK(storage_ensure_dirs(dir, err, sizeof(err)) == STORAGE_OK);
+    append_host_cpu(dir, t0 + 100, 88.0);
+    append_host_cpu(dir, t0 + 3601, 32.0);
+    append_host_cpu(dir, t0 + 3605, 37.0);
+    append_host_cpu(dir, t0 + 3607, 42.0);
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    check_host_matches_ref(&h, dir, end1 - 3600, end1, 10);
+    b = find_host_bucket(&h, t0 + 100);
+    CHECK(b != NULL && near(b->stats[HISTORY_HOST_CPU_PCT].avg, 88.0));
+
+    /* Clock rollback (smaller end) forces a full reload with the earlier
+       window. */
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    CHECK(ui_history_load(&h, &cfg, 0, end1 - 20) == 0);
+    check_host_matches_ref(&h, dir, end1 - 20 - 3600, end1 - 20, 10);
+
+    /* Future record already stored: skipped while end excludes it, then a
+       full reload picks it up once end reaches it (same bucket layout). */
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    append_host_cpu(dir, end1 + 1, 45.0);
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    check_host_matches_ref(&h, dir, end1 - 3600, end1, 10);
+    CHECK(find_host_bucket(&h, t0 + 3600) != NULL);
+    CHECK(ui_history_load(&h, &cfg, 0, end1 + 1) == 0);
+    check_host_matches_ref(&h, dir, end1 + 1 - 3600, end1 + 1, 10);
+    b = find_host_bucket(&h, t0 + 3600);
+    CHECK(b != NULL);
+
+    /* Single-disk history still loads and updates independently of the host
+       cache; a host load clears it as before. */
+    storage_disk_record_t dr;
+    memset(&dr, 0, sizeof(dr));
+    dr.epoch = end1;
+    dr.read_kbps = 123.0;
+    dr.write_kbps = 11.0;
+    dr.await_ms = 2.0;
+    dr.svctm_ms = 1.0;
+    dr.busy_pct = 20.0;
+    CHECK(storage_append_disk(dir, "vda", &dr) == STORAGE_OK);
+    CHECK(ui_history_load_disk(&h, &cfg, "vda") == 0);
+    CHECK(h.disk.count == h.host_count);
+    CHECK(strcmp(h.disk.name, "vda") == 0);
+    int found_disk = 0;
+    for (size_t i = 0; i < h.disk.count; i++) {
+        if (h.disk.buckets[i].record_count > 0) {
+            found_disk = 1;
+            CHECK(near(h.disk.buckets[i].stats[HISTORY_DISK_READ_KBPS].avg,
+                       123.0));
+        }
+    }
+    CHECK(found_disk == 1);
+    CHECK(ui_history_load(&h, &cfg, 0, end1) == 0);
+    CHECK(h.disk.count == 0 && h.disk.buckets == NULL);
+    ui_history_free(&h);
+
+    /* Cross-day rolling: date-file list changes and reloads both days. */
+    char dir2[1024];
+    snprintf(dir2, sizeof(dir2), "%s/storage_night", root);
+    CHECK(storage_ensure_dirs(dir2, err, sizeof(err)) == STORAGE_OK);
+    config_t cfg2 = cfg;
+    snprintf(cfg2.storage_dir, sizeof(cfg2.storage_dir), "%.500s", dir2);
+    int64_t mid = local_epoch(2026, 12, 23, 0, 0, 0);
+    append_host_cpu(dir2, mid - 20, 11.0);
+    append_host_cpu(dir2, mid + 5, 22.0);
+    ui_history_init(&h);
+    CHECK(ui_history_load(&h, &cfg2, 0, mid - 10) == 0);
+    check_host_matches_ref(&h, dir2, mid - 10 - 3600, mid - 10, 10);
+    b = find_host_bucket(&h, mid - 20 - ((mid - 20) % 10));
+    CHECK(b != NULL);
+    CHECK(ui_history_load(&h, &cfg2, 0, mid + 8) == 0);
+    check_host_matches_ref(&h, dir2, mid + 8 - 3600, mid + 8, 10);
+    b = find_host_bucket(&h, mid);
+    CHECK(b != NULL && b->record_count >= 1);
+    ui_history_free(&h);
+    remove_tree(root);
+}
+
+static void test_collectors_gpu_publish_change(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dev_dir[1024], drm_dir[1024], devnode[1024], script[1024];
+    snprintf(dev_dir, sizeof(dev_dir), "%.900s/dev", root);
+    snprintf(drm_dir, sizeof(drm_dir), "%.900s/drm", root);
+    snprintf(devnode, sizeof(devnode), "%.900s/dev/nvidia0", root);
+    snprintf(script, sizeof(script), "%.900s/smi.sh", root);
+    CHECK(write_nested_file(devnode, "1\n") == 0);
+    CHECK(mkdir(drm_dir, 0755) == 0 || errno == EEXIST);
+    write_exec_script(script,
+                      "#!/bin/sh\nprintf '42, 1024, 4096, 55\\n'\n");
+    config_t cfg;
+    config_set_defaults(&cfg);
+    collectors_paths_t paths;
+    set_missing_paths(&paths);
+    snprintf(paths.dev_root, sizeof(paths.dev_root), "%.500s", dev_dir);
+    snprintf(paths.sys_drm_root, sizeof(paths.sys_drm_root), "%.500s",
+             drm_dir);
+    snprintf(paths.nvidia_smi_path, sizeof(paths.nvidia_smi_path), "%.500s",
+             script);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        metrics_snapshot_t snap;
+        char err[128];
+        double base = collectors_monotonic_now();
+        CHECK(pump_gpu_until_update(ctx, base, &snap, err, sizeof(err), 1.0,
+                                    NULL) == 1);
+        CHECK(near(snap.gpu_util_pct, 42.0));
+        double first_ts = snap.gpu_timestamp;
+        CHECK(first_ts > 0.0);
+        /* Wait for async query cleanup, then start a second query at the
+           next 2 s GPU deadline with the same output. */
+        for (int i = 0; i < 50 && collectors_ctx_has_async_work(ctx); i++) {
+            usleep(5000);
+            CHECK(test_collect_at(ctx, base + 0.001 * i, &snap, err,
+                                  sizeof(err)) == 0);
+        }
+        CHECK(test_collect_at(ctx, base + 102.0, &snap, err, sizeof(err)) == 0);
+        int completed = 0;
+        for (int i = 0; i < 100; i++) {
+            usleep(5000);
+            CHECK(test_collect_at(ctx, base + 102.0 + 0.001 * i, &snap, err,
+                                  sizeof(err)) == 0);
+            if (!collectors_ctx_has_async_work(ctx)) {
+                completed = 1;
+                break;
+            }
+        }
+        CHECK(completed == 1);
+        /* One more collect consumes any pending result if it arrived on the
+           last poll call. */
+        CHECK(test_collect_at(ctx, base + 102.5, &snap, err, sizeof(err)) ==
+              0);
+        CHECK(near(snap.gpu_util_pct, 42.0));
+        CHECK((snap.updated & METRICS_UPDATE_GPU) == 0);
+        CHECK(near(snap.gpu_timestamp, first_ts));
+
+        /* A value change publishes again at the next GPU deadline. */
+        write_exec_script(script,
+                          "#!/bin/sh\nprintf '84, 2048, 4096, 60\\n'\n");
+        CHECK(test_collect_at(ctx, base + 104.0, &snap, err, sizeof(err)) ==
+              0);
+        int got_new = 0;
+        for (int i = 0; i < 100; i++) {
+            usleep(5000);
+            CHECK(test_collect_at(ctx, base + 104.0 + 0.01 * i, &snap, err,
+                                  sizeof(err)) == 0);
+            if ((snap.updated & METRICS_UPDATE_GPU) != 0) {
+                got_new = 1;
+                break;
+            }
+        }
+        CHECK(got_new == 1);
+        CHECK(near(snap.gpu_util_pct, 84.0));
+        CHECK(near(snap.gpu_mem_used_mb, 2048.0));
+        CHECK(near(snap.gpu_temp_c, 60.0));
+        collectors_ctx_destroy(ctx);
+    }
+    remove_tree(root);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--mount-probe-helper") == 0) {
         return collectors_mount_probe_helper_main(argc, argv);
@@ -23586,11 +24218,15 @@ int main(int argc, char **argv) {
              test_collectors_services_many_refresh);
     run_test("collectors_services_io_stat_large",
              test_collectors_services_io_stat_large);
+    run_test("collectors_services_scratch_reuse",
+             test_collectors_services_scratch_reuse);
     run_test("collectors_gpu_absent", test_collectors_gpu_absent);
     run_test("collectors_malformed", test_collectors_malformed);
     run_test("collectors_network_many", test_collectors_network_many);
     run_test("collectors_disk_multi", test_collectors_disk_multi);
     run_test("collectors_disk_many", test_collectors_disk_many);
+    run_test("collectors_disk_topology_cache",
+             test_collectors_disk_topology_cache);
     run_test("collectors_disk_usage_long_and_dedup",
              test_collectors_disk_usage_long_and_dedup);
     run_test("collectors_schedule", test_collectors_schedule);
@@ -23599,6 +24235,8 @@ int main(int argc, char **argv) {
     run_test("collectors_gpu_pause_timestamp",
              test_collectors_gpu_pause_timestamp);
     run_test("collectors_gpu_flood", test_collectors_gpu_flood);
+    run_test("collectors_gpu_publish_change",
+             test_collectors_gpu_publish_change);
     run_test("collectors_sample_wall_epoch",
              test_collectors_sample_wall_epoch);
     run_test("metrics_store_window_reset", test_metrics_store_window_reset);
@@ -23635,6 +24273,8 @@ int main(int argc, char **argv) {
     run_test("watch_integration", test_watch_integration);
     run_test("storage_codec", test_storage_codec);
     run_test("storage_files", test_storage_files);
+    run_test("storage_meta_index_behavior",
+             test_storage_meta_index_behavior);
     run_test("storage_cleanup", test_storage_cleanup);
     run_test("storage_symlink_safety", test_storage_symlink_safety);
     run_test("history_aggregation", test_history_aggregation);
@@ -23649,6 +24289,7 @@ int main(int argc, char **argv) {
     run_test("collectors_service_pid_and_refresh",
              test_collectors_service_pid_and_refresh);
     run_test("ui_history_data", test_ui_history_data);
+    run_test("ui_history_cache_refresh", test_ui_history_cache_refresh);
     run_test("ui_pty", test_ui_pty);
     run_test("util_sanitize_display", test_util_sanitize_display);
     run_test("input_limits_and_config", test_input_limits_and_config);

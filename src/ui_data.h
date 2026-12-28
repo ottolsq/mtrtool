@@ -52,6 +52,7 @@ typedef struct {
     size_t host_count;
     size_t host_records;
     ui_hist_disk_t disk; /* single selected disk; disk.count == 0 if none */
+    void *host_cache;    /* private incremental host aggregation cache */
 } ui_history_t;
 
 void ui_history_init(ui_history_t *h);
