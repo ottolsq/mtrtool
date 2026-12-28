@@ -21344,6 +21344,90 @@ static int r11_prepare_storage(const char *root, const char *name,
     return 0;
 }
 
+static int test_path_component_count(const char *path) {
+    int count = 0;
+    const char *p = path;
+    while (p && *p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        count++;
+        while (*p && *p != '/') p++;
+    }
+    return count;
+}
+
+/* Reproduces the report-child fd 0 bug deterministically on every host:
+ * prep children close stdio fds 0/1/2; when the storage path has an odd
+ * number of components, storage_open_root() returns fd 1 and the report
+ * record directory becomes fd 0. report_record_read_at() must accept fd 0
+ * (it previously rejected it as invalid and reported the state corrupt). */
+static void test_report_child_fd0_record_read(void) {
+    saved_env_t saved[FAKE_ENV_COUNT];
+    save_fake_env_all(saved);
+    unsetenv("MTRTOOL_FEISHU_WEBHOOK");
+    unsetenv("MTRTOOL_FEISHU_SECRET");
+    unsetenv("MTRTOOL_STORAGE_DIR");
+    unsetenv("MTRTOOL_TEST_NOW_EPOCH");
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) {
+        write_fake_env_restore_all(saved);
+        return;
+    }
+    const int64_t now = local_epoch(2026, 12, 22, 10, 5, 0);
+    char dir[1024], absd[400], cfgp[1200], rcp[1400];
+    for (int pad = 0; pad < 2; pad++) {
+        if (pad == 0) {
+            snprintf(dir, sizeof(dir), "%s/storage", root);
+        } else {
+            snprintf(dir, sizeof(dir), "%s/pad/storage", root);
+        }
+        abs_from_cwd(dir, absd, sizeof(absd));
+        if ((test_path_component_count(absd) % 2) == 1) break;
+    }
+    CHECK((test_path_component_count(absd) % 2) == 1);
+    char cerr[256];
+    CHECK(storage_ensure_dirs(absd, cerr, sizeof(cerr)) == STORAGE_OK);
+    seed_host_day(absd, now, 300);
+    snprintf(cfgp, sizeof(cfgp), "%s/fd0.ini", root);
+    CHECK(write_role_config(cfgp, "en", absd, 1, 300, "10:00", 1, 0,
+                            k_r11_webhook, k_r11_secret, 0, 0.1, 99.0, 1,
+                            60) == 0);
+    config_t cfg;
+    char cferr[512];
+    CHECK(config_load(cfgp, &cfg, cferr, sizeof(cferr)) == 0);
+    char rsdir[1300];
+    fmt_path_buf(rsdir, sizeof(rsdir), "%s/report-state", absd);
+    CHECK(mkdir(rsdir, 0700) == 0);
+    fmt_path_buf(rcp, sizeof(rcp), "%s/report-state/2026-12-22", absd);
+    char rec[1024];
+    r11_encode_record(rec, sizeof(rec), "2026-12-22", "unknown", 1, now - 10,
+                      now - 10, 5, 0, 0, 0);
+    CHECK(write_text_file(rcp, rec) == 0);
+    char script[1200], log[1200];
+    snprintf(script, sizeof(script), "%s/fake_curl.sh", root);
+    snprintf(log, sizeof(log), "%s/curl.log", root);
+    write_fake_curl_script(script);
+    configure_fake_curl_env(script, log);
+    setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+    CHECK(write_text_file(log, "") == 0);
+    report_async_t ctx;
+    report_async_init(&ctx);
+    report_attempt_result_t res;
+    CHECK(report_async_begin(&cfg, I18N_LANG_EN, now, 10, 0, 300, 3, 0,
+                             &ctx, &res) == STORAGE_OK);
+    CHECK(async_poll_until_done(&cfg, I18N_LANG_EN, now, &ctx, &res, 5000));
+    CHECK(res.state_corrupt == 0);
+    CHECK(res.pending_unconfirmed == 1 && res.sent == 0);
+    CHECK(strcmp(ctx.pending_block_date, "2026-12-22") == 0);
+    CHECK(file_size_test(log) == 0);
+    report_async_cancel(&cfg, I18N_LANG_EN, &ctx);
+    config_free(&cfg);
+    write_fake_env_restore_all(saved);
+    remove_tree(root);
+}
+
 static void test_report_round11_failure_classification(void) {
     saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
@@ -23593,6 +23677,8 @@ int main(int argc, char **argv) {
              test_report_round11_fsync_canonical_and_finalize);
     run_test("report_round11_timestamps_and_shutdown_budget",
              test_report_round11_timestamps_and_shutdown_budget);
+    run_test("report_child_fd0_record_read",
+             test_report_child_fd0_record_read);
     run_test("export_root_identity_race", test_export_root_identity_race);
     run_test("event_json_validation", test_event_json_validation);
     run_test("sampling_gap_no_new_sample", test_sampling_gap_no_new_sample);
