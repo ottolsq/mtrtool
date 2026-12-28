@@ -1,11 +1,11 @@
 # mtrtool 已知问题与技术债
 
 - 记录日期：2026-12-28
-- 适用版本：0.5.5（第四批修复分支，基于 `main` `9ab5f5154de1d105ca120d6a31b3e4dc46425c61`，0.5.4 PR #12 已合并）
+- 适用版本：0.5.6（第五批性能优化与文档真实验证分支，基于 `main` `92168dc4d2dace5d64b5446d26f86d50f4738862`，0.5.5 PR #13 已合并）
 - 来源：v0.4a 审查遗留取自 `/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`
-  （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-27 对当前维护者主机的核对；其余缺口来自代码/文档盘点与路线图取舍。
-- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
-- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.5。
+  （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-28 对当前维护者主机的只读核对（含 12-27 真实告警投递与 12-28 日报失败重试成功）；其余缺口来自代码/文档盘点与路线图取舍。
+- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项 / 0.5.6 性能优化与文档验证项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，0.5.6 第五批见第 10 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
+- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；0.5.6 第五批实施安全性能优化（磁盘拓扑缓存、cgroup 缓冲复用、TUI 无变化不复制/不重绘、异步结果按变化发布、7d 历史增量缓存、导出元数据索引），并按 2026-12-28 真实验证事实更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.6。
 - 安全说明：文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
 ## 总览
@@ -13,8 +13,8 @@
 | 分类 | 条目概况 | 性质 | 建议优先级 |
 |---|---|---|---|
 | 1. v0.4a 审查遗留 | 0.5.4 修复 4 个 P1、10 个 report/测试相关 P2 与 5 个 P3；0.5.5 修复剩余 4 个旧 P2（#3/#4/#7/#8；任务条目 #3/#4/#6/#7），16 个旧 P2 全部处理完 | 已确认代码缺陷（v0.4a merge 时接受为已知限制） | 已清零：无未决 P1/P2/P3 |
-| 2. 部署与运行观察 | 6 项（2026-12-27 核对） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
-| 3. 真实环境未验证项 | 已验证 2 类；仍未验证 5 类 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
+| 2. 部署与运行观察 | 7 项（2026-12-28 核对；新增真实告警投递） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
+| 3. 真实环境未验证项 | 已验证 3 类（服务/日报/真实告警）；仍未验证多项 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
 | 4. 功能与架构缺口 | OOM 快照、事件 TUI、GPU 历史等 | backlog/有意取舍，非缺陷 | 低到中：按路线图 |
 | 5. 工程质量与流程债 | 0.5.5 已补最小 CI、`make check-docs` README 预算/链接护栏；CI 已在 GitHub Actions 远端通过；大文件拆分仍是后续工程任务 | 工程流程债 | 低到中：按需拆分 |
 
@@ -126,22 +126,24 @@
 3. **（原 P3 #3，0.5.4 已修复）`tests/test_unit.c:15854-15856`** — missing-event 测试若事件日志未创建，循环等待以秒计差点 33 分钟；
    应限制为 2 秒。
 
-## 2. 部署与运行观察（2026-12-27 核对，非代码缺陷）
+## 2. 部署与运行观察（2026-12-28 核对，非代码缺陷）
 
-来源：2026-12-27 对维护者主机部署、systemd 日志与 `/var/lib/mtrtool` 的只读核对；状态均为运行观察/运维建议，不是新代码缺陷。
+来源：2026-12-27 与 2026-12-28 对维护者主机部署、systemd 日志、`/var/lib/mtrtool` 与报告归档的只读核对；
+状态均为运行观察/运维建议，不是新代码缺陷。
 
 1. **运行版本落后于仓库：已安装二进制与 systemd daemon 仍为 0.4.0。**
    - 现状：`/usr/local/bin/mtrtool --version` 为 0.4.0（安装时间 2026-12-23 13:39），systemd daemon 自 2026-12-23 13:42 起运行；
-     本地/远端仓库 `main` 已到 0.5.4（PR #12 已合并），当前第四批修复分支为 0.5.5。
+     2026-12-28 核对时已安装二进制与运行服务仍未更新；仓库 `main` 已到 0.5.5（PR #13 已合并），当前第五批分支为 0.5.6。
    - 建议：需要时由维护者手动安装并重启（本次文档任务不执行）：
      ```sh
      make
      sudo install -m 0755 mtrtool /usr/local/bin/mtrtool
      sudo systemctl restart mtrtool.service
-     /usr/local/bin/mtrtool --version   # 合并 0.5.5 后期望 0.5.5
+     /usr/local/bin/mtrtool --version   # 合并 0.5.6 后期望 0.5.6
      ```
 2. **`systemd/mtrtool.service` 的 `KillMode=process`（对应第 1.5 节第 10 条；0.5.3 已修改 unit，待重装验证）。**
-   - 现状：unit 仍为 `KillMode=process`。daemon 异常被 kill 时可能残留 curl、挂载探测与 `nvidia-smi` 子进程（未设 parent-death signal），
+   - 现状：主机部署的 0.4.0 旧 unit 仍为 `KillMode=process`、`ProtectSystem=no`、`UMask=0022`，自 2026-12-23 运行。
+     daemon 异常被 kill 时可能残留 curl、挂载探测与 `nvidia-smi` 子进程（未设 parent-death signal），
      极端情况下 in-flight POST 仍可能继续。0.5.3 分支已将 unit 改为 `KillMode=mixed`，并增加 `NoNewPrivileges` 等沙箱项；
      curl/mount helper/nvidia-smi 已增加 `PR_SET_PDEATHSIG` 与 FD 卫生，但主机上部署的旧 unit 尚未替换。
    - 建议：维护者重装新 unit 并 `daemon-reload` 后，实测正常 stop 与强制 stop 下的日报/告警数据一致性与沙箱兼容性。
@@ -149,9 +151,10 @@
    - 现状：2026-12-27 核对 cgroup `MemoryCurrent≈30.7MB`、`MemoryPeak=64MB`（进程 RSS≈6.7MB；差额主要是 cgroup 计入的 page cache）；
      `MemoryPeak` 已触及 64M 限额，高负载或大目录缓存下可能触发回收/限额。
    - 建议：继续观察内存峰值与 journal 中的 OOM/回收迹象，按实际稳态占用评估上调限额或保持现状。
-4. **飞书限频真实发生，重试机制有效。**
+4. **飞书限频与内部错误真实发生，重试机制有效。**
    - 现状：2026-12-26 10:00 首次发送返回 `code=11232 frequency limited`（记录为 `report_failed`，`report-state` 中该日 `attempt=2`）；
-     10:05 自动重试成功并归档 `reports/report-20261226-1005.txt`，状态 `delivered`。
+     10:05 自动重试成功并归档 `reports/report-20261226-1005.txt`，状态 `delivered`。2026-12-28 10:00 首次发送返回
+     `code=19006 internal error` 失败，10:05 自动重试成功并归档 `reports/report-20261228-1005.txt`。
    - 0.5.2/0.5.3 已加固飞书签名、HTTPS-only、curl 参数/最小环境/HTTP 2xx、URL 非 argv 与诊断脱敏（见第 7 节）；限频重试策略保持。
    - 建议：可评估为发送重试增加指数退避 + 抖动，并考虑对限频/连续失败发出明确告警或日志标记；当前机制已满足“失败可重试并最终送达”。
 5. **配置权限警告反复出现。**
@@ -165,36 +168,49 @@
    - 现状：最早历史文件为 `20261223`，首次真实清理预计在 2026-12-30 左右（按 `(today - file_date) > retention_days` 的边界，实际触发日可能在 12-30 或之后）；
      当前 `/var/lib/mtrtool` 约 134MB，覆盖 12-23 起约 4 天数据（约 33MB/天）。
    - 建议：待首次清理后核对已删除文件、events/reports/meta 留存与磁盘占用，确认 7 天稳态符合预期。
+7. **真实告警已触发并成功投递（2026-12-27）。**
+   - 现状：2026-12-27 19:10:43 CPU 规则 CRIT（严重）告警发送成功；19:10:53 恢复（RECOVERED/正常）通知发送成功（journalctl 可见）。
+   - 说明：真实 WARN/CRIT 告警触发、飞书投递与恢复通知路径已由运行观察验证；阈值与冷却配置以维护者主机 `/etc/mtrtool/config.ini` 为准。
 
 ## 3. 真实环境未验证项
 
-### 3.1 已真实验证（2026-12-27 更新）
+### 3.1 已真实验证（2026-12-28 更新）
 
 - **systemd 服务安装/启停/日志**：2026-12-23 起以 `/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini` 运行；
   systemd 状态 active，journal 中可见启动、清理与日报日志，历史/事件/报告持续落盘。
-- **每日 10:00 报告真实飞书投递**：2026-12-23～12-27 每日报告均成功投递（12-23 为启动后补发，12-24～12-27 为 10:00；12-26 限频后 10:05 重试成功），
-  `report-state/` 均为 `delivered`，归档文件存在。
-- **仍未发生**：真实告警（WARN/CRIT）触发并投递尚未发生；告警路径目前仍仅由自动化测试（fake curl/注入时钟）覆盖。
-- README 同步：旧版 README 曾把真实 systemd 安装与飞书投递列为“未验证”，PR #10 已按本节核对结果更新；PR #11 合并后保留该
-  已验证表述，同时注明 0.5.3 新 systemd 沙箱项需重装后实机验证、真实告警/GPU/TTY/7d 留存仍待验证。
+- **每日 10:00 报告真实飞书投递与重试成功**：2026-12-23～12-27 每日 10:00 报告成功（12-23 为启动后补发）；
+  12-26 10:00 因飞书 `code=11232 frequency limited` 失败、10:05 重试成功并归档；12-28 10:00 因
+  `code=19006 internal error` 失败、10:05 重试成功并归档 `reports/report-20261228-1005.txt`；对应日期 `report-state/`
+  最终为 `delivered`，归档文件存在。
+- **真实告警触发并投递**：2026-12-27 19:10:43 CPU 规则 CRIT（严重）告警发送成功，19:10:53 恢复（RECOVERED/正常）
+  通知发送成功（journalctl 可见）；真实告警投递路径已验证。告警状态机边界、冷却/升级/回退等仍由自动化测试
+  （fake curl/注入时钟）覆盖。
+- README 同步：旧版 README 曾把真实 systemd 安装、飞书投递与真实告警列为“未验证”，已按本节 2026-12-28 核对结果
+  更新为已验证；同时保留仍未验证项（真实 GPU 硬件与 GPU 历史、真实物理 TTY/SSH TUI、7 天留存清理与长时间 7d
+  历史、Ubuntu 26、其他文件系统/容器、真实时钟回拨、新 systemd 沙箱/强制停止与 0.5.3+ 新 unit 重装验证）。
 
 ### 3.2 仍未验证
 
 - **真实 GPU 硬件（NVIDIA/AMD）与 GPU 历史**：尚未在真实 GPU 主机验证采集/展示；且 v0.4a 存储格式无 GPU 字段，GPU 图仅显示本次运行的实时数据。
 - **真实物理终端/SSH 下的 TUI 最终观感**：PTY 集成测试使用合成终端输出，尚未记录维护者在真实 TTY/SSH 客户端下的最终视觉验收。
-- **真实 7 天留存清理与长时间 7d 历史**：留存清理尚未到点（见第 2 节），也尚无长时间真实 7d 历史数据量与 TUI 7d 视图观感验证。
+- **真实 7 天留存清理与长时间 7d 历史**：留存清理尚未到点（最早文件 20261223，预计 2026-12-30 左右首次触发，见第 2 节），
+  也尚无长时间真实 7d 历史数据量与 TUI 7d 视图观感验证。
 - **Ubuntu 26 / 新内核兼容性**：当前构建与运行验证基于 Ubuntu 24.04（gcc 13.3、内核/库为当前主机版本），更高版本系统未验证。
 - **其他硬件/文件系统/容器环境**：多磁盘/网络文件系统/容器 cgroup 差异、其他主机配置下的行为未验证。
 - **真实主机时钟回拨/极端跨日场景**：跨午夜正常运行已发生，但时钟回拨与在途取消/跨日状态机极端场景仍仅由注入时钟测试覆盖。
-- **0.5.3 systemd 沙箱与 KillMode=mixed**：离线 `systemd-analyze verify` 已通过（仅既有无关 `tat_agent` 提示），但新 unit 的
-  `ProtectSystem=strict`/`ProtectHome`/`PrivateTmp`/`ProtectControlGroups`/`MemoryDenyWriteExecute` 等限制与强制停止清理仍需
-  维护者实机安装验证；PR #11 的 Feishu/curl/GPU 路径仍只用 fake curl/fixtures/注入时钟验证。
+- **0.5.3+ 新 systemd 沙箱与 KillMode=mixed**：离线 `systemd-analyze verify` 已通过（仅既有无关 `tat_agent` 提示），但主机
+  仍部署 0.4.0 旧 unit（`KillMode=process`、`ProtectSystem=no`、`UMask=0022`）；新 unit 的
+  `ProtectSystem=strict`/`ProtectHome`/`PrivateTmp`/`ProtectControlGroups`/`MemoryDenyWriteExecute` 等限制、强制停止清理
+  与新二进制需维护者重装/重启后实机验证；PR #11 的 Feishu/curl/GPU 路径仍只用 fake curl/fixtures/注入时钟验证。
 - **0.5.4 日报状态机修复**：失败分类（`unknown`/`failed`）、prep/关停锁 fd/intent 竞态、旧 `report.pending` 迁移、按日期抑制、
   事件锁解耦、关停预算与时间戳等仅由 fake curl/fixtures/注入时钟与故障注入测试验证；真实主机时钟回拨/极端跨日、真实 Feishu
   端点超时/限频/断网与真实 systemd 关停时序仍待维护者实机复核。
 - **0.5.5 修复与构建/CI**：4 个旧 P2 修复仅由临时目录/fixtures/注入时钟/SIGSTOP/测试 barrier hooks 验证；`make check-docs`
   与构建已在本地验证且 `.github/workflows/ci.yml` 已在 GitHub Actions 远端通过（首次 run `52213302720` 暴露 report
   子进程 fd 0 问题，修复后重跑通过）；DT_RELR 运行时最低要求 glibc >= 2.36，未在 glibc 2.36 实机验证（本机 2.39）。
+- **0.5.6 性能优化**：磁盘拓扑缓存、cgroup 扫描缓冲复用、TUI 无变化不复制/不重绘、mount/GPU 异步结果按变化发布、
+  7d 历史增量缓存与导出元数据索引均由本地 fixtures/临时目录/fake helper/注入时钟的单元、基准与 PTY 测试验证；
+  维护者主机仍运行 0.4.0，真实部署上的 7d 历史加载耗时、空闲 CPU 与热插拔/同名重建未在实机重测。
 
 ## 4. 功能与架构缺口（backlog/取舍，非缺陷）
 
@@ -227,17 +243,19 @@
 - **剩余代码缺陷（无未决 P1/P2/P3）**：0.5.4 已修复日报状态机 4 个 P1、第 10 轮 6 个 P2/2 个 P3 与 report 相关旧 P2 #1/#8/#9/测试 P3；
   0.5.5 已修复最后 4 个旧 P2：#3（history 导出根身份竞态）、#4（事件 JSON 垃圾后缀完整校验）、#7（daemon sampling gap）、
   #8（大服务 meta 批量内存），对应任务条目 #3/#4/#6/#7；`report.c` 拆分仍为后续工程任务。
-- **运行与运维（近期可做）**：合并 0.5.5 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.5，
+- **运行与运维（近期可做）**：合并 0.5.6 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.6，
   重装加固后的 unit 并重启；`KillMode=mixed` 与 parent-death 已实现待实机验证；持续观察 `MemoryMax=64M` 与峰值；
   将 webhook 迁移到 0600 的 `feishu.env` 或调整权限警告；
   评估发送退避加抖动/限频告警；在 2026-12-30 左右核对首次 7 天留存清理结果与稳态磁盘占用。
-- **真实验证（维护者）**：真实 GPU 硬件采集；真实 WARN/CRIT 告警触发与投递；真实物理终端/SSH 下的 TUI 观感；
+- **真实验证（维护者）**：真实 GPU 硬件采集；真实物理终端/SSH 下的 TUI 观感；
   长时间 7d 历史与留存；Ubuntu 26/新内核与其他文件系统/容器环境；真实主机时钟回拨/极端跨日场景。
 - **Backlog（非缺陷，按需排期）**：OOM/压力现场快照、TUI 事件页/告警标记、服务页历史、GPU 历史（含存储格式版本/迁移）、
   Docker 容器名映射、精确公网/内网带宽口径、配置热加载与 `mtrtool doctor`、多告警通道、多机/Web UI（另行设计）。
 - **工程质量**：0.5.5 已引入最小 GitHub Actions CI 与 `make check-docs`（README 预算 + 本地链接护栏），首次远端 CI 暴露的 report fd 0 问题已修复并通过；
-  后续评估拆分 `report.c` 等大文件，并在不破坏“架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
-- 0.5.4 已按优先级修复日报状态机与 report 相关边界/测试条目（见第 8 节）；0.5.5 已修复剩余旧 P2、二进制超预算与文档护栏/CI（见第 9 节）。
+  0.5.6 已完成性能热点优化与 2026-12-28 真实验证文档更新（见第 10 节）；后续评估拆分 `report.c` 等大文件，并在不破坏
+  “架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
+- 0.5.4 已按优先级修复日报状态机与 report 相关边界/测试条目（见第 8 节）；0.5.5 已修复剩余旧 P2、二进制超预算与文档护栏/CI（见第 9 节）；
+  0.5.6 已按 2026-12-28 核对结果把真实告警与 12-28 日报失败重试记为已验证并完成性能优化（见第 10 节）。
 - PR #10 文档整理未修改任何代码或测试；PR #11 的 0.5.2/0.5.3 修复项与本地验证见第 7 节，未标注的 v0.4a 审查项未重新验证。
 - 文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
@@ -286,7 +304,8 @@
   预算通过；`docs/architecture*.md` 未改。
 - **仍需维护者真实验证：** 新 systemd unit 安装/启停/沙箱兼容性（尤其 `ProtectSystem=strict`/`ProtectHome`/`PrivateTmp`/
   `ProtectControlGroups`/`MemoryDenyWriteExecute`/`KillMode=mixed` 对挂载探测与 nvidia-smi 的影响）；PR #11 改动后的
-  Feishu 签名/HTTPS/curl 路径在真实端点的复验（既有每日报告真实投递已按第 3.1 节验证）；真实告警触发、真实 GPU 硬件、
+  Feishu 签名/HTTPS/curl 路径在真实端点的复验（既有每日报告真实投递已按第 3.1 节验证；真实告警投递已于 2026-12-27
+  在主机验证，见第 3.1 节）；真实 GPU 硬件、
   真实 7 天留存/7d 历史、真实物理终端 TUI 与主机时钟回拨/极端跨日场景。
 
 ## 8. v0.5.4（第三批）日报状态机与 report 边界修复、取舍与验证
@@ -396,3 +415,50 @@
   `report_child_fd0_record_read` 与 `make check-docs`；`git diff --check` 通过、工作区干净、`docs/architecture*.md` 未改；
   CI workflow 已在 GitHub Actions ubuntu-24.04 远端通过 `build-test`；测试仅用临时目录、fixtures、fake curl、注入时钟、
   SIGSTOP 与仅测试构建生效的 barrier/env hooks。
+
+## 10. v0.5.6（第五批）性能优化与文档真实验证
+
+以下为分支 `ottolsq/mtrtool-perf-docs` 在 0.5.5（`main` `92168dc4d2dace5d64b5446d26f86d50f4738862`，PR #13）基础上完成的
+第五批性能优化与文档更新；未做结构拆分/大文件搬迁、未改变报告内容/CSV 格式/存储格式，未做 GPT/codex 审查。
+
+### 10.1 已实施与实测（本地 benchmark harness + fixtures/临时目录/fake helper/注入时钟）
+
+- **磁盘拓扑识别缓存**（`collectors.c`）：按设备名+major/minor 缓存 `/sys/block` 拓扑判定（sysfs 条目 dev/ino/mtime/ctime
+  每次抽样复核，5 s TTL 全量复核），并加 O(1) 槽位提示与同名不同 major/minor 基线重置；保持虚拟盘/分区/堆叠/热插拔过滤
+  语义。本地实测 steady 采样：256 盘+1024 无效行 5.892 → 1.198 ms/轮（strace 92157 → 约 2.6 万 syscall 级，含 TTL
+  复核；精确 26,365 次），16/128 盘分别 0.295→0.147 ms、1.830→0.610 ms。新增 `collectors_disk_topology_cache` 覆盖同名重建、热插拔、
+  major/minor 变化基线重置、slaves 变化与 TTL 复核。
+- **cgroup 扫描缓冲复用**（`collectors.c`）：按递归深度复用路径缓冲、复用 `io.stat` 行缓冲并改用原始 `read` 行解析
+  （保留整行拒绝/内嵌 NUL/EOF 语义），复用 service 索引表重建（不再每轮 malloc/free）；`sample_services` 高水位/回收/
+  top-K/迭代器/持久化语义不变。本地实测每轮采样：100/1,000/4,096 服务 2.418→1.636、27.584→18.094、106.870→72.836 ms，
+  仓库代码分配次数由每轮 102/1002/4098 次降为 0；strace 180,225→168,225 syscall（1000 服务 5 轮）。新增
+  `collectors_services_scratch_reuse` 覆盖高水位缩回、深层路径与重增长。
+- **TUI 无变化不复制/不重绘**（`collectors.c`/`ui.c`）：新增 `collectors_ctx_collect_at_changed()`，仅在 `updated != 0`
+  时复制 358 KiB 快照到 `st->snap` 并置 dirty；TUI 改为直接收集进 `st->snap`（消除每轮局部大快照 + 二次复制），移除
+  无更新轮次的强制重绘，保留秒级时钟/页码/范围/暂停变化与 stale/async 结果更新。本地 20 s 空闲+慢 mount helper
+  PTY 实测：CPU 60–70 → 40–50 ms（约 25–33% 降），终端输出字节 2.6–2.9 → 2.2–2.9 KB（随重绘相位波动）。
+- **异步发布路径**（`collectors.c`）：`mount_probe_publish` 仅在 slot 待发布或 due 重建时才构造/比较 16 项挂载输出
+  （2000 轮稳态调用 0.041→0.010 ms/轮）；GPU 按已发布值比较，相同结果不重复置 `METRICS_UPDATE_GPU`（保留首次结果、
+  超时清除/变化发布）；未减少 mount 候选/未改 fork 周期（bind mount/子卷/重挂载语义风险，记录为未做项）。新增
+  `collectors_gpu_publish_change`。
+- **7d 历史加载增量缓存**（`storage.c`/`ui_data.c`）：按 storage 根/history 目录 dev/ino、日期文件 dev/ino/size/mtime/
+  parsed_end 校验缓存，仅增量读取新增完整记录并重算窗口边界桶；根/文件 inode 替换、尾部修复、跨日、时钟回拨、
+  未来记录、布局变化/未对齐时回退完整聚合；单盘历史与实时拼接行为保持。本地实测（120,961 条 host 记录，5 s 滑窗）：
+  静态热态 1h/24h/7d 0.375→0.242、3.592→0.546、22.149→0.360 ms/轮；每轮追加 1 条记录时 0.407→0.278、
+  3.647→0.442、23.648→0.347 ms/轮；首次冷加载约 0.5/3.8/23.5 ms。新增 `ui_history_cache_refresh`（约 30.3 万断言，
+  每步与 `history_aggregate_host` 全量回退结果逐桶比对）。
+- **导出元数据索引**（`storage.c`/`history.c`）：新增单次加载 `storage_meta_index_t`（first-valid-row-wins 与旧查询一致），
+  `export_mount`/`export_service` 单次复用，仍走同一 pinned rootfd 与别名/根身份校验。本地实测 2000 服务/500 挂载：
+  服务导出 196.969→23.814 ms、挂载导出 95.903→8.796 ms；挂载导出分配调用 450 万→9,105 次（总 3 轮）。新增
+  `storage_meta_index_behavior` 覆盖畸形/重复行首行胜出与空 meta 回退。
+- **版本与文档**：版本 0.5.6（common.h/README/help/CHANGELOG/测试同步）；README 预算与 `make check-docs` 通过；发布二进制
+  **346,528 B**（≤350,000 B；较 0.5.5 的 334,240 B 增加新增代码 12,288 B）。
+
+### 10.2 未实施 / 未验证
+
+- **未实施**：mount 候选去重/减少探测（保留 `/proc/mounts` 全部候选与 fd 校验语义）；GPU 查询周期调整（保持 2 s 与超时
+  行为）；UI 单盘历史增量缓存（单盘 7d 聚合仍按 5 s 重读，当前 `ui_history_load_disk` 行为保持）；磁盘/服务等其余大文件
+  结构拆分留待下一批独立 PR。
+- **未验证**：以上基准均为本地 fixtures/fake helper/注入时钟与 2 核沙箱实测，不构成维护者主机实机性能数据（主机仍运行
+  0.4.0）；真实 7d 历史量下的 TUI 主线程延迟、真实恶意/热插拔磁盘、真实磁盘拓扑与长期缓存稳定性、真实 systemd 新 unit
+  沙箱与 7 天留存清理（12-30 左右到点）均待维护者实机复核。

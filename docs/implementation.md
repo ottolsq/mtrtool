@@ -2,8 +2,8 @@
 
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
 (`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign),
-TUI polish and review fixes (0.5.3), daily report state-machine hardening (0.5.4), and the remaining P2/size/docs/CI
-batch (0.5.5).
+TUI polish and review fixes (0.5.3), daily report state-machine hardening (0.5.4), the remaining P2/size/docs/CI
+batch (0.5.5), and the performance optimization + real-validation documentation batch (0.5.6).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -21,8 +21,8 @@ Source modules (`src/`):
 - `logo.c/.h` — static ANSI Shadow style `mtrtool` logo (main green mass + gray shadow edges), plain renderer.
 - `ui_model.c/.h` — pure UI model: pages, ranges (1h/24h/7d), nice axes/ticks/units, time axis labels, donut classes,
   UTF-8/CJK-safe ellipsis truncation, Services sort key mapping.
-- `ui_data.c/.h` — history loading through `history.c` (host + one selected disk) and history+live series merging with
-  explicit NaN gaps, state/notice classification.
+- `ui_data.c/.h` — history loading through `history.c` (host + one selected disk), incremental host-window cache with
+  full-reload fallback, and history+live series merging with explicit NaN gaps, state/notice classification.
 - `metrics.h/.c` — snapshot structures, per-collector update masks, ring buffers/windows, history sizing.
 - `collectors.c/.h` — direct `/proc`, `/sys`, `statvfs`, cgroup v2 collectors, async GPU and mount helper children.
 - `alerts.c/.h` — pure alert state machine plus the `watch`/daemon alert loop.
@@ -41,8 +41,8 @@ defaults to these; pinned so other toolchains cannot silently drop them): `-fsta
 `-fPIE`, `-pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack`. It also links with
 `-Wl,-z,pack-relative-relocs` (DT_RELR), which saves ~28 KiB; the runtime loader must be glibc >= 2.36 (Ubuntu 24.04
 ships 2.39) and the linker binutils >= 2.38; set `NO_DT_RELR=1` to build for older glibc targets. 0.5.4's release
-binary was 354,648 B (over the 350,000 B target); 0.5.5 with the new code, hardening and DT_RELR is 334,240 B
-(< 350,000 B). `make check-docs` (`scripts/check_docs.py`, also a dependency of `make test`) checks the README
+binary was 354,648 B (over the 350,000 B target); 0.5.5 with the new code, hardening and DT_RELR is 334,240 B;
+0.5.6 with the performance/docs batch is 346,528 B (< 350,000 B). `make check-docs` (`scripts/check_docs.py`, also a dependency of `make test`) checks the README
 budgets (README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152 lines/<=12,100 B, max 160 characters per line) and
 local Markdown link targets in README/docs/CHANGELOG; a minimal GitHub Actions workflow lives in
 `.github/workflows/ci.yml` (`make clean && make`, `make check-docs`, `make test SANITIZE=1` on ubuntu-24.04).
@@ -59,7 +59,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.5`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.6`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -259,6 +259,35 @@ rely on them in production:
   component count made `storage_open_root()` return fd 1 and `report-state` become fd 0, which had marked valid
   records corrupt and left failed/unknown finalize transitions retrying.
 
+### v0.5.6 performance optimization and validation docs batch
+
+- **Disk topology cache (`collectors.c`):** `disk_topo_cache_entry_t` is keyed by device name + major/minor and stores
+  the virtual/partition/stacked/physical verdict. Pure-name rejections are cached without syscalls; other entries
+  recheck `/sys/block/<name>` dev/ino/mtime/ctime on every sample and recompute full topology (partition file,
+  `slaves/`, `device` link, `realpath`, `/virtual/`) at least every 5 s. Hotplug removal clears baselines; same-name
+  major/minor changes reset the baseline; a slot hint makes active-disk lookup O(1) while preserving the 256-state
+  cap/detail cap and all-disk iterator.
+- **cgroup scratch reuse (`collectors.c`):** per-recursion-depth path buffers and a reusable `io.stat` line buffer
+  (raw `read` line splitter preserving whole-line oversize/embedded-NUL/EOF rejection) remove per-directory/per-service
+  heap churn; `service_index_rebuild()` reuses its table when capacity is unchanged. Service identity/inode reset,
+  top-K union, persistence iteration and high-water/free-list semantics are unchanged.
+- **TUI changed-only snapshot/redraw (`collectors.h/.c`, `ui.c`):** new `collectors_ctx_collect_at_changed()` keeps the
+  full-copy `collectors_ctx_collect_at()` contract for tests/daemon while copying the ~358 KiB snapshot only when
+  `updated != 0`; the TUI collects directly into `st->snap` and drops the unconditional dirty flag after poll ticks,
+  keeping second-level clock/state/message/stale/async updates.
+- **Async publishing (`collectors.c`):** `mount_probe_publish()` returns early when no slot has publish_pending and
+  no mount-due rebuild is pending; GPU presence/value snapshots suppress identical `METRICS_UPDATE_GPU` publishes
+  (first result, timeout/error clearing and value changes still publish) while keeping query cadence/timeouts.
+- **Incremental 7d host history (`storage.c/.h`, `ui_data.c/.h`):** `storage_host_file_info_at()` and
+  `storage_read_host_from_at()` expose per-date file identity/valid_end/future detection and offset streaming;
+  the UI cache validates storage root + `history/` dir dev/ino, date list, per-file dev/ino/size/mtime and parsed offset,
+  merges appended records, recomputes trimmed first bucket, tracks already-stored future records, and falls back to the
+  original full `history_aggregate_host()` path on any replacement/tail/rollback/cross-day/error mismatch. Disk-series
+  loading (`ui_history_load_disk`) and live merge behavior are unchanged.
+- **Export metadata index (`storage.c/.h`, `history.c`):** `storage_meta_index_load_at()` parses `mounts.tsv` or
+  `services.tsv` once into a compact hash index preserving first-valid-row-wins and error-as-fallback semantics;
+  `export_mount`/`export_service` reuse it for all series while keeping the same pinned rootfd and CSV bytes.
+
 ## 3. Collectors, metrics, and TUI
 
 Formulas and design rationale are in [`architecture.md`](architecture.md) §6–7; implementation specifics:
@@ -297,7 +326,8 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   hash, path-identity hash table with free list and dev/inode recreation validation. Candidates use bounded streaming
   top-K min-heaps (K=512) per CPU/Memory/IO key, unioned/deduplicated by cgroup identity (`path_hash`/`dev`/`ino`) into
   a bounded snapshot (3×K=1536) sorted with qsort; same display names in different slices stay distinct, and services
-  beyond position 512 still enter for `m`/`i`. `io.stat` is streamed with `getline`; missing/malformed resets baselines;
+  beyond position 512 still enter for `m`/`i`. `io.stat` is streamed through a reused line buffer with whole-line
+  overlong/NUL rejection (same semantics as `getline`); missing/malformed resets baselines;
   readable empty `io.stat` is zero traffic after baseline.
 - Metric data: snapshot with per-group update masks and timestamps; per-disk IO records; disk usage keeps a full-length
   `mount_key` identity; service records; fixed ring buffers; `metrics_store_t` sizes capacity from the minimum positive
@@ -305,11 +335,11 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (version 0.5.5):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (current version 0.5.6):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
   green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.5` mark; help/about shows only `mtrtool 0.5.5`
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.6` mark; help/about shows only `mtrtool 0.5.6`
   (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
@@ -748,16 +778,18 @@ interval, fake curl, 38-service cgroup fixture, and one memory alert fired/sent:
 
 - RSS 8,932 kB (VmHWM 8,932 kB); CPU 4 jiffies = 0.04 s over the 18.03 s measurement window (~0.22% of one core;
   ~0.20% over the full 20 s run); release binary at the time of this run was 305,432 bytes (~298 KiB, `-Os` +
-  stripped `-Wl,-s`; current 0.5.5 release is 334,240 B with DT_RELR/hardening); no residual curl
+  stripped `-Wl,-s`; 0.5.5 was 334,240 B and current 0.5.6 is 346,528 B with DT_RELR/hardening); no residual curl
   child after exit. Targets: RSS < 15 MB, CPU < 0.5% single core, binary < 350 KB.
 - The 20 s run wrote 13,813 bytes under `storage/`: history 10,316 bytes (host 740 B = 5 records at 5 s, one disk 260 B,
   one mount 196 B, 38 service files × 240 B), meta 2,696 bytes (1 mount row 36 B + 38 service rows 2,660 B), events 797
   bytes (5 valid JSONL lines), reports 0 (report disabled), plus the small `lock` and `report.lock` files. Normal/
   report-disabled paths leave no `report-state/` directory; it appears only after a report attempt.
-- PR #10 host verification (since 2026-12-23) covered systemd service operation and daily Feishu report delivery
-  (12-26 rate-limit retry succeeded). The new 0.5.3 hardened unit/sandbox, PR #11 Feishu changes, real WARN/CRIT
-  alert delivery, a real 7-day retention run, and real host clock jump/midnight rollover still need maintainer
-  validation; details and follow-ups are in [`known-issues.md`](known-issues.md) and [`testing.md`](testing.md).
+- Maintainer-host verification (read-only checks through 2026-12-28) covered systemd service operation (host still on
+  0.4.0 old unit), daily Feishu report delivery (12-26 rate-limit and 12-28 `code=19006 internal error` failures with
+  10:05 retries succeeding; `reports/report-20261228-1005.txt` archived), and 12-27 real CPU CRIT + RECOVERED alert
+  delivery. The new 0.5.3+ hardened unit/sandbox, a real 7-day retention run (due around 12-30), real GPU hardware,
+  and real host clock jump/midnight rollover still need maintainer validation; details and follow-ups are in
+  [`known-issues.md`](known-issues.md) and [`testing.md`](testing.md).
 
 ### v0.4b TUI measurements
 
@@ -776,5 +808,5 @@ seeded fixture storage with 120,961 host records across 8 local-date files (17,4
   switches are sub-5 ms.
 - No residual child processes or zombies after `q`/exit; while running, the short-lived mount-probe helpers are visible
   as transient children/zombies until reaped on the 50 ms async poll (at most one per mount, bounded slots). Release
-  binary 342,360 bytes at the 0.4b measurement (0.5.4 was 354,648 B, over the 350 KB target; 0.5.5 is 334,240 B
-  with DT_RELR, under target), links only libncursesw/libtinfo/libcrypto/libm/libc.
+  binary 342,360 bytes at the 0.4b measurement (0.5.4 was 354,648 B, over the 350 KB target; 0.5.5 was 334,240 B
+  with DT_RELR; 0.5.6 is 346,528 B, under target), links only libncursesw/libtinfo/libcrypto/libm/libc.

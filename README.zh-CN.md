@@ -6,11 +6,11 @@ Ubuntu 24.04 轻量终端运维工具（C11 + ncursesw）：中英双语五页�
 定长历史存储、JSONL 事件、每日报告与飞书告警；仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统，不改服务/不杀进程。
 
 ## 当前状态
-- **版本 0.5.5：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
+- **版本 0.5.6：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
   服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警；
-  0.5.5 修复最后 4 项 P2（导出根身份、事件 JSON、采样 gap、服务 meta），二进制 334 KB，含 `make check-docs` 与 CI。
-- **已验证与待验证：** 测试用 fake curl/注入时钟/fixtures；systemd 服务、每日飞书投递（含 12-26 限频重试）已验证；
-  7 天留存、真实告警/GPU/TTY 与 7d 历史待验证。详见 [docs/known-issues.md](docs/known-issues.md)。
+  0.5.6 性能优化（磁盘/cgroup 缓存、TUI 无变化不重绘、7d 历史增量、导出元数据索引），二进制 338 KB，含 `make check-docs` 与 CI。
+- **已验证与待验证：** 测试用 fake curl/注入时钟/fixtures；systemd 服务（2026-12-23 起）、每日飞书（12-26/12-28 重试）与
+  真实告警（12-27 CRIT+恢复）已验证；7 天留存、GPU/TTY、7d 历史与新 unit 待验证。详见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 依赖与快速开始
 - Ubuntu 24.04；构建工具 `gcc` + `make`；头文件/库 `libncurses-dev`、`libssl-dev`。
@@ -18,7 +18,7 @@ Ubuntu 24.04 轻量终端运维工具（C11 + ncursesw）：中英双语五页�
   `-lncursesw -lcrypto -lm`，无第三方运行时依赖。
 
 ```sh
-make                       # 构建 ./mtrtool（-Os PIE/DT_RELR/hardening，约 334 KB）
+make                       # 构建 ./mtrtool（-Os PIE/DT_RELR/hardening，338 KB）
 make test                  # check-docs + 单元/集成/PTY 测试（工具链支持时启用 ASan+UBSan+float-cast-overflow）
 ./mtrtool                  # TUI（需要真实 TTY 且 TERM != dumb）；`--lang en|zh` 运行时覆盖语言
 ./mtrtool daemon --config ~/.config/mtrtool/config.ini   # 常驻守护；`watch` 为兼容别名
@@ -30,12 +30,12 @@ make test                  # check-docs + 单元/集成/PTY 测试（工具链�
 
 说明：`make test` 需在仓库根目录运行（fixtures `tests/fixtures/`，临时 `build/test_tmp/`），构建 `build/mtrtool_test`
 （`-DMTRTOOL_TEST_HOOKS`）与 `./mtrtool`；`make check-docs` 校验 README 预算/本地链接（`make test` 运行，CI 见
-`.github/workflows/ci.yml`）；`--help`/`--version`（`mtrtool 0.5.5`）无需 TTY。默认 `storage.dir` 须可写（临时 `[storage] dir` 或
+`.github/workflows/ci.yml`）；`--help`/`--version`（`mtrtool 0.5.6`）无需 TTY。默认 `storage.dir` 须可写（临时 `[storage] dir` 或
 `enabled=false`）；退出码见 [docs/implementation.md](docs/implementation.md)。
 
 TUI 按键：`1`–`5` 切页（系统 / 网络与 GPU / 磁盘 / 磁盘 IO / 服务）、`←/→` 切换 1h/24h/7d 范围、`↑/↓` 选择/滚动、`l` 中英切换、
 `p` 暂停、`r` 重置实时环、`f` 刷新挂载、`d` 磁盘 IO 聚合/单盘、`?` 帮助、`q` 退出；服务页排序键 `t/c/m/i/o/n/P`
-（任务/%CPU/内存/输入/输出/名称/PID，同键切换升/降序；`p` 暂停）。启动页仅显示 ANSI Shadow logo 与版本行，按任意键或约 2 秒关闭。
+（任务/%CPU/内存/输入/输出/名称/PID，同键切换升/降序；`p` 暂停）。启动页仅显示 logo/版本，任意键或约 2 秒关闭。
 
 ## 配置
 - 用户路径 `~/.config/mtrtool/config.ini`（或 `--config <path>`）；systemd 服务实际使用 `/etc/mtrtool/config.ini`。优先级：
@@ -68,7 +68,7 @@ timeout_seconds = 5
 - 环境变量：`MTRTOOL_FEISHU_WEBHOOK`、`MTRTOOL_FEISHU_SECRET`、`MTRTOOL_STORAGE_DIR`（非空值覆盖配置/默认回退）。
   测试覆盖项（`MTRTOOL_CURL_PATH`、`MTRTOOL_TEST_*`、采集器路径）仅在 `build/mtrtool_test` 编译，生产 `./mtrtool` 忽略。
 - 切勿提交真实 webhook/secret；含凭据且 group/other 可读的配置仅告警不改权限。外部名称在 TUI/日报/飞书/事件/CSV 中
-  显示清洗（控制/ESC/双向控制符），CSV 公式前缀文本加 `'` 中和；配置/meta/事件/state/proc 有行长上限；重复配置键后值覆盖。
+  清洗（控制/ESC/双向符），CSV 公式前缀文本加 `'` 中和；配置/meta/事件/state/proc 有行长上限；重复配置键后值覆盖。
 
 ## 飞书告警与每日报告
 启用告警：设置 `[alerts] enabled = true`，配置 webhook/secret（环境变量或 `0600` 配置文件），至少保留一条
@@ -131,14 +131,14 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 确认未送达且无并发发送时删除该日期记录以允许重试。旧版 `report.pending` 自动迁移；详见 [docs/implementation.md](docs/implementation.md)。
 
 ## 已知限制
-- 已验证（2026-12-23 起）：systemd 服务与每日飞书报告；待验证：7 天留存、真实告警、GPU、真实 TTY、7d 历史、时钟回退/跨午夜及 0.5.3
-  systemd 沙箱。GPU 仅实时、停止不补采；已知问题（无未决 P2，含 backlog/runtime）见 [docs/known-issues.md](docs/known-issues.md)。
+- 已验证（2026-12-23 起）：systemd 服务、每日飞书报告（12-26/12-28 重试）与真实告警（12-27 CRIT+恢复）；待验证：7 天留存、GPU、
+  真实 TTY、7d 历史、时钟回退/跨午夜及新 systemd 沙箱。GPU 仅实时、停止不补采；已知问题见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 路线图与文档
 - **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、
-  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0–0.5.5）；详见 [CHANGELOG.md](CHANGELOG.md)。
+  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0–0.5.6）；详见 [CHANGELOG.md](CHANGELOG.md)。
 
-文档索引：[architecture.md](docs/architecture.md)（v0.2/v0.3）、[architecture-v0.4.md](docs/architecture-v0.4.md)（v0.4 设计）、
+文档索引：[architecture.md](docs/architecture.md)、[architecture-v0.4.md](docs/architecture-v0.4.md)、
 [implementation.md](docs/implementation.md)（存储/daemon/日报/export/TUI/env）、[testing.md](docs/testing.md)（测试/PTY/env）、
 [known-issues.md](docs/known-issues.md)（已知问题与技术债）、[CHANGELOG.md](CHANGELOG.md)、[`config.example.ini`](config.example.ini)、
 [systemd](systemd/mtrtool.service)。
