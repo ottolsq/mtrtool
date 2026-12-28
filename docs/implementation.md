@@ -253,6 +253,11 @@ rely on them in production:
   dedupe/last-wins semantics, and failures leave cache entries unmarked so the next services tick retries them.
   Meta cache updates happen after each successful batch flush; `svc_meta_prune` still runs only when all batches
   succeeded.
+- **Report child fd 0 handling:** `report_record_read_at()` validates the dirfd with `dirfd < 0` (fd 0 is a valid
+  descriptor), and report prep/finalize children reopen `/dev/null` on fds 0/1/2 after closing inherited stdio so
+  storage/report descriptors are never recycled as fd 0; fixes the CI runner-only case where the workspace path
+  component count made `storage_open_root()` return fd 1 and `report-state` become fd 0, which had marked valid
+  records corrupt and left failed/unknown finalize transitions retrying.
 
 ## 3. Collectors, metrics, and TUI
 

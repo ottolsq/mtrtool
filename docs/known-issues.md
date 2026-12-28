@@ -5,7 +5,7 @@
 - 来源：v0.4a 审查遗留取自 `/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`
   （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-27 对当前维护者主机的核对；其余缺口来自代码/文档盘点与路线图取舍。
 - 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
-- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI 并更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.5。
+- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.5。
 - 安全说明：文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
 ## 总览
@@ -16,7 +16,7 @@
 | 2. 部署与运行观察 | 6 项（2026-12-27 核对） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
 | 3. 真实环境未验证项 | 已验证 2 类；仍未验证 5 类 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
 | 4. 功能与架构缺口 | OOM 快照、事件 TUI、GPU 历史等 | backlog/有意取舍，非缺陷 | 低到中：按路线图 |
-| 5. 工程质量与流程债 | 0.5.5 已补最小 CI、`make check-docs` README 预算/链接护栏；大文件拆分仍是后续工程任务 | 工程流程债 | 低到中：CI 待远端首次运行；按需拆分 |
+| 5. 工程质量与流程债 | 0.5.5 已补最小 CI、`make check-docs` README 预算/链接护栏；CI 已在 GitHub Actions 远端通过；大文件拆分仍是后续工程任务 | 工程流程债 | 低到中：按需拆分 |
 
 ## 1. v0.4a 审查遗留（代码缺陷，最高优先）
 
@@ -193,8 +193,8 @@
   事件锁解耦、关停预算与时间戳等仅由 fake curl/fixtures/注入时钟与故障注入测试验证；真实主机时钟回拨/极端跨日、真实 Feishu
   端点超时/限频/断网与真实 systemd 关停时序仍待维护者实机复核。
 - **0.5.5 修复与构建/CI**：4 个旧 P2 修复仅由临时目录/fixtures/注入时钟/SIGSTOP/测试 barrier hooks 验证；`make check-docs`
-  与构建已在本地验证，但 `.github/workflows/ci.yml` 尚未在 GitHub 远端实际运行，YAML 语法与命令序列仅在本地核对；
-  DT_RELR 运行时最低要求 glibc >= 2.36，未在 glibc 2.36 实机验证（本机 2.39）。
+  与构建已在本地验证且 `.github/workflows/ci.yml` 已在 GitHub Actions 远端通过（首次 run `52213302720` 暴露 report
+  子进程 fd 0 问题，修复后重跑通过）；DT_RELR 运行时最低要求 glibc >= 2.36，未在 glibc 2.36 实机验证（本机 2.39）。
 
 ## 4. 功能与架构缺口（backlog/取舍，非缺陷）
 
@@ -212,8 +212,8 @@
 
 ## 5. 工程质量与流程债
 
-- **最小 CI（0.5.5 已补齐，待远端首次运行）**：新增 `.github/workflows/ci.yml`（ubuntu-24.04：`make clean && make`、`make check-docs`、`make test SANITIZE=1`），
-  本地仅验证 YAML 语法与相同命令序列；尚未在 GitHub 远端实际执行，首次 PR 运行结果需维护者确认。
+- **最小 CI（0.5.5 已补齐并在 GitHub Actions 通过）**：新增 `.github/workflows/ci.yml`（ubuntu-24.04：`make clean && make`、`make check-docs`、`make test SANITIZE=1`），
+  已在 GitHub Actions 远端执行（首次 run `52213302720` 暴露的 report 子进程 fd 0 问题已修复，修复后 `build-test` 通过）。
 - **README 长度/格式护栏（0.5.5 已补齐）**：新增 `make check-docs`（`scripts/check_docs.py`，同时作为 `make test` 依赖），强制
   README.md ≤150 行/≤12,000 B/单行≤160 字符、README.zh-CN.md ≤152 行/≤12,100 B/单行≤160 字符，并检查 README/docs/CHANGELOG 本地链接目标存在。
 - **大文件维护成本**：`src/` 约 29.4k 行（`src/*.c` 实测 26,673 行，另有头文件约 2.7k 行），其中 `report.c` 6,375、`storage.c` 4,050、`collectors.c` 3,276、`ui.c` 2,382；
@@ -235,7 +235,7 @@
   长时间 7d 历史与留存；Ubuntu 26/新内核与其他文件系统/容器环境；真实主机时钟回拨/极端跨日场景。
 - **Backlog（非缺陷，按需排期）**：OOM/压力现场快照、TUI 事件页/告警标记、服务页历史、GPU 历史（含存储格式版本/迁移）、
   Docker 容器名映射、精确公网/内网带宽口径、配置热加载与 `mtrtool doctor`、多告警通道、多机/Web UI（另行设计）。
-- **工程质量**：0.5.5 已引入最小 GitHub Actions CI 与 `make check-docs`（README 预算 + 本地链接护栏），首次远端 CI 运行待确认；
+- **工程质量**：0.5.5 已引入最小 GitHub Actions CI 与 `make check-docs`（README 预算 + 本地链接护栏），首次远端 CI 暴露的 report fd 0 问题已修复并通过；
   后续评估拆分 `report.c` 等大文件，并在不破坏“架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
 - 0.5.4 已按优先级修复日报状态机与 report 相关边界/测试条目（见第 8 节）；0.5.5 已修复剩余旧 P2、二进制超预算与文档护栏/CI（见第 9 节）。
 - PR #10 文档整理未修改任何代码或测试；PR #11 的 0.5.2/0.5.3 修复项与本地验证见第 7 节，未标注的 v0.4a 审查项未重新验证。
@@ -374,17 +374,25 @@
   README.md ≤150 行/≤12,000 B/单行≤160 字符、README.zh-CN.md ≤152 行/≤12,100 B/单行≤160 字符，以及 README/README.zh-CN/
   docs/*.md/CHANGELOG.md 的本地相对 Markdown 链接目标存在；失败返回非零。新增 `.github/workflows/ci.yml`（ubuntu-24.04：
   安装 `libncurses-dev libssl-dev`、`make clean && make`、`make check-docs`、带 sanitizer 的 `make test SANITIZE=1`）。
+- **首次远端 CI 暴露的 report 子进程 fd 0 修复**：GitHub Actions run `52213302720` 中 `report_attempt_and_cli`、
+  `daemon_integration` 与 round-11 report 测试失败，本地同命令全过；根因是 report prep/finalize 子进程关闭继承的
+  stdio（0/1/2），而 GitHub runner 工作区路径组件数奇偶与本地相反，使 `storage_open_root()` 返回 fd 1、
+  `report-state` 目录成为 fd 0；`report_record_read_at()` 用 `!dirfd` 把 fd 0 当成无效，导致合法日期记录被判
+  corrupt、failed/unknown finalize 转换持续重试并在超时路径泄漏 finalizer 对象。现改为 `dirfd < 0`，子进程关闭
+  stdio 后把 0/1/2 重定向到 `/dev/null`（不再回收为存储 fd），并新增 `report_child_fd0_record_read`（构造奇数路径
+  组件数在任意主机复现）回归测试。
 
 ### 9.2 仍未修 / 未验证
 
 - **未修（后续工程任务）**：`report.c` 等大文件拆分；可选 sanitizer 子进程覆盖扩展；真实环境验证项见第 3.2 节。
-- **未验证**：`.github/workflows/ci.yml` 未在 GitHub 远端实际运行（本地仅校验 YAML 语法与完全相同的命令序列）；DT_RELR 未在
-  真实 glibc 2.36 主机验证（本机 glibc 2.39）；CI runner 上 apt 安装流程未本地执行（本机已有依赖）；其余维护者实机项不变。
+- **未验证**：DT_RELR 未在真实 glibc 2.36 主机验证（本机 glibc 2.39）；其余维护者实机项不变。`.github/workflows/ci.yml`
+  已在 GitHub Actions ubuntu-24.04 远端通过（含 apt 依赖安装、构建、文档护栏与 sanitizer 全量测试）。
 
 ### 9.3 本地验证
 
 - `make clean && make` 零警告（`-Wall -Wextra -Werror`，仅 `-lncursesw -lcrypto -lm`）；最终 `./mtrtool` 334,240 B（<350,000 B）；
   `readelf -h/-d/-l/-s` 验证 PIE、GNU_RELRO、BIND_NOW、noexec stack、DT_RELR、stack_chk 与 fortified imports；PTY/CLI 冒烟通过。
-- `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test` 全量通过、无 sanitizer 报告，含新增 4 项 P2 回归与
-  `make check-docs`；`git diff --check` 通过、工作区干净、`docs/architecture*.md` 未改；测试仅用临时目录、fixtures、fake curl、
-  注入时钟、SIGSTOP 与仅测试构建生效的 barrier/env hooks。
+- `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test` 全量通过、无 sanitizer 报告，含新增 4 项 P2 回归、
+  `report_child_fd0_record_read` 与 `make check-docs`；`git diff --check` 通过、工作区干净、`docs/architecture*.md` 未改；
+  CI workflow 已在 GitHub Actions ubuntu-24.04 远端通过 `build-test`；测试仅用临时目录、fixtures、fake curl、注入时钟、
+  SIGSTOP 与仅测试构建生效的 barrier/env hooks。

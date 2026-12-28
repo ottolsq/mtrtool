@@ -24,8 +24,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 - `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
   lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
   runs as a dependency of `make test` and returns non-zero on failure. `.github/workflows/ci.yml` runs the same
-  sequence (`make clean && make`, `make check-docs`, sanitizer `make test SANITIZE=1`) on ubuntu-24.04; it was
-  YAML-syntax-checked and command-validated locally but not yet executed on GitHub remote.
+  sequence (`make clean && make`, `make check-docs`, sanitizer `make test SANITIZE=1`) on ubuntu-24.04; first remote
+  run `52213302720` exposed a runner-only report child fd 0 bug (fixed in 0.5.5, see below) and the re-run passed.
 - `make` alone builds only the production `./mtrtool` from `build/obj` (no test hooks). `make test` builds
   `build/test_unit` (ASan+UBSan instrumented test runner), `build/mtrtool_test` (the subprocess/PTY test binary,
   compiled with `-DMTRTOOL_TEST_HOOKS`) and the production `./mtrtool` (needed only by the hook-gating regression test
@@ -256,7 +256,11 @@ notes/PR history for every individual case):
 - Docs/build guards: `make check-docs` (README budget + local links), `make clean && make` zero warnings, `readelf`
   ELF checks (PIE/GNU_RELRO/BIND_NOW/noexec stack/DT_RELR/stack_chk/fortified imports), release `./mtrtool` size
   <350,000 B, PTY/CLI smoke, and `git diff --check`; `docs/architecture*.md` unchanged. CI workflow is syntax-checked
-  locally only.
+  locally and also executed on GitHub Actions remote.
+- CI runner report fd 0 regression (`report_child_fd0_record_read`): creates a storage path with an odd component
+  count so a report prep child (stdio 0/1/2 closed) maps `report-state` to fd 0; asserts an existing `unknown` date
+  record is read as unconfirmed (`pending_unconfirmed=1`, `state_corrupt=0`, no curl). Report children also attach
+  `/dev/null` to fds 0/1/2 after closing inherited stdio so storage descriptors are never recycled as fd 0.
 
 ### v0.4b TUI, history views, logo and services PID
 
@@ -339,7 +343,7 @@ notes/PR history for every individual case):
 - Known review findings that remain unfixed at merge and their test-detail gaps (including long wait loops, missing
   complete-line assertions, and extreme report/storage boundary cases) are itemized in
   [`known-issues.md`](known-issues.md).
-- 0.5.5 fixes and guards are verified locally only: `make check-docs`, the 4 new P2 regression tests, DT_RELR/hardening
-  ELF inspection, PTY/CLI smoke and sanitizer `make test` all run on this Ubuntu 24.04 host. The GitHub Actions
-  workflow (`.github/workflows/ci.yml`) was not run on GitHub remote (YAML syntax and identical command sequence only
-  checked locally); glibc 2.36 runtime compatibility for DT_RELR was not verified on an older host.
+- 0.5.5 fixes and guards are verified locally (`make check-docs`, the 4 new P2 regression tests plus the report child
+  fd 0 regression, DT_RELR/hardening ELF inspection, PTY/CLI smoke and sanitizer `make test`) and on GitHub Actions
+  ubuntu-24.04 (CI run `52213302720` exposed the report child fd 0 bug; the fixed branch re-run passed
+  `build-test`); glibc 2.36 runtime compatibility for DT_RELR was not verified on an older host.

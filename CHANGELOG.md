@@ -44,7 +44,15 @@ DT_RELR 将二进制降至 334,240 B，显式 hardening flags，新增 `make che
   README line/byte/character-width budgets (README.md <=150 lines/12,000 B, README.zh-CN.md <=152 lines/12,100 B,
   max 160 chars/line) and local Markdown link targets for README/docs/CHANGELOG; added minimal GitHub Actions
   workflow `.github/workflows/ci.yml` (ubuntu-24.04: install libncurses-dev/libssl-dev, `make clean && make`,
-  `make check-docs`, `make test SANITIZE=1`). CI workflow was syntax-validated locally but not run on GitHub remote.
+  `make check-docs`, `make test SANITIZE=1`). First remote run `52213302720` exposed a runner-only report child fd 0
+  bug (below); fixed and re-run green on GitHub Actions.
+
+  Fixed CI-only report failures: report prep/finalize children closed inherited stdio fds 0/1/2; on the runner
+  workspace path depth made `storage_open_root()` return fd 1 and the `report-state` directory become fd 0, which
+  `report_record_read_at()` rejected as invalid (`!dirfd`), turning valid date records into `state_corrupt` and
+  making failed/unknown finalize transitions retry forever (also leaking the finalizer object on timeout). The check
+  is now `dirfd < 0`, report children attach `/dev/null` to 0/1/2 so those numbers are never recycled as storage
+  descriptors, and `report_child_fd0_record_read` reproduces odd-depth storage paths on any host.
   Bumped version to 0.5.5; updated READMEs, implementation/testing/known-issues docs. Not GPT/codex reviewed.
 
 ## v0.5.4 — 2026-12-28
