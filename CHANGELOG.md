@@ -4,9 +4,65 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
-Documentation update (2026-12-27, no new version): expanded [docs/known-issues.md](docs/known-issues.md) into a consolidated
-known-issues and technical-debt list for 0.5.1 (v0.4a review items, runtime observations, verification status, backlog and process debt),
-and synced the README descriptions.
+## v0.5.3 — 2026-12-27
+
+Second review-fix batch: output/input safety, filesystem/lock hardening, subprocess lifecycle, systemd sandboxing and
+compile-time test-hook gating. 中文简述：外部名称清洗与 CSV 公式中和、输入上限、诊断脱敏扩展、历史/事件文件与有界锁、
+子进程 parent-death/FD 卫生、systemd 加固、测试覆盖项编译期隔离。
+
+- Added shared `util_sanitize_display()` (C0/C1 controls, ESC, CR/LF/tab, Unicode bidi controls, invalid UTF-8
+  replaced visibly; printable UTF-8 preserved) and applied it to TUI drawing, collector display copies, report text,
+  Feishu hostnames, event JSONL and CSV text fields while keeping raw storage/hash/path identities unchanged.
+- CSV export neutralizes spreadsheet formulas (`= + - @` after optional leading whitespace) with a leading `'`,
+  preserves RFC4180 comma/quote quoting and leaves numeric columns unchanged.
+- Added explicit input limits: config lines 16 KiB + embedded NUL rejection (last-value-wins duplicates documented),
+  meta/event lines 32 KiB, state lines 16 KiB, `/proc/mounts` 32 KiB, diskstats/net-dev/io.stat 16 KiB, device and
+  interface name allowlist/no silent truncation, and a 64 KiB bounded `cgroup.procs` prefix with approximate minimum
+  PID semantics.
+- Extended Feishu diagnostic scrubbing to truncated URL token prefixes, percent-encoded/mixed tokens, path/secret
+  fragments and body echoes (still `[redacted]`).
+- Hardened storage file opens to require regular files with `st_nlink == 1`, owner == current euid and
+  `mode & 0022 == 0` for history/events/meta/state/report-state; history/event `flock` waits are bounded at 200 ms
+  with timeout/EINTR skip semantics (no modifying data, diagnostics recorded) so sampling and shutdown stay
+  responsive.
+- Armed mount-probe/NVIDIA/curl children with `PR_SET_PDEATHSIG` + parent-race check, `CLOEXEC` pipes and full fd
+  cleanup (`close_range` or bounded fallback; curl keeps fd 3 payload and stdin config).
+- Hardened `systemd/mtrtool.service`: `KillMode=mixed`, `NoNewPrivileges`, empty capability sets, `UMask=0077`,
+  `StateDirectoryMode=0700`, `ProtectSystem=strict` + `ReadWritePaths=/var/lib/mtrtool`, `ProtectHome`, `PrivateTmp`,
+  kernel/cgroup protections, address-family/real-time/personality/W^X/native-arch restrictions (no `PrivateDevices`).
+- Test-only environment hooks and path overrides are compiled only with `-DMTRTOOL_TEST_HOOKS` into
+  `build/mtrtool_test`; production `./mtrtool` ignores them (verified by a new `production_hooks_ignored` test).
+  Added regression tests for display sanitization (unit/CSV/Feishu/events/PTY raw output), formula injection, input
+  limits, hard-link/mode rejection, bounded locks + daemon sampling/shutdown, parent-death/FD hygiene, diagnostic
+  fragment redaction, and `-fsanitize=float-cast-overflow`. Bumped version to 0.5.3; updated READMEs,
+  implementation/testing/known-issues docs and `config.example.ini` where needed.
+
+## v0.5.2 — 2026-12-27
+
+Security hardening and review fixes for Feishu delivery, build dependencies, storage and TUI.
+中文简述：飞书签名/投递加固、构建头文件依赖、历史文件短写回滚、Disk IO 单盘状态与 TUI 文案/边界修复、死代码清理。
+
+- Fixed Feishu custom-bot signing to `Base64(HMAC-SHA256(key=timestamp + "\n" + secret, msg=""))` with an independent
+  known vector (`1700000000`/`secret` -> `fiWS2+gh28DOydAv7hzONH/mDn9+b1Y4Y5ivXWXy8vA=`), and updated payload/fake-curl tests.
+- Feishu now accepts only `https://` (localized reject for `http://`); curl runs with `-q` first, `--globoff`,
+  `--proto =https`, `--proto-redir =https`, `--max-redirs 0`, `-K -` config on stdin (URL never in argv), payload on a
+  dedicated fd, a minimal allow-listed environment, and delivery requires HTTP 2xx plus the existing business JSON
+  success fields. Added fake-curl coverage for argv/env/config, HTTP 500/302/missing status, and all three send paths.
+- Config permission warnings now use `fstat` of the opened file and only warn when the file's own fields carry
+  credentials (env-only credentials + no-credential config no longer warn).
+- Makefile compiles both object trees with `-MMD -MP` and includes `.d` files so header edits recompile affected objects.
+- Storage rolls back a new history file's partial header write (short-write/ENOSPC injection) to 0 while locked so the
+  same-day retry succeeds; pre-existing short non-empty files remain `STORAGE_ERR_CORRUPT`.
+- Disk IO records selected-disk history read failures separately from Host state (localized notice, clears on
+  switch/aggregate/retry); TUI mount refresh/help text follows `disk_usage_seconds`/`raw_interval_seconds`; UI tick
+  calculations guard extreme finite inputs against float-to-int UB.
+- Removed dead v0.1 collector wrappers, `report_async_retry_state`/redundant report fields, unused service/UI/storage
+  fields and macros, and unused i18n entries; bumped version to 0.5.2 and updated READMEs, implementation/testing docs
+  and tests.
+Documentation update (2026-12-27, no new version; merged via PR #10): expanded [docs/known-issues.md](docs/known-issues.md)
+into a consolidated known-issues and technical-debt list for 0.5.1 (v0.4a review items, runtime observations, verification
+status, backlog and process debt), synced the README descriptions; merged into the 0.5.2/0.5.3 branch with fixed-item status
+for the PR #11 hardening batches.
 
 ## v0.5.1 — 2026-12-27
 

@@ -47,6 +47,10 @@
 #include "ui_model.h"
 #include "util.h"
 
+#ifndef MTRTOOL_TEST_BIN
+#define MTRTOOL_TEST_BIN "./build/mtrtool_test"
+#endif
+
 static int g_tests = 0;
 static int g_checks = 0;
 static int g_failures = 0;
@@ -102,6 +106,7 @@ static void fixture_path_into(const char *name, char *out, size_t outsz) {
 static int write_text_file(const char *path, const char *content) {
     FILE *fp = fopen(path, "w");
     if (!fp) return -1;
+    (void)fchmod(fileno(fp), 0600);
     fputs(content, fp);
     fclose(fp);
     return 0;
@@ -110,6 +115,7 @@ static int write_text_file(const char *path, const char *content) {
 static int write_bytes_file(const char *path, const char *buf, size_t len) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
+    (void)fchmod(fileno(fp), 0600);
     size_t wrote = fwrite(buf, 1, len, fp);
     fclose(fp);
     return wrote == len ? 0 : -1;
@@ -539,6 +545,33 @@ static void capture_stdout_end(int saved_fd) {
     }
 }
 
+static int capture_stderr_begin(const char *path, int *saved_fd) {
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0) return -1;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        close(saved);
+        return -1;
+    }
+    if (dup2(fd, STDERR_FILENO) < 0) {
+        close(fd);
+        close(saved);
+        return -1;
+    }
+    close(fd);
+    *saved_fd = saved;
+    return 0;
+}
+
+static void capture_stderr_end(int saved_fd) {
+    fflush(stderr);
+    if (saved_fd >= 0) {
+        dup2(saved_fd, STDERR_FILENO);
+        close(saved_fd);
+    }
+}
+
 static pid_t spawn_capture_argv_mode(const char *const argv[],
                                      const char *out_path,
                                      const char *err_path, int new_pgroup) {
@@ -651,6 +684,7 @@ static int extract_body_from_log(const char *log, char *out, size_t outsz) {
 static int write_binary_file(const char *path, const void *data, size_t len) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
+    (void)fchmod(fileno(fp), 0600);
     size_t w = fwrite(data, 1, len, fp);
     int close_rc = fclose(fp);
     return (w == len && close_rc == 0) ? 0 : -1;
@@ -664,16 +698,21 @@ static void write_fake_curl_script(const char *path) {
         "  {\n"
         "    printf 'ARGS:'\n"
         "    for a in \"$@\"; do printf ' [%s]' \"$a\"; done\n"
-        "    printf '\\nBODY:'\n"
+        "    printf '\\nCFG:'\n"
         "    cat\n"
+        "    printf '\\nBODY:'\n"
+        "    if [ -r /dev/fd/3 ]; then cat /dev/fd/3; fi\n"
         "    printf '\\nEND\\n'\n"
         "  } >> \"$log\"\n"
         "else\n"
         "  cat >/dev/null\n"
+        "  if [ -r /dev/fd/3 ]; then cat /dev/fd/3 >/dev/null; fi\n"
         "fi\n"
+        "if [ -n \"${FAKE_CURL_ENVLOG:-}\" ]; then env > \"$FAKE_CURL_ENVLOG\"; fi\n"
         "if [ -n \"${FAKE_CURL_PIDLOG:-}\" ]; then printf '%s\\n' \"$$\" >> \"$FAKE_CURL_PIDLOG\"; fi\n"
         "if [ -n \"${FAKE_CURL_SLEEP:-}\" ]; then exec sleep \"$FAKE_CURL_SLEEP\"; fi\n"
         "if [ -n \"${FAKE_CURL_BODY:-}\" ]; then printf '%s' \"$FAKE_CURL_BODY\"; fi\n"
+        "printf '\\n%s' \"${FAKE_CURL_STATUS:-200}\"\n"
         "exit \"${FAKE_CURL_EXIT:-0}\"\n");
 }
 
@@ -688,36 +727,35 @@ static void configure_fake_curl_env(const char *script, const char *log) {
     unsetenv("FAKE_CURL_EXIT");
     unsetenv("FAKE_CURL_SLEEP");
     unsetenv("FAKE_CURL_PIDLOG");
+    unsetenv("FAKE_CURL_STATUS");
+    unsetenv("FAKE_CURL_ENVLOG");
 }
 
-static void write_fake_env_restore_all(saved_env_t saved[19]) {
-    static const char *const k_names[19] = {
-        "MTRTOOL_CURL_PATH", "FAKE_CURL_LOG", "FAKE_CURL_BODY",
-        "FAKE_CURL_EXIT", "FAKE_CURL_SLEEP", "FAKE_CURL_PIDLOG",
-        "MTRTOOL_FEISHU_WEBHOOK", "MTRTOOL_FEISHU_SECRET",
-        "MTRTOOL_STORAGE_DIR", "MTRTOOL_TEST_NOW_EPOCH",
-        "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
-        "MTRTOOL_CGROUP_ROOT", "MTRTOOL_DEV_ROOT",
-        "MTRTOOL_SYS_DRM_ROOT", "MTRTOOL_NVIDIA_SMI_PATH",
-        "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT",
-        "MTRTOOL_PROC_LOADAVG"
-    };
-    for (int i = 0; i < 19; i++) restore_env_var(k_names[i], &saved[i]);
+#define FAKE_ENV_COUNT 24
+static const char *const k_fake_env_names[FAKE_ENV_COUNT] = {
+    "MTRTOOL_CURL_PATH", "FAKE_CURL_LOG", "FAKE_CURL_BODY",
+    "FAKE_CURL_EXIT", "FAKE_CURL_SLEEP", "FAKE_CURL_PIDLOG",
+    "FAKE_CURL_STATUS", "FAKE_CURL_ENVLOG", "FAKE_CURL_BIN_FILE",
+    "FAKE_OUT_FILE", "FAKE_ERR_FILE",
+    "MTRTOOL_FEISHU_WEBHOOK", "MTRTOOL_FEISHU_SECRET",
+    "MTRTOOL_STORAGE_DIR", "MTRTOOL_TEST_NOW_EPOCH",
+    "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
+    "MTRTOOL_CGROUP_ROOT", "MTRTOOL_DEV_ROOT",
+    "MTRTOOL_SYS_DRM_ROOT", "MTRTOOL_NVIDIA_SMI_PATH",
+    "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT",
+    "MTRTOOL_PROC_LOADAVG"
+};
+
+static void write_fake_env_restore_all(saved_env_t saved[FAKE_ENV_COUNT]) {
+    for (int i = 0; i < FAKE_ENV_COUNT; i++) {
+        restore_env_var(k_fake_env_names[i], &saved[i]);
+    }
 }
 
-static void save_fake_env_all(saved_env_t saved[19]) {
-    static const char *const k_names[19] = {
-        "MTRTOOL_CURL_PATH", "FAKE_CURL_LOG", "FAKE_CURL_BODY",
-        "FAKE_CURL_EXIT", "FAKE_CURL_SLEEP", "FAKE_CURL_PIDLOG",
-        "MTRTOOL_FEISHU_WEBHOOK", "MTRTOOL_FEISHU_SECRET",
-        "MTRTOOL_STORAGE_DIR", "MTRTOOL_TEST_NOW_EPOCH",
-        "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
-        "MTRTOOL_CGROUP_ROOT", "MTRTOOL_DEV_ROOT",
-        "MTRTOOL_SYS_DRM_ROOT", "MTRTOOL_NVIDIA_SMI_PATH",
-        "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT",
-        "MTRTOOL_PROC_LOADAVG"
-    };
-    for (int i = 0; i < 19; i++) saved[i] = save_env_var(k_names[i]);
+static void save_fake_env_all(saved_env_t saved[FAKE_ENV_COUNT]) {
+    for (int i = 0; i < FAKE_ENV_COUNT; i++) {
+        saved[i] = save_env_var(k_fake_env_names[i]);
+    }
 }
 
 static int write_watch_config_file(const char *path, const char *lang,
@@ -1084,6 +1122,82 @@ static void test_config_env_override(void) {
     CHECK(count == 3 && strcmp(tokens[0], "eth0") == 0 &&
           strcmp(tokens[1], "eth1") == 0 && strcmp(tokens[2], "wg0") == 0);
     CHECK(config_split_interfaces(NULL, tokens, CONFIG_MAX_INTERFACES, &count) == -1);
+}
+
+static void test_config_permission_warnings(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char path[1024], errpath[1024], text[2048], warnbuf[4096], err[512];
+    snprintf(path, sizeof(path), "%.900s/perm.ini", root);
+    snprintf(errpath, sizeof(errpath), "%.900s/stderr.txt", root);
+    saved_env_t sv_webhook = save_env_var("MTRTOOL_FEISHU_WEBHOOK");
+    saved_env_t sv_secret = save_env_var("MTRTOOL_FEISHU_SECRET");
+    config_set_warnings_enabled(1);
+    config_t cfg;
+
+    /* Env-only credentials + ordinary-permission no-credential config file:
+       the file itself has no credentials, so it must not be blamed. */
+    snprintf(text, sizeof(text),
+             "[alerts]\nenabled = false\n[alerts.feishu]\n"
+             "webhook =\nsecret =\ntimeout_seconds = 2\n");
+    CHECK(write_text_file(path, text) == 0);
+    CHECK(chmod(path, 0644) == 0);
+    setenv("MTRTOOL_FEISHU_WEBHOOK", "https://env.invalid/hook", 1);
+    setenv("MTRTOOL_FEISHU_SECRET", "env-only-secret", 1);
+    int sfd = -1;
+    CHECK(capture_stderr_begin(errpath, &sfd) == 0);
+    int rc = config_load(path, &cfg, err, sizeof(err));
+    capture_stderr_end(sfd);
+    CHECK(rc == 0);
+    CHECK(strcmp(cfg.feishu_webhook, "https://env.invalid/hook") == 0);
+    CHECK(strcmp(cfg.feishu_secret, "env-only-secret") == 0);
+    config_free(&cfg);
+    CHECK(read_text_file_test(errpath, warnbuf, sizeof(warnbuf)) >= 0);
+    CHECK(strstr(warnbuf, "contains a Feishu webhook/secret") == NULL);
+    /* Same for a root:ubuntu-style 0640 config with env-only credentials. */
+    CHECK(chmod(path, 0640) == 0);
+    CHECK(capture_stderr_begin(errpath, &sfd) == 0);
+    rc = config_load(path, &cfg, err, sizeof(err));
+    capture_stderr_end(sfd);
+    CHECK(rc == 0);
+    config_free(&cfg);
+    CHECK(read_text_file_test(errpath, warnbuf, sizeof(warnbuf)) >= 0);
+    CHECK(strstr(warnbuf, "contains a Feishu webhook/secret") == NULL);
+
+    /* File credentials with group-readable mode: warning is preserved and
+       names the file. 0600 stays quiet. */
+    unsetenv("MTRTOOL_FEISHU_WEBHOOK");
+    unsetenv("MTRTOOL_FEISHU_SECRET");
+    snprintf(text, sizeof(text),
+             "[alerts]\nenabled = false\n[alerts.feishu]\n"
+             "webhook = https://file.invalid/hook\nsecret = file-secret\n"
+             "timeout_seconds = 2\n");
+    CHECK(write_text_file(path, text) == 0);
+    CHECK(chmod(path, 0640) == 0);
+    CHECK(capture_stderr_begin(errpath, &sfd) == 0);
+    rc = config_load(path, &cfg, err, sizeof(err));
+    capture_stderr_end(sfd);
+    CHECK(rc == 0);
+    CHECK(strcmp(cfg.feishu_webhook, "https://file.invalid/hook") == 0);
+    config_free(&cfg);
+    CHECK(read_text_file_test(errpath, warnbuf, sizeof(warnbuf)) > 0);
+    CHECK(strstr(warnbuf, "contains a Feishu webhook/secret") != NULL);
+    CHECK(strstr(warnbuf, path) != NULL);
+    CHECK(chmod(path, 0600) == 0);
+    CHECK(capture_stderr_begin(errpath, &sfd) == 0);
+    rc = config_load(path, &cfg, err, sizeof(err));
+    capture_stderr_end(sfd);
+    CHECK(rc == 0);
+    config_free(&cfg);
+    CHECK(read_text_file_test(errpath, warnbuf, sizeof(warnbuf)) >= 0);
+    CHECK(strstr(warnbuf, "contains a Feishu webhook/secret") == NULL);
+
+    restore_env_var("MTRTOOL_FEISHU_WEBHOOK", &sv_webhook);
+    restore_env_var("MTRTOOL_FEISHU_SECRET", &sv_secret);
+    config_set_warnings_enabled(0);
+    remove_tree(root);
 }
 
 /* ---------------- util ---------------- */
@@ -4813,17 +4927,19 @@ static void test_i18n_extra_keys(void) {
         "alert.msg.note", "alert.msg.none",
         "feishu.test.title", "feishu.test.success", "feishu.result.ok",
         "feishu.err.webhook_missing", "feishu.err.webhook_invalid",
+        "feishu.err.webhook_insecure",
         "feishu.err.timeout_invalid", "feishu.err.busy",
         "feishu.err.curl_missing", "feishu.err.launch_failed",
         "feishu.err.sign", "feishu.err.payload_buffer",
         "feishu.err.curl_signal", "feishu.err.curl_exit_snippet",
         "feishu.err.curl_exit", "feishu.err.response_empty",
         "feishu.err.response_truncated", "feishu.err.response_nul",
+        "feishu.err.http_status", "feishu.err.http_status_missing",
         "feishu.err.response_not_ok", "feishu.err.timeout",
         "feishu.err.redacted",
         "watch.err.alerts_disabled", "watch.err.webhook_missing",
         "watch.err.webhook_invalid", "watch.err.timeout_invalid",
-        "watch.err.no_rules", "watch.err.init_failed", "watch.err.oom",
+        "watch.err.init_failed", "watch.err.oom",
         "watch.started", "watch.event.sent", "watch.event.failed"
     };
     i18n_set_lang(I18N_LANG_ZH);
@@ -5509,14 +5625,15 @@ static void test_config_apply_env_overrides(void) {
 
 static void test_feishu_sign_and_payload(void) {
     /* Known HMAC-SHA256 vector: timestamp="1700000000", secret="secret",
-     * string_to_sign = "1700000000\nsecret" (cross-checked with Python hmac). */
+     * Feishu custom bot: key = "1700000000\nsecret", message = ""
+     * (cross-checked with Python hmac). */
     char signbuf[128];
     CHECK(feishu_sign("1700000000", "secret", signbuf, sizeof(signbuf)) ==
           MTRTOOL_OK);
-    CHECK(strcmp(signbuf, "vli3/GfD4kJTUyxxBD82mmmq4rnrfhhcCjvn2rP9x7o=") == 0);
+    CHECK(strcmp(signbuf, "fiWS2+gh28DOydAv7hzONH/mDn9+b1Y4Y5ivXWXy8vA=") == 0);
     CHECK(feishu_sign("1700000000", "secret", signbuf, 44) < 0);
     CHECK(feishu_sign("1700000000", "secret", signbuf, 45) == MTRTOOL_OK);
-    CHECK(strcmp(signbuf, "vli3/GfD4kJTUyxxBD82mmmq4rnrfhhcCjvn2rP9x7o=") == 0);
+    CHECK(strcmp(signbuf, "fiWS2+gh28DOydAv7hzONH/mDn9+b1Y4Y5ivXWXy8vA=") == 0);
     CHECK(feishu_sign(NULL, "secret", signbuf, sizeof(signbuf)) < 0);
     CHECK(feishu_sign("1700000000", NULL, signbuf, sizeof(signbuf)) < 0);
     CHECK(feishu_sign("1700000000", "secret", NULL, sizeof(signbuf)) < 0);
@@ -5527,7 +5644,6 @@ static void test_feishu_sign_and_payload(void) {
     /* Webhook validation / redaction: scheme, host syntax and port syntax */
     static const char *const valid_webhooks[] = {
         "https://open.feishu.cn/open-apis/bot/v2/hook/x",
-        "http://example.invalid/hook",
         "https://example.com:443/hook",
         "https://example.com:65535/hook",
         "https://localhost:8080/hook",
@@ -5542,6 +5658,8 @@ static void test_feishu_sign_and_payload(void) {
     }
     static const char *const invalid_webhooks[] = {
         "",
+        "http://example.invalid/hook",
+        "HTTP://example.invalid/hook",
         "ftp://example.invalid/hook",
         "https://",
         "https:///path",
@@ -5676,7 +5794,9 @@ static void test_feishu_sign_and_payload(void) {
                                       sizeof(buf)) == MTRTOOL_OK);
     CHECK(json_is_valid(buf));
     CHECK(strstr(buf, "\"timestamp\":\"1700000000\"") != NULL);
-    CHECK(strstr(buf, "\"sign\":\"vli3/GfD4kJTUyxxBD82mmmq4rnrfhhcCjvn2rP9x7o=\"") != NULL);
+    CHECK(strstr(buf,
+                 "\"sign\":\"fiWS2+gh28DOydAv7hzONH/mDn9+b1Y4Y5ivXWXy8vA=\"") !=
+          NULL);
     char ts[64], sig[128], expect[128];
     CHECK(json_extract_string_field(buf, "timestamp", ts, sizeof(ts)) == 1);
     CHECK(strcmp(ts, "1700000000") == 0);
@@ -5745,7 +5865,7 @@ static void test_feishu_sign_and_payload(void) {
 /* ---------------- v0.3 Feishu send / fake curl tests ---------------- */
 
 static void test_feishu_send_fake_curl(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     char tmpdir[512];
     char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
@@ -5785,6 +5905,15 @@ static void test_feishu_send_fake_curl(void) {
              "ftp://example.invalid/hook");
     CHECK(feishu_send_test(&badcfg, err, sizeof(err)) < 0);
     CHECK(strstr(err, "invalid Feishu webhook") != NULL);
+    snprintf(badcfg.feishu_webhook, sizeof(badcfg.feishu_webhook), "%s",
+             "http://example.invalid/hook");
+    CHECK(feishu_send_test(&badcfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "https://") != NULL);
+    CHECK(strstr(err, "insecure http:// is rejected") != NULL);
+    snprintf(badcfg.language, sizeof(badcfg.language), "%s", "zh");
+    CHECK(feishu_send_test(&badcfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "https://") != NULL);
+    snprintf(badcfg.language, sizeof(badcfg.language), "%s", "en");
     snprintf(badcfg.feishu_webhook, sizeof(badcfg.feishu_webhook), "%s",
              "https://example.invalid/a b");
     CHECK(feishu_send_test(&badcfg, err, sizeof(err)) < 0);
@@ -5831,13 +5960,21 @@ static void test_feishu_send_fake_curl(void) {
     CHECK(strstr(outbuf, "example.invalid") == NULL);
     char logbuf[65536];
     CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
+    CHECK(strstr(logbuf, "ARGS: [-q]") == logbuf);
+    CHECK(strstr(logbuf, "[--globoff]") != NULL);
+    CHECK(strstr(logbuf, "[--proto] [=https]") != NULL);
+    CHECK(strstr(logbuf, "[--proto-redir] [=https]") != NULL);
+    CHECK(strstr(logbuf, "[--max-redirs] [0]") != NULL);
     CHECK(strstr(logbuf, "[--silent]") != NULL);
     CHECK(strstr(logbuf, "[--show-error]") != NULL);
     CHECK(strstr(logbuf, "[--max-time] [2]") != NULL);
     CHECK(strstr(logbuf, "[-X] [POST]") != NULL);
     CHECK(strstr(logbuf, "[Content-Type: application/json]") != NULL);
-    CHECK(strstr(logbuf, "[--data-binary] [@-]") != NULL);
-    CHECK(strstr(logbuf, "[https://example.invalid/hook?token=wsecret]") != NULL);
+    CHECK(strstr(logbuf, "[-K] [-]") != NULL);
+    CHECK(strstr(logbuf, "[--data-binary] [@/dev/fd/3]") != NULL);
+    CHECK(strstr(logbuf, "[https://example.invalid/hook?token=wsecret]") == NULL);
+    CHECK(strstr(logbuf, "CFG:url = \"https://example.invalid/hook?token=wsecret\"") != NULL);
+    CHECK(strstr(logbuf, "topsecret123") == NULL);
     char body[16384];
     CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
     CHECK(json_is_valid(body));
@@ -5854,6 +5991,77 @@ static void test_feishu_send_fake_curl(void) {
     CHECK(json_extract_string_field(body, "sign", sig, sizeof(sig)) == 1);
     CHECK(feishu_sign(ts, "topsecret123", expect, sizeof(expect)) == MTRTOOL_OK);
     CHECK(strcmp(sig, expect) == 0);
+
+    /* Transport hardening: HTTP status participates in delivery judgement and
+     * the curl child gets a minimal environment (no credentials). */
+    {
+        char envlog[1024];
+        snprintf(envlog, sizeof(envlog), "%.900s/curl.env", root);
+        saved_env_t sv_proxy = save_env_var("https_proxy");
+        saved_env_t sv_unrelated = save_env_var("UNRELATED_TEST_SECRET");
+        setenv("FAKE_CURL_ENVLOG", envlog, 1);
+        setenv("https_proxy", "http://proxy.invalid:3128", 1);
+        setenv("UNRELATED_TEST_SECRET", "must-not-leak", 1);
+        setenv("MTRTOOL_FEISHU_SECRET", "envsecret-should-not-pass", 1);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        setenv("FAKE_CURL_STATUS", "500", 1);
+        unsetenv("FAKE_CURL_EXIT");
+        err[0] = '\0';
+        rc = feishu_send_test(&cfg, err, sizeof(err));
+        CHECK(rc < 0);
+        CHECK(strstr(err, "HTTP status 500") != NULL);
+        CHECK(strstr(err, "topsecret123") == NULL);
+        char envbuf[16384];
+        CHECK(read_text_file_test(envlog, envbuf, sizeof(envbuf)) > 0);
+        CHECK(strstr(envbuf, "PATH=") != NULL);
+        CHECK(strstr(envbuf, "https_proxy=http://proxy.invalid:3128") != NULL);
+        CHECK(strstr(envbuf, "FAKE_CURL_STATUS=500") != NULL);
+        CHECK(strstr(envbuf, "MTRTOOL_FEISHU_WEBHOOK=") == NULL);
+        CHECK(strstr(envbuf, "MTRTOOL_FEISHU_SECRET=") == NULL);
+        CHECK(strstr(envbuf, "MTRTOOL_CURL_PATH=") == NULL);
+        CHECK(strstr(envbuf, "UNRELATED_TEST_SECRET=") == NULL);
+        CHECK(strstr(envbuf, "HOME=") == NULL);
+        CHECK(strstr(envbuf, "envsecret-should-not-pass") == NULL);
+
+        /* Redirects are not followed and non-2xx statuses never succeed even
+         * with a Feishu success-shaped body. */
+        setenv("FAKE_CURL_STATUS", "302", 1);
+        err[0] = '\0';
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "HTTP status 302") != NULL);
+        setenv("FAKE_CURL_STATUS", "201", 1);
+        setenv("FAKE_CURL_BODY", "{\"code\":0}", 1);
+        int saved_stdout2 = -1;
+        CHECK(capture_stdout_begin(outfile, &saved_stdout2) == 0);
+        rc = feishu_send_test(&cfg, err, sizeof(err));
+        capture_stdout_end(saved_stdout2);
+        CHECK(rc == MTRTOOL_OK);
+        unsetenv("FAKE_CURL_STATUS");
+        unsetenv("FAKE_CURL_ENVLOG");
+        restore_env_var("https_proxy", &sv_proxy);
+        restore_env_var("UNRELATED_TEST_SECRET", &sv_unrelated);
+        unsetenv("MTRTOOL_FEISHU_SECRET");
+        unsetenv("FAKE_CURL_BODY");
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+    }
+
+    /* Missing/malformed HTTP status suffix is a failure even with exit 0 and
+       a valid success-shaped JSON body. */
+    {
+        char nostatus[1024];
+        snprintf(nostatus, sizeof(nostatus), "%.900s/nostatus_curl.sh", root);
+        write_exec_script(nostatus,
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '%s' '{\"code\":0,\"msg\":\"success\"}'\n"
+            "exit 0\n");
+        saved_env_t sv_curl = save_env_var("MTRTOOL_CURL_PATH");
+        setenv("MTRTOOL_CURL_PATH", nostatus, 1);
+        err[0] = '\0';
+        CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+        CHECK(strstr(err, "no valid HTTP status") != NULL);
+        restore_env_var("MTRTOOL_CURL_PATH", &sv_curl);
+    }
 
     /* Strict JSON response validation: require valid JSON with top-level
      * numeric code == 0 or StatusCode == 0; reject nested/string/malformed. */
@@ -5919,7 +6127,7 @@ static void test_feishu_send_fake_curl(void) {
     write_exec_script(binscript,
         "#!/bin/sh\n"
         "cat >/dev/null\n"
-        "cat \"${FAKE_CURL_BIN_FILE}\"\n");
+        "cat \"${FAKE_CURL_BIN_FILE}\"\nprintf '\\n200'\n");
     setenv("MTRTOOL_CURL_PATH", binscript, 1);
     setenv("FAKE_CURL_BIN_FILE", binfile, 1);
     char bigbody[6000];
@@ -6017,7 +6225,7 @@ static void test_feishu_send_fake_curl(void) {
         write_exec_script(stream_script,
             "#!/bin/sh\n"
             "cat >/dev/null\n"
-            "printf '%s' '{\"code\":0,\"msg\":\"success\"}' >&2\n"
+            "printf '\\n200'\nprintf '%s' '{\"code\":0,\"msg\":\"success\"}' >&2\n"
             "exit 0\n");
         setenv("MTRTOOL_CURL_PATH", stream_script, 1);
         err[0] = '\0';
@@ -6028,7 +6236,7 @@ static void test_feishu_send_fake_curl(void) {
         write_exec_script(stream_script,
             "#!/bin/sh\n"
             "cat >/dev/null\n"
-            "printf '%s' '{\"code\":0}'\n"
+            "printf '%s' '{\"code\":0}'\nprintf '\\n200'\n"
             "printf '%s' 'diagnostic warning' >&2\n"
             "exit 0\n");
         CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
@@ -6039,7 +6247,7 @@ static void test_feishu_send_fake_curl(void) {
         write_exec_script(stream_script,
             "#!/bin/sh\n"
             "cat >/dev/null\n"
-            "printf '%s' '{\"code\":0}'\n"
+            "printf '%s' '{\"code\":0}'\nprintf '\\n200'\n"
             "printf '%s' '{\"code\":1}' >&2\n"
             "exit 0\n");
         CHECK(capture_stdout_begin(outfile, &saved_stdout) == 0);
@@ -6078,6 +6286,7 @@ static void test_feishu_send_fake_curl(void) {
                 "#!/bin/sh\n"
                 "cat >/dev/null\n"
                 "cat \"$FAKE_OUT_FILE\"\n"
+                "printf '\\n200'\n"
                 "cat \"$FAKE_ERR_FILE\" >&2\n");
             setenv("FAKE_OUT_FILE", binfile, 1);
             setenv("FAKE_ERR_FILE", errbig, 1);
@@ -6224,6 +6433,26 @@ static void test_feishu_send_fake_curl(void) {
     CHECK(strstr(body, "90.00") != NULL);
     CHECK(strstr(body, "Note: FIRING") != NULL);
 
+    /* Async alert entry point also rejects HTTP 500 + success-shaped JSON. */
+    setenv("FAKE_CURL_STATUS", "500", 1);
+    setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+    unsetenv("FAKE_CURL_EXIT");
+    err[0] = '\0';
+    CHECK(feishu_send_alert(&cfg, &alert, err, sizeof(err)) == MTRTOOL_OK);
+    done = 0;
+    for (int i = 0; i < 300; i++) {
+        if (feishu_poll_async() == 1) {
+            done = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    CHECK(done == 1);
+    CHECK(feishu_async_state() == FEISHU_ASYNC_FAILED);
+    CHECK(strstr(feishu_async_message(), "HTTP status 500") != NULL);
+    unsetenv("FAKE_CURL_STATUS");
+    setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+
     /* Async cancel kills and reaps an in-flight child (no lingering pid). */
     CHECK(write_text_file(log, "") == 0);
     CHECK(write_text_file(pidlog, "") == 0);
@@ -6336,14 +6565,14 @@ static void test_cli_help_version(void) {
     snprintf(err, sizeof(err), "%.900s/err.txt", root);
     char buf[16384];
 
-    const char *v_argv[] = {"./mtrtool", "--version", NULL};
+    const char *v_argv[] = {MTRTOOL_TEST_BIN, "--version", NULL};
     int code = -1, sig = 0;
     CHECK(run_mtrtool_capture_helper(v_argv, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, buf, sizeof(buf)) > 0);
-    CHECK(strstr(buf, "mtrtool 0.5.1") != NULL);
+    CHECK(strstr(buf, "mtrtool 0.5.3") != NULL);
 
-    const char *h_en[] = {"./mtrtool", "--help", "--lang", "en", NULL};
+    const char *h_en[] = {MTRTOOL_TEST_BIN, "--help", "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(h_en, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, buf, sizeof(buf)) > 0);
@@ -6355,7 +6584,7 @@ static void test_cli_help_version(void) {
     CHECK(strstr(buf, "v0.3") == NULL);
     CHECK(strstr(buf, "not implemented") == NULL);
 
-    const char *h_zh[] = {"./mtrtool", "--help", "--lang", "zh", NULL};
+    const char *h_zh[] = {MTRTOOL_TEST_BIN, "--help", "--lang", "zh", NULL};
     CHECK(run_mtrtool_capture_helper(h_zh, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, buf, sizeof(buf)) > 0);
@@ -6368,7 +6597,7 @@ static void test_cli_help_version(void) {
 }
 
 static void test_feishu_cli_integration(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -6410,7 +6639,7 @@ static void test_feishu_cli_integration(void) {
     setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
     unsetenv("FAKE_CURL_EXIT");
     unsetenv("FAKE_CURL_SLEEP");
-    const char *argv_en[] = {"./mtrtool", "test-feishu", "--config", cfg_en, NULL};
+    const char *argv_en[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config", cfg_en, NULL};
     CHECK(run_mtrtool_capture_helper(argv_en, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) > 0);
@@ -6421,6 +6650,12 @@ static void test_feishu_cli_integration(void) {
     CHECK(strstr(errbuf, "clisecretval") == NULL);
     CHECK(strstr(errbuf, "example.invalid/hook") == NULL);
     CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
+    CHECK(strstr(logbuf, "ARGS: [-q]") == logbuf);
+    CHECK(strstr(logbuf, "[https://example.invalid/hook?token=clisecret]") ==
+          NULL);
+    CHECK(strstr(logbuf,
+                 "url = \"https://example.invalid/hook?token=clisecret\"") !=
+          NULL);
     CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
     CHECK(json_is_valid(body));
     CHECK(strstr(body, "mtrtool test message") != NULL);
@@ -6428,7 +6663,7 @@ static void test_feishu_cli_integration(void) {
 
     /* test-feishu zh success */
     CHECK(write_text_file(log, "") == 0);
-    const char *argv_zh[] = {"./mtrtool", "test-feishu", "--config", cfg_zh, NULL};
+    const char *argv_zh[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config", cfg_zh, NULL};
     CHECK(run_mtrtool_capture_helper(argv_zh, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) > 0);
@@ -6437,6 +6672,18 @@ static void test_feishu_cli_integration(void) {
     CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
     CHECK(json_is_valid(body));
     CHECK(strstr(body, "mtrtool 测试消息") != NULL);
+
+    /* test-feishu HTTP non-2xx with success-shaped body fails (exit 1). */
+    CHECK(write_text_file(log, "") == 0);
+    setenv("FAKE_CURL_STATUS", "500", 1);
+    setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+    unsetenv("FAKE_CURL_EXIT");
+    CHECK(run_mtrtool_capture_helper(argv_en, 5000, out, err, &code, &sig));
+    CHECK(code == 1 && sig == 0);
+    CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
+    CHECK(strstr(errbuf, "HTTP status 500") != NULL);
+    CHECK(strstr(errbuf, "clisecretval") == NULL);
+    unsetenv("FAKE_CURL_STATUS");
 
     /* test-feishu en failure: exit 1, localized redacted stderr */
     setenv("FAKE_CURL_EXIT", "1", 1);
@@ -6467,7 +6714,7 @@ static void test_feishu_cli_integration(void) {
      * error before spawning curl (en and zh). */
     unsetenv("FAKE_CURL_EXIT");
     CHECK(write_text_file(log, "") == 0);
-    const char *argv_badhost_en[] = {"./mtrtool", "test-feishu", "--config",
+    const char *argv_badhost_en[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config",
                                      cfg_badhost_en, NULL};
     CHECK(run_mtrtool_capture_helper(argv_badhost_en, 5000, out, err, &code,
                                      &sig));
@@ -6477,7 +6724,7 @@ static void test_feishu_cli_integration(void) {
     CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
     CHECK(strstr(errbuf, "invalid Feishu webhook URL") != NULL);
     CHECK(strstr(errbuf, "clisecretval") == NULL);
-    const char *argv_badhost_zh[] = {"./mtrtool", "test-feishu", "--config",
+    const char *argv_badhost_zh[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config",
                                      cfg_badhost_zh, NULL};
     CHECK(run_mtrtool_capture_helper(argv_badhost_zh, 5000, out, err, &code,
                                      &sig));
@@ -6494,7 +6741,7 @@ static void test_feishu_cli_integration(void) {
 /* ---------------- v0.3 watch integration tests ---------------- */
 
 static void test_watch_integration(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -6557,7 +6804,7 @@ static void test_watch_integration(void) {
      * no-rules configs start the daemon (recording warnings/failures) instead
      * of failing preconditions; storage is disabled in these configs. */
     {
-        const char *off_argv[] = {"./mtrtool", "watch", "--config", cfg_off,
+        const char *off_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config", cfg_off,
                                   NULL};
         pid_t p = spawn_capture_argv(off_argv, out, err);
         CHECK(p > 0);
@@ -6572,7 +6819,7 @@ static void test_watch_integration(void) {
         CHECK(strstr(errbuf, "example.invalid") == NULL);
     }
     {
-        const char *off_zh_argv[] = {"./mtrtool", "watch", "--config",
+        const char *off_zh_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config",
                                      cfg_off_zh, NULL};
         pid_t p = spawn_capture_argv(off_zh_argv, out, err);
         CHECK(p > 0);
@@ -6582,7 +6829,7 @@ static void test_watch_integration(void) {
         CHECK(code == 0 && sig == 0);
     }
     {
-        const char *noweb_argv[] = {"./mtrtool", "watch", "--config", cfg_noweb,
+        const char *noweb_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config", cfg_noweb,
                                     NULL};
         pid_t p = spawn_capture_argv(noweb_argv, out, err);
         CHECK(p > 0);
@@ -6596,7 +6843,7 @@ static void test_watch_integration(void) {
         CHECK(strstr(errbuf, "alert send failed") != NULL);
     }
     {
-        const char *badurl_argv[] = {"./mtrtool", "watch", "--config",
+        const char *badurl_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config",
                                      cfg_badurl, NULL};
         pid_t p = spawn_capture_argv(badurl_argv, out, err);
         CHECK(p > 0);
@@ -6606,7 +6853,7 @@ static void test_watch_integration(void) {
         CHECK(code == 0 && sig == 0);
     }
     {
-        const char *badhost_argv[] = {"./mtrtool", "watch", "--config",
+        const char *badhost_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config",
                                       cfg_badhost_en, NULL};
         pid_t p = spawn_capture_argv(badhost_argv, out, err);
         CHECK(p > 0);
@@ -6618,7 +6865,7 @@ static void test_watch_integration(void) {
         CHECK(strstr(errbuf, "execution failed") == NULL);
     }
     {
-        const char *badhost_zh_argv[] = {"./mtrtool", "watch", "--config",
+        const char *badhost_zh_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config",
                                          cfg_badhost_zh, NULL};
         pid_t p = spawn_capture_argv(badhost_zh_argv, out, err);
         CHECK(p > 0);
@@ -6628,7 +6875,7 @@ static void test_watch_integration(void) {
         CHECK(code == 0 && sig == 0);
     }
     {
-        const char *norules_argv[] = {"./mtrtool", "watch", "--config",
+        const char *norules_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config",
                                       cfg_norules, NULL};
         pid_t p = spawn_capture_argv(norules_argv, out, err);
         CHECK(p > 0);
@@ -6648,7 +6895,7 @@ static void test_watch_integration(void) {
     unsetenv("FAKE_CURL_EXIT");
     unsetenv("FAKE_CURL_SLEEP");
     setenv("FAKE_CURL_PIDLOG", pidlog, 1);
-    const char *watch_argv[] = {"./mtrtool", "watch", "--config", cfg_en, NULL};
+    const char *watch_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config", cfg_en, NULL};
     pid_t pid = spawn_capture_argv(watch_argv, out, err);
     CHECK(pid > 0);
     CHECK(wait_file_contains(err, "alert sent: rule=Memory event=FIRING level=WARN", 9000));
@@ -6660,7 +6907,9 @@ static void test_watch_integration(void) {
     CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
     CHECK(strstr(logbuf, "[--max-time] [2]") != NULL);
     CHECK(strstr(logbuf, "[Content-Type: application/json]") != NULL);
-    CHECK(strstr(logbuf, "[https://example.invalid/hook?token=watchsecret]") != NULL);
+    CHECK(strstr(logbuf, "[https://example.invalid/hook?token=watchsecret]") == NULL);
+    CHECK(strstr(logbuf,
+                 "url = \"https://example.invalid/hook?token=watchsecret\"") != NULL);
     CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
     CHECK(json_is_valid(body));
     CHECK(strstr(body, "\"msg_type\":\"text\"") != NULL);
@@ -6754,7 +7003,7 @@ static void test_watch_integration(void) {
 
     /* zh warning text for disabled alerts was checked above; sanity check the
      * zh watch start message too by running briefly and sending SIGINT. */
-    const char *watch_zh_argv[] = {"./mtrtool", "watch", "--config", cfg_zh, NULL};
+    const char *watch_zh_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config", cfg_zh, NULL};
     pid_t pid4 = spawn_capture_argv(watch_zh_argv, out, err);
     CHECK(pid4 > 0);
     CHECK(wait_file_contains(err, "daemon 已启动", 3000));
@@ -6768,7 +7017,7 @@ static void test_watch_integration(void) {
 /* ---------------- v0.3 default-config env fallback tests ---------------- */
 
 static void test_default_config_env_fallback(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     saved_env_t saved_home = save_env_var("HOME");
     char tmpdir[512];
@@ -6805,7 +7054,7 @@ static void test_default_config_env_fallback(void) {
 
     /* No default config file exists under HOME: test-feishu must work from
      * env-only credentials (default config fallback applies env overrides). */
-    const char *test_argv[] = {"./mtrtool", "test-feishu", NULL};
+    const char *test_argv[] = {MTRTOOL_TEST_BIN, "test-feishu", NULL};
     int code = -1, sig = 0;
     CHECK(run_mtrtool_capture_helper(test_argv, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
@@ -6818,7 +7067,9 @@ static void test_default_config_env_fallback(void) {
     CHECK(strstr(errbuf, "example.invalid/hook") == NULL);
     CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
     CHECK(strstr(logbuf,
-                 "[https://example.invalid/hook?token=envtoken]") != NULL);
+                 "[https://example.invalid/hook?token=envtoken]") == NULL);
+    CHECK(strstr(logbuf,
+                 "url = \"https://example.invalid/hook?token=envtoken\"") != NULL);
     CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
     CHECK(json_is_valid(body));
     char ts[64], sigv[128], expect[128];
@@ -6829,7 +7080,7 @@ static void test_default_config_env_fallback(void) {
 
     /* Explicit --lang overrides even the default-config fallback language. */
     CHECK(write_text_file(log, "") == 0);
-    const char *test_argv_en[] = {"./mtrtool", "test-feishu", "--lang", "en",
+    const char *test_argv_en[] = {MTRTOOL_TEST_BIN, "test-feishu", "--lang", "en",
                                   NULL};
     CHECK(run_mtrtool_capture_helper(test_argv_en, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
@@ -6848,7 +7099,7 @@ static void test_default_config_env_fallback(void) {
     memset(big, 'c', sizeof(big) - 1);
     big[sizeof(big) - 1] = '\0';
     setenv("MTRTOOL_FEISHU_WEBHOOK", big, 1);
-    const char *watch_fallback_argv[] = {"./mtrtool", "watch", "--lang", "en",
+    const char *watch_fallback_argv[] = {MTRTOOL_TEST_BIN, "watch", "--lang", "en",
                                          NULL};
     CHECK(run_mtrtool_capture_helper(watch_fallback_argv, 4000, out, err, &code,
                                      &sig));
@@ -6865,7 +7116,7 @@ static void test_default_config_env_fallback(void) {
     CHECK(write_watch_config_file(cfg, "en", 1, "", "", 1, 0.1, 99.0, 1, 60) ==
           0);
     CHECK(write_text_file(log, "") == 0);
-    const char *watch_env_argv[] = {"./mtrtool", "watch", "--config", cfg, NULL};
+    const char *watch_env_argv[] = {MTRTOOL_TEST_BIN, "watch", "--config", cfg, NULL};
     pid_t pid = spawn_capture_argv(watch_env_argv, out, err);
     CHECK(pid > 0);
     CHECK(wait_file_contains(err,
@@ -6879,7 +7130,9 @@ static void test_default_config_env_fallback(void) {
     CHECK(strstr(errbuf, "example.invalid/hook") == NULL);
     CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
     CHECK(strstr(logbuf,
-                 "[https://example.invalid/hook?token=envtoken]") != NULL);
+                 "[https://example.invalid/hook?token=envtoken]") == NULL);
+    CHECK(strstr(logbuf,
+                 "url = \"https://example.invalid/hook?token=envtoken\"") != NULL);
     CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
     CHECK(json_is_valid(body));
     CHECK(json_extract_string_field(body, "sign", sigv, sizeof(sigv)) == 1);
@@ -6894,7 +7147,7 @@ static void test_default_config_env_fallback(void) {
 /* ---------------- v0.3 --lang runtime override tests ---------------- */
 
 static void test_lang_override_runtime(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -6947,7 +7200,7 @@ static void test_lang_override_runtime(void) {
 
     /* test-feishu: config language=zh + --lang en -> English output/body */
     CHECK(write_text_file(log, "") == 0);
-    const char *tf_zh_en[] = {"./mtrtool", "test-feishu", "--config",
+    const char *tf_zh_en[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config",
                               cfg_feishu_zh, "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(tf_zh_en, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
@@ -6964,7 +7217,7 @@ static void test_lang_override_runtime(void) {
 
     /* test-feishu: config language=en + --lang zh -> Chinese output/body */
     CHECK(write_text_file(log, "") == 0);
-    const char *tf_en_zh[] = {"./mtrtool", "test-feishu", "--config",
+    const char *tf_en_zh[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config",
                               cfg_feishu_en, "--lang", "zh", NULL};
     CHECK(run_mtrtool_capture_helper(tf_en_zh, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
@@ -6980,7 +7233,7 @@ static void test_lang_override_runtime(void) {
     CHECK(strstr(body, "Host: ") == NULL);
 
     /* test-feishu error localization also follows --lang override. */
-    const char *tf_noweb_zh_en[] = {"./mtrtool", "test-feishu", "--config",
+    const char *tf_noweb_zh_en[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config",
                                     cfg_feishu_noweb_zh, "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(tf_noweb_zh_en, 5000, out, err, &code,
                                      &sig));
@@ -6990,7 +7243,7 @@ static void test_lang_override_runtime(void) {
     CHECK(strstr(errbuf, "webhook is not configured") != NULL);
     CHECK(strstr(errbuf, "执行失败") == NULL);
     CHECK(strstr(errbuf, "飞书 webhook 未配置") == NULL);
-    const char *tf_noweb_en_zh[] = {"./mtrtool", "test-feishu", "--config",
+    const char *tf_noweb_en_zh[] = {MTRTOOL_TEST_BIN, "test-feishu", "--config",
                                     cfg_feishu_noweb_en, "--lang", "zh", NULL};
     CHECK(run_mtrtool_capture_helper(tf_noweb_en_zh, 5000, out, err, &code,
                                      &sig));
@@ -7002,7 +7255,7 @@ static void test_lang_override_runtime(void) {
 
     /* watch: config language=zh + --lang en -> English logs and payload */
     CHECK(write_text_file(log, "") == 0);
-    const char *watch_zh_en[] = {"./mtrtool", "watch", "--config",
+    const char *watch_zh_en[] = {MTRTOOL_TEST_BIN, "watch", "--config",
                                  cfg_watch_zh, "--lang", "en", NULL};
     pid_t pid = spawn_capture_argv(watch_zh_en, out, err);
     CHECK(pid > 0);
@@ -7029,7 +7282,7 @@ static void test_lang_override_runtime(void) {
 
     /* watch: config language=en + --lang zh -> Chinese logs and payload */
     CHECK(write_text_file(log, "") == 0);
-    const char *watch_en_zh[] = {"./mtrtool", "watch", "--config",
+    const char *watch_en_zh[] = {MTRTOOL_TEST_BIN, "watch", "--config",
                                  cfg_watch_en, "--lang", "zh", NULL};
     pid = spawn_capture_argv(watch_en_zh, out, err);
     CHECK(pid > 0);
@@ -7892,6 +8145,43 @@ static void test_storage_files(void) {
     CHECK(near(trc.first_cpu, 11.0) && near(trc.last_cpu, 33.0));
     CHECK(trs.trailing_partial_bytes == 0);
 
+    /* First-write header short write (ENOSPC simulation): roll back the new
+       file to size 0 while holding the lock so the next append retries a
+       clean header; pre-existing non-empty short files stay CORRUPT. */
+    char hdrdir[1200], hdrpath[1300];
+    snprintf(hdrdir, sizeof(hdrdir), "%s/headershort", root);
+    CHECK(storage_ensure_dirs(hdrdir, err, sizeof(err)) == STORAGE_OK);
+    fmt_path_buf(hdrpath, sizeof(hdrpath), "%s/history/host-20261222.bin",
+                 hdrdir);
+    storage_host_record_t hdrrec = host_rec_default(d2, 44.0, 1.0, 1.0);
+    saved_env_t s_hdr = save_env_var("MTRTOOL_TEST_HEADER_SHORT_WRITE");
+    setenv("MTRTOOL_TEST_HEADER_SHORT_WRITE", "1", 1);
+    CHECK(storage_append_host(hdrdir, &hdrrec) == STORAGE_ERR_IO);
+    CHECK(file_size_test(hdrpath) == 0);
+    unsetenv("MTRTOOL_TEST_HEADER_SHORT_WRITE");
+    CHECK(storage_append_host(hdrdir, &hdrrec) == STORAGE_OK);
+    CHECK(file_size_test(hdrpath) ==
+          (long)(STORAGE_HEADER_SIZE + STORAGE_HOST_RECORD_SIZE));
+    host_collect_t hdrc;
+    memset(&hdrc, 0, sizeof(hdrc));
+    storage_read_stats_t hdrs;
+    storage_read_stats_reset(&hdrs);
+    CHECK(storage_read_host_range(hdrdir, d2 - 10, d2 + 10, collect_host_cb,
+                                  &hdrc, &hdrs) == STORAGE_OK);
+    CHECK(hdrc.count == 1 && near(hdrc.first_cpu, 44.0));
+    restore_env_var("MTRTOOL_TEST_HEADER_SHORT_WRITE", &s_hdr);
+    /* A pre-existing non-empty file shorter than the header is still
+       rejected as corrupt (not silently truncated). */
+    char badhdr[1200], badhdrpath[1300];
+    snprintf(badhdr, sizeof(badhdr), "%s/headercorrupt", root);
+    CHECK(storage_ensure_dirs(badhdr, err, sizeof(err)) == STORAGE_OK);
+    fmt_path_buf(badhdrpath, sizeof(badhdrpath),
+                 "%s/history/host-20261222.bin", badhdr);
+    const uint8_t shortjunk[6] = {1, 2, 3, 4, 5, 6};
+    CHECK(write_binary_file(badhdrpath, shortjunk, sizeof(shortjunk)) == 0);
+    CHECK(storage_append_host(badhdr, &hdrrec) == STORAGE_ERR_CORRUPT);
+    CHECK(file_size_test(badhdrpath) == (long)sizeof(shortjunk));
+
     /* Event JSONL always valid UTF-8/JSON even with invalid/truncated bytes. */
     char sandir[1200];
     snprintf(sandir, sizeof(sandir), "%s/sanitize", root);
@@ -8287,6 +8577,7 @@ static void test_storage_files(void) {
         fmt_path_buf(bmpath, sizeof(bmpath), "%s/meta/services.tsv", abm);
         FILE *mf = fopen(bmpath, "wb");
         CHECK(mf != NULL);
+        if (mf) (void)fchmod(fileno(mf), 0600);
         for (int i = 0; i < 4000; i++) {
             char h[STORAGE_HASH_HEX_SIZE];
             snprintf(h, sizeof(h), "%016x", (unsigned)(i + 1));
@@ -8650,6 +8941,7 @@ static void test_storage_cleanup(void) {
         const int big_stale = 50;
         FILE *mf = fopen(bigmeta, "wb");
         CHECK(mf != NULL);
+        if (mf) (void)fchmod(fileno(mf), 0600);
         for (int i = 0; i < big_retained; i++) {
             char hash[STORAGE_HASH_HEX_SIZE];
             snprintf(hash, sizeof(hash), "%016x", (unsigned)(i + 1));
@@ -9276,7 +9568,7 @@ static int run_export_cli(const char *const argv[], const char *out,
 }
 
 static void test_history_export(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -9445,7 +9737,7 @@ static void test_history_export(void) {
     int code;
     /* Host 1h CSV: header + 2 rows, "--" for unavailable fields, local time. */
     snprintf(cmdpath, sizeof(cmdpath), "%s", csv);
-    const char *e1[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *e1[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                         "1h", "--type", "host", "--out", cmdpath, NULL};
     code = run_export_cli(e1, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 0);
@@ -9463,11 +9755,11 @@ static void test_history_export(void) {
     CHECK(strstr(csvbuf, ",--,--,--,5,") != NULL);
 
     /* Preset 24h includes -- and 7d; old record outside 7d excluded. */
-    const char *e24[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *e24[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                          "24h", "--type", "host", "--out", csv, NULL};
     CHECK(run_export_cli(e24, out, err, errbuf, sizeof(errbuf)) == 0);
     CHECK(count_file_lines(csv) == 4);
-    const char *e7[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *e7[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                         "7d", "--type", "host", "--out", csv, NULL};
     CHECK(run_export_cli(e7, out, err, errbuf, sizeof(errbuf)) == 0);
     CHECK(count_file_lines(csv) == 5);
@@ -9477,7 +9769,7 @@ static void test_history_export(void) {
     char from_s[32], to_s[32];
     snprintf(from_s, sizeof(from_s), "%lld", (long long)(now - 500));
     snprintf(to_s, sizeof(to_s), "%lld", (long long)(now - 150));
-    const char *e_custom[] = {"./mtrtool", "export", "--config", cfg,
+    const char *e_custom[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                               "--from", from_s, "--to", to_s, "--type", "host",
                               "--out", csv, NULL};
     CHECK(run_export_cli(e_custom, out, err, errbuf, sizeof(errbuf)) == 0);
@@ -9485,14 +9777,14 @@ static void test_history_export(void) {
     char iso_from[32], iso_to[32];
     util_format_local_datetime(now - 500, iso_from, sizeof(iso_from));
     util_format_local_datetime(now - 150, iso_to, sizeof(iso_to));
-    const char *e_iso[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_iso[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                            iso_from, "--to", iso_to, "--type", "host", "--out",
                            csv, NULL};
     CHECK(run_export_cli(e_iso, out, err, errbuf, sizeof(errbuf)) == 0);
     CHECK(count_file_lines(csv) == 2);
 
     /* Disk all and --name filtering. */
-    const char *ed_all[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *ed_all[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                             "1h", "--type", "disk", "--out", csv, NULL};
     CHECK(run_export_cli(ed_all, out, err, errbuf, sizeof(errbuf)) == 0);
     CHECK(read_text_file_test(csv, csvbuf, sizeof(csvbuf)) > 0);
@@ -9502,7 +9794,7 @@ static void test_history_export(void) {
     CHECK(count_file_lines(csv) == 4);
     CHECK(strstr(csvbuf, ",vda,11.5,") != NULL);
     CHECK(strstr(csvbuf, ",vdb,99.5,") != NULL);
-    const char *ed_one[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *ed_one[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                             "1h", "--type", "disk", "--name", "vda", "--out",
                             csv, NULL};
     CHECK(run_export_cli(ed_one, out, err, errbuf, sizeof(errbuf)) == 0);
@@ -9511,7 +9803,7 @@ static void test_history_export(void) {
     CHECK(strstr(csvbuf, ",vdb,") == NULL);
 
     /* Mount CSV escaping, stale marker and --name by key/hash. */
-    const char *em_all[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *em_all[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                             "1h", "--type", "mount", "--out", csv, NULL};
     CHECK(run_export_cli(em_all, out, err, errbuf, sizeof(errbuf)) == 0);
     CHECK(read_text_file_test(csv, csvbuf, sizeof(csvbuf)) > 0);
@@ -9523,7 +9815,7 @@ static void test_history_export(void) {
     CHECK(strstr(csvbuf, "\"/mnt/my,data \"\"q\"\"\"") != NULL);
     CHECK(strstr(csvbuf, "\"My, \"\"Data\"\"\"") != NULL);
     CHECK(strstr(csvbuf, ",--,--,--,--,1") != NULL);
-    const char *em_key[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *em_key[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                             "1h", "--type", "mount", "--name", mk2, "--out",
                             csv, NULL};
     CHECK(run_export_cli(em_key, out, err, errbuf, sizeof(errbuf)) == 0);
@@ -9531,7 +9823,7 @@ static void test_history_export(void) {
     CHECK(read_text_file_test(csv, csvbuf, sizeof(csvbuf)) > 0);
     CHECK(strstr(csvbuf, "\"/mnt/my,data \"\"q\"\"\"") != NULL);
     CHECK(strstr(csvbuf, "hash,key,mount") != NULL);
-    const char *em_hash[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *em_hash[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                              "1h", "--type", "mount", "--name", mh2, "--out",
                              csv, NULL};
     CHECK(run_export_cli(em_hash, out, err, errbuf, sizeof(errbuf)) == 0);
@@ -9541,7 +9833,7 @@ static void test_history_export(void) {
     CHECK(strstr(csvbuf, "\"My, \"\"Data\"\"\"") != NULL);
 
     /* Service CSV escaping and --name by cgroup path/hash. */
-    const char *es_all[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *es_all[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                             "1h", "--type", "service", "--out", csv, NULL};
     CHECK(run_export_cli(es_all, out, err, errbuf, sizeof(errbuf)) == 0);
     CHECK(read_text_file_test(csv, csvbuf, sizeof(csvbuf)) > 0);
@@ -9553,14 +9845,14 @@ static void test_history_export(void) {
     CHECK(strstr(csvbuf,
                  ",\"system.slice/a,b.service\",\"svc,\"\"one\"\"\",3,") !=
           NULL);
-    const char *es_path[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *es_path[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                              "1h", "--type", "service", "--name", sp1, "--out",
                              csv, NULL};
     CHECK(run_export_cli(es_path, out, err, errbuf, sizeof(errbuf)) == 0);
     CHECK(count_file_lines(csv) == 3);
     CHECK(read_text_file_test(csv, csvbuf, sizeof(csvbuf)) > 0);
     CHECK(strstr(csvbuf, "other.service") == NULL);
-    const char *es_hash[] = {"./mtrtool", "export", "--config", cfg, "--range",
+    const char *es_hash[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--range",
                              "1h", "--type", "service", "--name", sh1, "--out",
                              csv, NULL};
     CHECK(run_export_cli(es_hash, out, err, errbuf, sizeof(errbuf)) == 0);
@@ -9577,7 +9869,7 @@ static void test_history_export(void) {
     storage_header_encode(STORAGE_MAGIC_DISK, STORAGE_HOST_RECORD_SIZE, 0,
                           badhdr);
     CHECK(write_binary_file(corruptpath, badhdr, sizeof(badhdr)) == 0);
-    const char *e_corrupt[] = {"./mtrtool", "export", "--config", cfg,
+    const char *e_corrupt[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                "--range", "7d", "--type", "host", "--out",
                                csv, NULL};
     code = run_export_cli(e_corrupt, out, err, errbuf, sizeof(errbuf));
@@ -9589,7 +9881,7 @@ static void test_history_export(void) {
     char future[32];
     snprintf(future, sizeof(future), "%lld", (long long)(now + 20 * 86400));
     setenv("MTRTOOL_TEST_NOW_EPOCH", future, 1);
-    const char *e_nodata[] = {"./mtrtool", "export", "--config", cfg,
+    const char *e_nodata[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                               "--range", "1h", "--type", "host", "--out", csv,
                               NULL};
     code = run_export_cli(e_nodata, out, err, errbuf, sizeof(errbuf));
@@ -9599,7 +9891,7 @@ static void test_history_export(void) {
     CHECK(count_file_lines(csv) == 5);
     char newout[1200];
     snprintf(newout, sizeof(newout), "%s/no_data_new.csv", root);
-    const char *e_nodata_new[] = {"./mtrtool", "export", "--config", cfg,
+    const char *e_nodata_new[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                   "--range", "1h", "--type", "host", "--out",
                                   newout, NULL};
     code = run_export_cli(e_nodata_new, out, err, errbuf, sizeof(errbuf));
@@ -9610,13 +9902,13 @@ static void test_history_export(void) {
     /* Unwritable output path: localized error, exit 1. */
     char badout[1200];
     snprintf(badout, sizeof(badout), "%s/no_such_dir/out.csv", root);
-    const char *e_badout[] = {"./mtrtool", "export", "--config", cfg,
+    const char *e_badout[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                               "--range", "1h", "--type", "host", "--out",
                               badout, NULL};
     code = run_export_cli(e_badout, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 1);
     CHECK(strstr(errbuf, "cannot open output file") != NULL);
-    const char *e_badout_zh[] = {"./mtrtool", "export", "--config", cfg,
+    const char *e_badout_zh[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                  "--range", "1h", "--type", "host", "--out",
                                  badout, "--lang", "zh", NULL};
     code = run_export_cli(e_badout_zh, out, err, errbuf, sizeof(errbuf));
@@ -9624,36 +9916,36 @@ static void test_history_export(void) {
     CHECK(strstr(errbuf, "无法打开输出文件") != NULL);
 
     /* Invalid arguments -> exit 2 with localized errors. */
-    const char *e_badrange[] = {"./mtrtool", "export", "--lang", "en",
+    const char *e_badrange[] = {MTRTOOL_TEST_BIN, "export", "--lang", "en",
                                 "--config", cfg, "--range", "2h", "--type",
                                 "host", "--out", csv, NULL};
     code = run_export_cli(e_badrange, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 2 && strstr(errbuf, "invalid range") != NULL);
-    const char *e_badtype[] = {"./mtrtool", "export", "--lang", "en",
+    const char *e_badtype[] = {MTRTOOL_TEST_BIN, "export", "--lang", "en",
                                "--config", cfg, "--range", "1h", "--type",
                                "bogus", "--out", csv, NULL};
     code = run_export_cli(e_badtype, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 2 && strstr(errbuf, "invalid --type") != NULL);
-    const char *e_noout[] = {"./mtrtool", "export", "--lang", "en", "--config",
+    const char *e_noout[] = {MTRTOOL_TEST_BIN, "export", "--lang", "en", "--config",
                              cfg, "--range", "1h", "--type", "host", NULL};
     code = run_export_cli(e_noout, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 2 && strstr(errbuf, "required") != NULL);
-    const char *e_badname[] = {"./mtrtool", "export", "--lang", "en",
+    const char *e_badname[] = {MTRTOOL_TEST_BIN, "export", "--lang", "en",
                                "--config", cfg, "--range", "1h", "--type",
                                "host", "--name", "x", "--out", csv, NULL};
     code = run_export_cli(e_badname, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 2 && strstr(errbuf, "not supported") != NULL);
-    const char *e_badtime[] = {"./mtrtool", "export", "--lang", "en",
+    const char *e_badtime[] = {MTRTOOL_TEST_BIN, "export", "--lang", "en",
                                "--config", cfg, "--range", "1h", "--from",
                                "abc", "--type", "host", "--out", csv, NULL};
     code = run_export_cli(e_badtime, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 2 && strstr(errbuf, "invalid time value") != NULL);
-    const char *e_badbounds[] = {"./mtrtool", "export", "--lang", "en",
+    const char *e_badbounds[] = {MTRTOOL_TEST_BIN, "export", "--lang", "en",
                                  "--config", cfg, "--from", from_s, "--to",
                                  from_s, "--type", "host", "--out", csv, NULL};
     code = run_export_cli(e_badbounds, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 2 && strstr(errbuf, "earlier") != NULL);
-    const char *e_opt_cmd[] = {"./mtrtool", "--lang", "en", "watch",
+    const char *e_opt_cmd[] = {MTRTOOL_TEST_BIN, "--lang", "en", "watch",
                                "--config", cfg, "--range", "1h", NULL};
     code = run_export_cli(e_opt_cmd, out, err, errbuf, sizeof(errbuf));
     CHECK(code == 2 && strstr(errbuf, "not valid for command") != NULL);
@@ -9693,7 +9985,7 @@ static int generate_comma_locale(const char *parent_dir, char *out_dir,
 }
 
 static void test_history_export_safety_locale(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -9734,7 +10026,7 @@ static void test_history_export_safety_locale(void) {
 
     /* Direct, relative, symlink and hardlink aliases of history files are
      * rejected and the history file remains intact. */
-    const char *e_alias[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_alias[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                              from_s, "--to", to_s, "--type", "host", "--out",
                              hpath, NULL};
     code = run_export_cli(e_alias, out, err, errbuf, sizeof(errbuf));
@@ -9748,7 +10040,7 @@ static void test_history_export_safety_locale(void) {
     char rel_alias[1400];
     fmt_path_buf(rel_alias, sizeof(rel_alias), "%s/history/../history/host-%s.bin",
                  dir, d8);
-    const char *e_rel[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_rel[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                            from_s, "--to", to_s, "--type", "host", "--out",
                            rel_alias, NULL};
     code = run_export_cli(e_rel, out, err, errbuf, sizeof(errbuf));
@@ -9759,7 +10051,7 @@ static void test_history_export_safety_locale(void) {
     char symlink_path[1200];
     snprintf(symlink_path, sizeof(symlink_path), "%s/link.csv", root);
     CHECK(symlink(hpath, symlink_path) == 0);
-    const char *e_sym[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_sym[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                            from_s, "--to", to_s, "--type", "host", "--out",
                            symlink_path, NULL};
     code = run_export_cli(e_sym, out, err, errbuf, sizeof(errbuf));
@@ -9770,7 +10062,7 @@ static void test_history_export_safety_locale(void) {
     char hard_path[1200];
     snprintf(hard_path, sizeof(hard_path), "%s/hard.csv", root);
     CHECK(link(hpath, hard_path) == 0);
-    const char *e_hard[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_hard[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                             from_s, "--to", to_s, "--type", "host", "--out",
                             hard_path, NULL};
     code = run_export_cli(e_hard, out, err, errbuf, sizeof(errbuf));
@@ -9778,6 +10070,7 @@ static void test_history_export_safety_locale(void) {
     CHECK(strstr(errbuf, "refusing to write CSV over a history storage") !=
           NULL);
     CHECK(file_size_test(hpath) == hsize);
+    CHECK(unlink(hard_path) == 0);
 
     /* Output targets pointing at any storage-internal control/data file
        (lock/report.lock/state/receipt/events/meta/reports) are rejected via
@@ -9832,7 +10125,7 @@ static void test_history_export_safety_locale(void) {
             long bsz = file_size_test(internal[i]);
             CHECK(read_text_file_test(internal[i], before, sizeof(before)) >=
                   0);
-            const char *eargv[] = {"./mtrtool", "export", "--config", cfg,
+            const char *eargv[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                    "--from", from_s, "--to", to_s, "--type",
                                    "host", "--out", internal[i], NULL};
             code = run_export_cli(eargv, out, err, errbuf, sizeof(errbuf));
@@ -9847,7 +10140,7 @@ static void test_history_export_safety_locale(void) {
         /* Relative and symlinked-parent aliases. */
         char rel_state[1400], storlink[1200], via_link[1400];
         fmt_path_buf(rel_state, sizeof(rel_state), "%s/../storage/state", dir);
-        const char *eargv_rel[] = {"./mtrtool", "export", "--config", cfg,
+        const char *eargv_rel[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                    "--from", from_s, "--to", to_s, "--type",
                                    "host", "--out", rel_state, NULL};
         code = run_export_cli(eargv_rel, out, err, errbuf, sizeof(errbuf));
@@ -9858,7 +10151,7 @@ static void test_history_export_safety_locale(void) {
         abs_from_cwd(absdir, abs_storlink, sizeof(abs_storlink));
         CHECK(symlink(abs_storlink, storlink) == 0);
         fmt_path_buf(via_link, sizeof(via_link), "%s/lock", storlink);
-        const char *eargv_link[] = {"./mtrtool", "export", "--config", cfg,
+        const char *eargv_link[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                     "--from", from_s, "--to", to_s, "--type",
                                     "host", "--out", via_link, NULL};
         code = run_export_cli(eargv_link, out, err, errbuf, sizeof(errbuf));
@@ -9870,13 +10163,13 @@ static void test_history_export_safety_locale(void) {
         fmt_path_buf(hard_state, sizeof(hard_state), "%s/hard_state.csv", root);
         CHECK(symlink(lock_alias, sym_lock) == 0);
         CHECK(link(state_alias, hard_state) == 0);
-        const char *eargv_sym[] = {"./mtrtool", "export", "--config", cfg,
+        const char *eargv_sym[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                    "--from", from_s, "--to", to_s, "--type",
                                    "host", "--out", sym_lock, NULL};
         code = run_export_cli(eargv_sym, out, err, errbuf, sizeof(errbuf));
         CHECK(code == 1 &&
               strstr(errbuf, "history storage") != NULL);
-        const char *eargv_hard[] = {"./mtrtool", "export", "--config", cfg,
+        const char *eargv_hard[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                     "--from", from_s, "--to", to_s, "--type",
                                     "host", "--out", hard_state, NULL};
         code = run_export_cli(eargv_hard, out, err, errbuf, sizeof(errbuf));
@@ -9885,6 +10178,8 @@ static void test_history_export_safety_locale(void) {
         char stbuf[256];
         CHECK(read_text_file_test(state_alias, stbuf, sizeof(stbuf)) > 0);
         CHECK(strstr(stbuf, "last_report_date=2026-12-22") != NULL);
+        CHECK(unlink(hard_state) == 0);
+        CHECK(unlink(sym_lock) == 0);
     }
 
     /* Atomic temp+rename: a failure preserves an existing target, and a
@@ -9895,7 +10190,7 @@ static void test_history_export_safety_locale(void) {
     snprintf(target, sizeof(target), "%s/existing.csv", rodir);
     CHECK(write_text_file(target, "SENTINEL") == 0);
     CHECK(chmod(rodir, 0555) == 0);
-    const char *e_ro[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_ro[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                           from_s, "--to", to_s, "--type", "host", "--out",
                           target, NULL};
     code = run_export_cli(e_ro, out, err, errbuf, sizeof(errbuf));
@@ -9906,7 +10201,7 @@ static void test_history_export_safety_locale(void) {
     CHECK(strcmp(tbuf, "SENTINEL") == 0);
     CHECK(chmod(rodir, 0755) == 0);
     CHECK(write_text_file(csv, "OLD") == 0);
-    const char *e_ok[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_ok[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                           from_s, "--to", to_s, "--type", "host", "--out", csv,
                           NULL};
     code = run_export_cli(e_ok, out, err, errbuf, sizeof(errbuf));
@@ -9961,7 +10256,7 @@ static void test_history_export_safety_locale(void) {
     CHECK(storage_append_service(absdir, longhash, &lrec) == STORAGE_OK);
     char longcsv[1200];
     snprintf(longcsv, sizeof(longcsv), "%s/long.csv", root);
-    const char *e_long[] = {"./mtrtool", "export", "--config", cfg, "--from",
+    const char *e_long[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from",
                             from_s, "--to", to_s, "--type", "service",
                             "--name", longpath, "--out", longcsv, NULL};
     code = run_export_cli(e_long, out, err, errbuf, sizeof(errbuf));
@@ -9993,7 +10288,7 @@ static void test_history_export_safety_locale(void) {
         char symextabs[400];
         abs_from_cwd(symext, symextabs, sizeof(symextabs));
         CHECK(symlink(symextabs, shpath) == 0);
-        const char *e_symentry[] = {"./mtrtool", "export", "--config", symcfg,
+        const char *e_symentry[] = {MTRTOOL_TEST_BIN, "export", "--config", symcfg,
                                     "--from", from_s, "--to", to_s, "--type",
                                     "host", "--out", shpath, NULL};
         code = run_export_cli(e_symentry, out, err, errbuf, sizeof(errbuf));
@@ -10004,7 +10299,7 @@ static void test_history_export_safety_locale(void) {
         char sbuf[128];
         CHECK(read_text_file_test(symext, sbuf, sizeof(sbuf)) > 0);
         CHECK(strcmp(sbuf, "EXTERNAL-BIN") == 0);
-        const char *e_symtarget[] = {"./mtrtool", "export", "--config",
+        const char *e_symtarget[] = {MTRTOOL_TEST_BIN, "export", "--config",
                                      symcfg, "--from", from_s, "--to", to_s,
                                      "--type", "host", "--out", symext, NULL};
         code = run_export_cli(e_symtarget, out, err, errbuf, sizeof(errbuf));
@@ -10040,7 +10335,7 @@ static void test_history_export_safety_locale(void) {
         saved_env_t sb = save_env_var("MTRTOOL_TEST_EXPORT_PARENT_BARRIER");
         setenv("MTRTOOL_TEST_EXPORT_PARENT_BARRIER", barrier, 1);
         const char *eargv_race[] = {
-            "./mtrtool", "export", "--config", cfg, "--from", from_s,
+            MTRTOOL_TEST_BIN, "export", "--config", cfg, "--from", from_s,
             "--to", to_s, "--type", "host", "--out", final_out, NULL};
         pid_t ep = spawn_capture_argv(eargv_race, out, err);
         CHECK(ep > 0);
@@ -10102,7 +10397,7 @@ static void test_history_export_safety_locale(void) {
         saved_env_t se6 = save_env_var("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER");
         setenv("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER", e6Barrier, 1);
         const char *eargv_e6[] = {
-            "./mtrtool", "export", "--config", e6Cfg, "--from", from_s,
+            MTRTOOL_TEST_BIN, "export", "--config", e6Cfg, "--from", from_s,
             "--to", to_s, "--type", "host", "--out", e6Out, NULL};
         pid_t e6pid = spawn_capture_argv(eargv_e6, out, err);
         CHECK(e6pid > 0);
@@ -10145,7 +10440,7 @@ static void test_history_export_safety_locale(void) {
         setenv("LC_NUMERIC", "de_DE.UTF-8", 1);
         char lcsv[1200];
         snprintf(lcsv, sizeof(lcsv), "%s/locale.csv", root);
-        const char *e_loc[] = {"./mtrtool", "export", "--config", cfg,
+        const char *e_loc[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                "--from", from_s, "--to", to_s, "--type",
                                "host", "--out", lcsv, NULL};
         code = run_export_cli(e_loc, out, err, errbuf, sizeof(errbuf));
@@ -10211,7 +10506,7 @@ static void test_history_export_safety_locale(void) {
 
 static void test_config_v04(void) {
     i18n_set_lang(I18N_LANG_EN);
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -10478,7 +10773,7 @@ static void test_config_v04(void) {
     snprintf(nowstr, sizeof(nowstr), "%lld", (long long)now);
     setenv("MTRTOOL_TEST_NOW_EPOCH", nowstr, 1);
     setenv("MTRTOOL_STORAGE_DIR", abs_sdir, 1);
-    const char *fb_argv[] = {"./mtrtool", "export", "--range", "1h",
+    const char *fb_argv[] = {MTRTOOL_TEST_BIN, "export", "--range", "1h",
                              "--type", "host", "--out", csv, NULL};
     int code = -1, sig = 0;
     CHECK(run_mtrtool_capture_helper(fb_argv, 5000, out, errp, &code, &sig));
@@ -10488,7 +10783,7 @@ static void test_config_v04(void) {
     CHECK(strstr(csvbuf, "42.25") != NULL);
     CHECK(count_file_lines(csv) == 2);
     setenv("MTRTOOL_STORAGE_DIR", "relative-env", 1);
-    const char *fb_bad[] = {"./mtrtool", "report", "--lang", "en", NULL};
+    const char *fb_bad[] = {MTRTOOL_TEST_BIN, "report", "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(fb_bad, 5000, out, errp, &code, &sig));
     CHECK(code == 1 && sig == 0);
     char errbuf2[4096];
@@ -10501,7 +10796,7 @@ static void test_config_v04(void) {
     fmt_path_buf(badtime, sizeof(badtime), "%s/badtime.ini", root);
     CHECK(write_text_file(badcli, "[storage]\ndir = relative/path\n") == 0);
     CHECK(write_text_file(badtime, "[report]\ndaily_time = 24:00\n") == 0);
-    const char *cli_zh[] = {"./mtrtool", "export", "--config", badcli,
+    const char *cli_zh[] = {MTRTOOL_TEST_BIN, "export", "--config", badcli,
                             "--lang", "zh", "--range", "1h", "--type",
                             "host", "--out", csv, NULL};
     CHECK(run_mtrtool_capture_helper(cli_zh, 5000, out, errp, &code, &sig));
@@ -10512,7 +10807,7 @@ static void test_config_v04(void) {
     CHECK(strstr(errbuf2, ":2:") != NULL);
     CHECK(strstr(errbuf2, "\xE7\xBB\x9D\xE5\xAF\xB9\xE8\xB7\xAF\xE5\xBE\x84") !=
           NULL);
-    const char *cli_en[] = {"./mtrtool", "export", "--config", badcli,
+    const char *cli_en[] = {MTRTOOL_TEST_BIN, "export", "--config", badcli,
                             "--lang", "en", "--range", "1h", "--type",
                             "host", "--out", csv, NULL};
     CHECK(run_mtrtool_capture_helper(cli_en, 5000, out, errp, &code, &sig));
@@ -10522,7 +10817,7 @@ static void test_config_v04(void) {
     CHECK(strstr(errbuf2, "storage.dir") != NULL);
     CHECK(strstr(errbuf2, "absolute path") != NULL);
     CHECK(strstr(errbuf2, ":2:") != NULL);
-    const char *cli_time_zh[] = {"./mtrtool", "export", "--config", badtime,
+    const char *cli_time_zh[] = {MTRTOOL_TEST_BIN, "export", "--config", badtime,
                                  "--lang", "zh", "--range", "1h", "--type",
                                  "host", "--out", csv, NULL};
     CHECK(run_mtrtool_capture_helper(cli_time_zh, 5000, out, errp, &code,
@@ -11171,6 +11466,7 @@ static void test_report_generation(void) {
                      abss);
         FILE *smf = fopen(smetapath, "wb");
         CHECK(smf != NULL);
+        if (smf) (void)fchmod(fileno(smf), 0600);
         const int nreport_svc = 4096;
         for (int i = 0; i < nreport_svc; i++) {
             char path[128], name[64], hash[STORAGE_HASH_HEX_SIZE];
@@ -11227,7 +11523,7 @@ static int async_poll_until_done(const config_t *cfg, i18n_lang_t lang,
 }
 
 static void test_report_attempt_and_cli(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -11360,8 +11656,10 @@ static void test_report_attempt_and_cli(void) {
     char outbuf[65536], errbuf[16384];
     CHECK(read_text_file_test(log, logbuf, sizeof(logbuf)) > 0);
     CHECK(strstr(logbuf, "[--max-time] [2]") != NULL);
-    CHECK(strstr(logbuf, "[https://example.invalid/hook?token=repsecret]") !=
+    CHECK(strstr(logbuf, "[https://example.invalid/hook?token=repsecret]") ==
           NULL);
+    CHECK(strstr(logbuf,
+                 "url = \"https://example.invalid/hook?token=repsecret\"") != NULL);
     CHECK(extract_body_from_log(logbuf, body, sizeof(body)) == 1);
     CHECK(json_is_valid(body));
     CHECK(strstr(body, "mtrtool Daily Health Report") != NULL);
@@ -11373,6 +11671,32 @@ static void test_report_attempt_and_cli(void) {
     CHECK(feishu_sign(ts, secret, expect, sizeof(expect)) == MTRTOOL_OK);
     CHECK(strcmp(sigstr, expect) == 0);
     config_free(&cfg);
+
+    /* HTTP 500 with a success-shaped Feishu JSON body is not delivered: the
+       daily report entry point requires HTTP 2xx too. */
+    {
+        char dirH[1024], absH[400];
+        snprintf(dirH, sizeof(dirH), "%s/storageHttp500", root);
+        abs_from_cwd(dirH, absH, sizeof(absH));
+        CHECK(storage_ensure_dirs(absH, cerr, sizeof(cerr)) == STORAGE_OK);
+        seed_host_day(absH, nowA, 300);
+        CHECK(write_role_config(cfgpath, "en", absH, 1, 300, "10:00", 1, 0,
+                                webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
+        CHECK(config_load(cfgpath, &cfg, cferr, sizeof(cferr)) == 0);
+        setenv("FAKE_CURL_STATUS", "500", 1);
+        setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
+        unsetenv("FAKE_CURL_EXIT");
+        storage_state_init(&st);
+        report_attempt_result_t hres;
+        int hrc = report_attempt(&cfg, I18N_LANG_EN, nowA, &st, 0, &hres);
+        CHECK(hrc == STORAGE_OK);
+        CHECK(hres.sent == 0);
+        CHECK(strstr(hres.error, "HTTP status 500") != NULL);
+        CHECK(strcmp(st.pending_report_date, "2026-12-22") == 0);
+        CHECK(st.report_fail_count == 1);
+        unsetenv("FAKE_CURL_STATUS");
+        config_free(&cfg);
+    }
 
     /* Failure: archive still written, state persists retry info, events
      * record report_failed with redacted reason. */
@@ -11507,7 +11831,7 @@ static void test_report_attempt_and_cli(void) {
                             secret, 0, 0.1, 99.0, 1, 60) == 0);
     CHECK(write_text_file(log, "") == 0);
     setenv("MTRTOOL_TEST_NOW_EPOCH", nowBstr, 1);
-    const char *cli_state_fail[] = {"./mtrtool", "report", "--config", cfgJ,
+    const char *cli_state_fail[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgJ,
                                     "--send", NULL};
     CHECK(run_mtrtool_capture_helper(cli_state_fail, 5000, out, err, &code,
                                      &sig));
@@ -11560,7 +11884,7 @@ static void test_report_attempt_and_cli(void) {
                                "prior sent", NULL) == STORAGE_OK);
     CHECK(write_text_file(log, "") == 0);
     setenv("MTRTOOL_TEST_NOW_EPOCH", nowBstr, 1);
-    const char *cli_event_only[] = {"./mtrtool", "report", "--config", cfgL,
+    const char *cli_event_only[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgL,
                                     "--send", NULL};
     CHECK(run_mtrtool_capture_helper(cli_event_only, 5000, out, err, &code,
                                      &sig));
@@ -11620,7 +11944,7 @@ static void test_report_attempt_and_cli(void) {
         char sbuf[2048];
         snprintf(sbuf, sizeof(sbuf),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "sleep 0.25\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "sleep 0.25\nprintf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  logN);
         CHECK(write_text_file(async_script, sbuf) == 0);
         CHECK(chmod(async_script, 0755) == 0);
@@ -11680,7 +12004,7 @@ static void test_report_attempt_and_cli(void) {
     storage_lock_t rlock;
     CHECK(storage_report_lock_acquire(absK, 0, &rlock) == STORAGE_OK);
     setenv("MTRTOOL_TEST_NOW_EPOCH", nowBstr, 1);
-    const char *cli_wait[] = {"./mtrtool", "report", "--config", cfgK,
+    const char *cli_wait[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgK,
                               "--send", NULL};
     pid_t wait_pid = spawn_capture_argv(cli_wait, out, err);
     CHECK(wait_pid > 0);
@@ -11737,7 +12061,7 @@ static void test_report_attempt_and_cli(void) {
     setenv("MTRTOOL_TEST_NOW_EPOCH", nowEstr, 1);
     setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
     unsetenv("FAKE_CURL_EXIT");
-    const char *cli_print[] = {"./mtrtool", "report", "--config", cfgE, NULL};
+    const char *cli_print[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgE, NULL};
     CHECK(run_mtrtool_capture_helper(cli_print, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
     CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) > 0);
@@ -11752,7 +12076,7 @@ static void test_report_attempt_and_cli(void) {
     CHECK(file_exists_test(stateE) == 0);
 
     CHECK(write_text_file(log, "") == 0);
-    const char *cli_send[] = {"./mtrtool", "report", "--config", cfgE,
+    const char *cli_send[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgE,
                               "--send", NULL};
     CHECK(run_mtrtool_capture_helper(cli_send, 5000, out, err, &code, &sig));
     CHECK(code == 0 && sig == 0);
@@ -11774,7 +12098,7 @@ static void test_report_attempt_and_cli(void) {
     /* Manual --send on the same day is rejected (watermark check still
        applies to manual sends; only the daily_time schedule is bypassed). */
     CHECK(write_text_file(log, "") == 0);
-    const char *cli_send_en[] = {"./mtrtool", "report", "--config", cfgE,
+    const char *cli_send_en[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgE,
                                  "--send", "--lang", "en", NULL};
     CHECK(run_mtrtool_capture_helper(cli_send_en, 5000, out, err, &code, &sig));
     CHECK(code == 1 && sig == 0);
@@ -11807,7 +12131,7 @@ static void test_report_attempt_and_cli(void) {
     CHECK(write_role_config(cfgF, "en", absF, 1, 300, "10:00", 1, 0, "", "", 0,
                             0.1, 99.0, 1, 60) == 0);
     CHECK(write_text_file(log, "") == 0);
-    const char *cli_noweb[] = {"./mtrtool", "report", "--config", cfgF,
+    const char *cli_noweb[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgF,
                                "--send", NULL};
     CHECK(run_mtrtool_capture_helper(cli_noweb, 5000, out, err, &code, &sig));
     CHECK(code == 1 && sig == 0);
@@ -11835,12 +12159,12 @@ static void test_report_attempt_and_cli(void) {
     CHECK(write_role_config(cfgG, "en", absG, 1, 300, "10:00", 1, 0, webhook,
                             secret, 0, 0.1, 99.0, 1, 60) == 0);
     CHECK(write_text_file(log, "") == 0);
-    const char *cli_nodata[] = {"./mtrtool", "report", "--config", cfgG, NULL};
+    const char *cli_nodata[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgG, NULL};
     CHECK(run_mtrtool_capture_helper(cli_nodata, 5000, out, err, &code, &sig));
     CHECK(code == 1 && sig == 0);
     CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
     CHECK(strstr(errbuf, "no history records") != NULL);
-    const char *cli_nodata_send[] = {"./mtrtool", "report", "--config", cfgG,
+    const char *cli_nodata_send[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgG,
                                      "--send", NULL};
     CHECK(run_mtrtool_capture_helper(cli_nodata_send, 5000, out, err, &code,
                                      &sig));
@@ -11864,7 +12188,7 @@ static void test_report_attempt_and_cli(void) {
     setenv("MTRTOOL_TEST_NOW_EPOCH", nowEstr, 1);
     setenv("FAKE_CURL_BODY", "{\"code\":0,\"msg\":\"success\"}", 1);
     unsetenv("FAKE_CURL_EXIT");
-    const char *cli_after_data[] = {"./mtrtool", "report", "--config", cfgG,
+    const char *cli_after_data[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgG,
                                     "--send", NULL};
     CHECK(run_mtrtool_capture_helper(cli_after_data, 5000, out, err, &code,
                                      &sig));
@@ -11882,7 +12206,7 @@ static void test_report_attempt_and_cli(void) {
     fmt_path_buf(cfgH, sizeof(cfgH), "%s/reportH.ini", root);
     CHECK(write_role_config(cfgH, "en", absH, 0, 300, "10:00", 1, 0, webhook,
                             secret, 0, 0.1, 99.0, 1, 60) == 0);
-    const char *cli_disabled[] = {"./mtrtool", "report", "--config", cfgH,
+    const char *cli_disabled[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgH,
                                   "--send", NULL};
     CHECK(run_mtrtool_capture_helper(cli_disabled, 5000, out, err, &code,
                                      &sig));
@@ -11983,6 +12307,7 @@ static void test_report_attempt_and_cli(void) {
         FILE *hf = fopen(evL, "wb");
         CHECK(hf != NULL);
         if (hf) {
+            (void)fchmod(fileno(hf), 0600);
             char line[160];
             int ln = snprintf(line, sizeof(line),
                               "{\"ts\":%lld,\"time\":\"2026-12-22T10:00:00+00:00\","
@@ -12406,7 +12731,7 @@ static void test_report_attempt_and_cli(void) {
                  (long long)(nowF4 + 300));
         setenv("MTRTOOL_TEST_NOW_EPOCH", nowF4str, 1);
         CHECK(write_text_file(log, "") == 0);
-        const char *cli_f4[] = {"./mtrtool", "report", "--config", cfgF4,
+        const char *cli_f4[] = {MTRTOOL_TEST_BIN, "report", "--config", cfgF4,
                                 "--send", NULL};
         CHECK(run_mtrtool_capture_helper(cli_f4, 5000, out, err, &code,
                                          &sig));
@@ -12496,7 +12821,7 @@ static void test_report_attempt_and_cli(void) {
         char wsbuf[2048];
         snprintf(wsbuf, sizeof(wsbuf),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  wdLog);
         CHECK(write_text_file(wdScript, wsbuf) == 0);
         CHECK(chmod(wdScript, 0755) == 0);
@@ -12944,7 +13269,7 @@ static int wait_child_gone(pid_t pid, int timeout_ms) {
 }
 
 static void test_daemon_integration(void) {
-    saved_env_t saved[19];
+    saved_env_t saved[FAKE_ENV_COUNT];
     save_fake_env_all(saved);
     unsetenv("MTRTOOL_FEISHU_WEBHOOK");
     unsetenv("MTRTOOL_FEISHU_SECRET");
@@ -13020,7 +13345,7 @@ static void test_daemon_integration(void) {
                                 webhook, secret, 1, 0.10, 99.0, 1, 60) == 0);
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_text_file(pidlog, "") == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(
@@ -13131,8 +13456,10 @@ static void test_daemon_integration(void) {
         char body[16384], ts[64], sigstr[128], expect[128];
         CHECK(strstr(errbuf, "[--max-time] [2]") != NULL);
         CHECK(strstr(errbuf,
-                     "[https://example.invalid/hook?token=daemonsecret]") !=
+                     "[https://example.invalid/hook?token=daemonsecret]") ==
               NULL);
+        CHECK(strstr(errbuf,
+                     "url = \"https://example.invalid/hook?token=daemonsecret\"") != NULL);
         CHECK(extract_body_from_log(errbuf, body, sizeof(body)) == 1);
         CHECK(json_is_valid(body));
         CHECK(strstr(body, "\"msg_type\":\"text\"") != NULL);
@@ -13190,7 +13517,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_PIDLOG");
         CHECK(write_role_config(cfg, "en", absdir, 1, 5, "00:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *wargv[] = {"./mtrtool", "watch", "--config", cfg, NULL};
+        const char *wargv[] = {MTRTOOL_TEST_BIN, "watch", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(wargv, out, err);
         CHECK(pid > 0);
         char hpath[1200], evpath[1200];
@@ -13222,7 +13549,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char hpath[1200], evpath[1200];
@@ -13263,11 +13590,11 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
         CHECK(write_role_config(cfg, "en", absdir, 1, 5, "10:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(err, "daemon started", 3000));
-        const char *argv2[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv2[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         CHECK(run_mtrtool_capture_helper(argv2, 5000, out2, err2, &code,
                                          &sig));
         CHECK(code == 1 && sig == 0);
@@ -13296,7 +13623,7 @@ static void test_daemon_integration(void) {
         CHECK(chmod(dir, 0500) == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 5, "10:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         CHECK(run_mtrtool_capture_helper(argv, 5000, out, err, &code, &sig));
         CHECK(code == 1 && sig == 0);
         CHECK(read_text_file_test(err, errbuf, sizeof(errbuf)) > 0);
@@ -13332,7 +13659,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(pidlog, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 0, 1, "00:00", 1, 1,
                                 webhook, secret, 1, 0.10, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(err, "alert sent: rule=Memory event=FIRING "
@@ -13369,7 +13696,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char evpath[1200], repdir[1200], statepath[1200];
@@ -13433,7 +13760,7 @@ static void test_daemon_integration(void) {
         snprintf(cliout, sizeof(cliout), "%s/manual_out.txt", root);
         snprintf(clierr, sizeof(clierr), "%s/manual_err.txt", root);
         CHECK(write_text_file(log, "") == 0);
-        const char *manual_after_daemon[] = {"./mtrtool", "report",
+        const char *manual_after_daemon[] = {MTRTOOL_TEST_BIN, "report",
                                              "--config", cfg, "--send", NULL};
         CHECK(run_mtrtool_capture_helper(manual_after_daemon, 5000, cliout,
                                          clierr, &code, &sig));
@@ -13475,7 +13802,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char evpath[1200], archive[1200];
@@ -13510,7 +13837,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "00:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(err, "daemon started", 3000));
@@ -13551,7 +13878,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char evpath[1200], repdir[1200];
@@ -13596,7 +13923,7 @@ static void test_daemon_integration(void) {
         /* memory rule enabled, but [alerts] enabled = false */
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 0, 0,
                                 webhook, secret, 1, 0.10, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char hpath[1200], evpath[1200];
@@ -13640,7 +13967,7 @@ static void test_daemon_integration(void) {
                  "printf 'CALL\\n' >> '%s'\n"
                  "printf '%%s\\n' \"$$\" >> '%s'\n"
                  "sleep 1.8\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  slow_log, slow_pid);
         CHECK(write_text_file(slow_script, sbuf) == 0);
         CHECK(chmod(slow_script, 0755) == 0);
@@ -13656,7 +13983,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(slow_pid, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char hpath[1200], evpath[1200];
@@ -13707,7 +14034,7 @@ static void test_daemon_integration(void) {
                  "cat >/dev/null\n"
                  "printf '%%s\\n' \"$$\" >> '%s'\n"
                  "sleep 5\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  cancel_pid);
         CHECK(write_text_file(cancel_script, sbuf) == 0);
         CHECK(chmod(cancel_script, 0755) == 0);
@@ -13779,12 +14106,12 @@ static void test_daemon_integration(void) {
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(err, "daemon started", 3000));
         setenv("MTRTOOL_TEST_NOW_EPOCH", sendstr, 1);
-        const char *cli_send[] = {"./mtrtool", "report", "--config", cfg,
+        const char *cli_send[] = {MTRTOOL_TEST_BIN, "report", "--config", cfg,
                                   "--send", NULL};
         CHECK(run_mtrtool_capture_helper(cli_send, 5000, out2, err2, &code,
                                          &sig));
@@ -13827,7 +14154,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char evpath[1200];
@@ -13888,7 +14215,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
         CHECK(write_role_config_ex(cfg, "en", absdir, 1, 1, 3, "10:00", 0, 0,
                                    webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char h1[1200], h2[1200];
@@ -13940,7 +14267,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char hpath[1200], evpath[1200];
@@ -14013,7 +14340,7 @@ static void test_daemon_integration(void) {
         CHECK(storage_ensure_dirs(absdir, cerr, sizeof(cerr)) == STORAGE_OK);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char metapath[1200];
@@ -14066,7 +14393,7 @@ static void test_daemon_integration(void) {
         snprintf(csv2, sizeof(csv2), "%s/svc519.csv", root);
         snprintf(cliout, sizeof(cliout), "%s/cliout.txt", root);
         snprintf(clierr, sizeof(clierr), "%s/clierr.txt", root);
-        const char *e_deep[] = {"./mtrtool", "export", "--config", cfg,
+        const char *e_deep[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                 "--range", "1h", "--type", "service",
                                 "--name", deep, "--out", csv1, NULL};
         CHECK(run_mtrtool_capture_helper(e_deep, 5000, cliout, clierr, &code,
@@ -14077,7 +14404,7 @@ static void test_daemon_integration(void) {
         CHECK(strstr(csvbuf, deep) != NULL);
         CHECK(count_file_lines(csv1) >= 2);
         const char *target = "system.slice/svc519.service";
-        const char *e_519[] = {"./mtrtool", "export", "--config", cfg,
+        const char *e_519[] = {MTRTOOL_TEST_BIN, "export", "--config", cfg,
                                "--range", "1h", "--type", "service",
                                "--name", target, "--out", csv2, NULL};
         CHECK(run_mtrtool_capture_helper(e_519, 5000, cliout, clierr, &code,
@@ -14113,7 +14440,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         char evpath[1200];
@@ -14167,7 +14494,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 300, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(evpath, "\"type\":\"report_sent\"", 8000));
@@ -14234,7 +14561,7 @@ static void test_daemon_integration(void) {
         long hbase = file_size_test(hpath);
         CHECK(hbase > (long)STORAGE_HEADER_SIZE);
         setenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS", "4000", 1);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         /* History keeps writing while the child prepares the report. */
@@ -14279,7 +14606,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
         CHECK(write_role_config_ex(cfg, "en", absdir, 1, 1, 2, "10:00", 0, 0,
                                    webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         fmt_path_buf(h22, sizeof(h22), "%s/history/host-20261222.bin",
@@ -14341,7 +14668,7 @@ static void test_daemon_integration(void) {
         CHECK(chmod(hpath, 0400) == 0);
         CHECK(write_role_config_ex(cfg, "en", absdir, 1, 1, 2, "10:00", 0, 0,
                                    webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         usleep(3800000);
@@ -14395,7 +14722,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         fmt_path_buf(hpath, sizeof(hpath), "%s/history/host-20261222.bin",
@@ -14453,7 +14780,7 @@ static void test_daemon_integration(void) {
             "    printf '\\nBODY:'; cat; printf '\\nEND\\n'; } >> \"$log\";\n"
             "else cat >/dev/null; fi\n"
             "sleep 0.8\n"
-            "printf '%s' '{\"code\":0,\"msg\":\"success\"}'\n"
+            "printf '%s' '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n"
             "exit 0\n");
         CHECK(file_exists_test(slowcurl) == 1);
         setenv("MTRTOOL_CURL_PATH", slowcurl, 1);
@@ -14465,7 +14792,7 @@ static void test_daemon_integration(void) {
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 1, 1,
                                 webhook, secret, 1, 0.10, 99.0, 1, 60) == 0);
         CHECK(write_text_file(log, "") == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         fmt_path_buf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
@@ -14523,7 +14850,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_NOW_EPOCH", basestr, 1);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 0, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         usleep(2200000);
@@ -14602,7 +14929,7 @@ static void test_daemon_integration(void) {
         CHECK(write_role_config_ex(cfg, "en", absdir, 1, 1, 1, "10:00", 0, 0,
                                    webhook, secret, 0, 0.1, 99.0, 1, 60) ==
               0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         fmt_path_buf(metapath, sizeof(metapath), "%s/meta/services.tsv",
@@ -14720,7 +15047,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(log, "") == 0);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(err, "daily report send failed", 8000));
@@ -14821,7 +15148,7 @@ static void test_daemon_integration(void) {
         CHECK(write_role_config_ex(cfg, "en", absdir, 1, 1, 2, "10:00", 0, 0,
                                    webhook, secret, 0, 0.1, 99.0, 1, 60) ==
               0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         usleep(300000);
@@ -14871,7 +15198,7 @@ static void test_daemon_integration(void) {
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 1, 0,
                                 webhook, secret, 0, 0.1, 99.0, 1, 60) == 0);
         CHECK(write_text_file(log, "") == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         pid_t prep_pid = 0;
@@ -14933,7 +15260,7 @@ static void test_daemon_integration(void) {
         char sbuf[2048];
         snprintf(sbuf, sizeof(sbuf),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "sleep 0.8\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "sleep 0.8\nprintf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  slow_log);
         CHECK(write_text_file(slow_script, sbuf) == 0);
         CHECK(chmod(slow_script, 0755) == 0);
@@ -14960,7 +15287,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         unsetenv("FAKE_CURL_LOG");
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(slow_log, "CALL", 5000));
@@ -15068,7 +15395,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         unsetenv("FAKE_CURL_LOG");
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(fail_log, "CALL", 5000));
@@ -15134,7 +15461,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS", "600", 1);
         CHECK(write_role_config(cfg, "en", absdir, 1, 1, "10:00", 1, 0, "",
                                 "", 0, 0.1, 99.0, 1, 60) == 0);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15205,7 +15532,7 @@ static void test_daemon_integration(void) {
         CHECK(mkdir(evil, 0755) == 0);
         CHECK(storage_ensure_dirs(evil_storage, cerr30, sizeof(cerr30)) ==
               STORAGE_OK);
-        const char *argv[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid = spawn_capture_argv(argv, out, err);
         CHECK(pid > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15244,7 +15571,7 @@ static void test_daemon_integration(void) {
                                 "10:00", 0, 0, webhook, secret, 0, 0.1, 99.0,
                                 1, 60) == 0);
         char errbuf30[4096];
-        const char *argv2[] = {"./mtrtool", "daemon", "--config", linkcfg,
+        const char *argv2[] = {MTRTOOL_TEST_BIN, "daemon", "--config", linkcfg,
                                NULL};
         pid_t pid2 = spawn_capture_argv(argv2, out, err);
         CHECK(pid2 > 0);
@@ -15281,7 +15608,7 @@ static void test_daemon_integration(void) {
         char hpath2[2000];
         snprintf(hpath2, sizeof(hpath2), "%s/history/host-20261222.bin",
                  abs_storage2);
-        const char *argv3[] = {"./mtrtool", "daemon", "--config", cfg2, NULL};
+        const char *argv3[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg2, NULL};
         pid_t pid3 = spawn_capture_argv(argv3, out, err);
         CHECK(pid3 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15333,7 +15660,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv32[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv32[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid32 = spawn_capture_argv(argv32, out, err);
         CHECK(pid32 > 0);
         CHECK(wait_file_exists_test(ready32, 8000));
@@ -15428,7 +15755,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_BODY");
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
-        const char *argv33[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv33[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid33 = spawn_capture_argv(argv33, out, err);
         CHECK(pid33 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15522,7 +15849,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_BODY");
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
-        const char *argv34[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv34[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid34 = spawn_capture_argv(argv34, out, err);
         CHECK(pid34 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15587,7 +15914,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv35[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv35[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid35 = spawn_capture_argv(argv35, out, err);
         CHECK(pid35 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15661,7 +15988,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv36[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv36[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid36 = spawn_capture_argv(argv36, out, err);
         CHECK(pid36 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15720,7 +16047,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv37[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv37[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid37 = spawn_capture_argv(argv37, out, err);
         CHECK(pid37 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15791,7 +16118,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv38[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv38[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid38 = spawn_capture_argv(argv38, out, err);
         CHECK(pid38 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -15812,7 +16139,7 @@ static void test_daemon_integration(void) {
         restore_env_var("MTRTOOL_TEST_STATE_LOAD_BARRIER", &sbar38);
     }
 
-    /* ---- 39. Round 7 P1-1: systemd stop semantics (KillMode=process and a
+    /* ---- 39. Round 7 P1-1: systemd stop semantics (KillMode=mixed and a
        simulated control-group/process-group SIGTERM) must keep the main-held
        report.lock until receipt/state proof lands; a concurrent manual
        report --send then sees the proof and cannot duplicate the send. ---- */
@@ -15820,7 +16147,9 @@ static void test_daemon_integration(void) {
         char unitbuf[8192];
         CHECK(read_text_file_test("systemd/mtrtool.service", unitbuf,
                                   sizeof(unitbuf)) > 0);
-        CHECK(strstr(unitbuf, "KillMode=process") != NULL);
+        CHECK(strstr(unitbuf, "KillMode=mixed") != NULL);
+        CHECK(strstr(unitbuf, "KillMode=process") == NULL);
+        CHECK(strstr(unitbuf, "NoNewPrivileges=yes") != NULL);
         saved_env_t sdelay39 =
             save_env_var("MTRTOOL_TEST_RECEIPT_DELAY_MS");
         saved_env_t sbar39 = save_env_var("MTRTOOL_TEST_RECEIPT_BARRIER");
@@ -15858,7 +16187,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv39[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv39[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid39 = spawn_capture_argv_pgroup(argv39, out, err);
         CHECK(pid39 > 0);
         CHECK(wait_file_exists_test(ready39, 8000));
@@ -15874,7 +16203,7 @@ static void test_daemon_integration(void) {
         storage_lock_init(&lk39b);
         CHECK(storage_report_lock_acquire(abs39, 0, &lk39b) ==
               STORAGE_ERR_LOCKED);
-        const char *manual39[] = {"./mtrtool", "report", "--send",
+        const char *manual39[] = {MTRTOOL_TEST_BIN, "report", "--send",
                                   "--config", cfg, NULL};
         pid_t mpid39 = spawn_capture_argv(manual39, mout39, merr39);
         CHECK(mpid39 > 0);
@@ -15938,7 +16267,7 @@ static void test_daemon_integration(void) {
         char mks40[4096];
         snprintf(mks40, sizeof(mks40),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "mkdir '%s' '%s'\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "mkdir '%s' '%s'\nprintf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  mklog40, state40, rcp40);
         CHECK(write_text_file(mkcurl40, mks40) == 0);
         CHECK(chmod(mkcurl40, 0755) == 0);
@@ -15951,7 +16280,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         unsetenv("FAKE_CURL_LOG");
-        const char *argv40[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv40[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid40 = spawn_capture_argv(argv40, out, err);
         CHECK(pid40 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -16045,7 +16374,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_BODY");
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
-        const char *argv41[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv41[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid41 = spawn_capture_argv(argv41, out, err);
         CHECK(pid41 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -16142,7 +16471,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         CHECK(write_text_file(log, "") == 0);
-        const char *argv42[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv42[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid42 = spawn_capture_argv(argv42, out, err);
         CHECK(pid42 > 0);
         CHECK(wait_file_contains(err, "daemon started", 4000));
@@ -16210,7 +16539,7 @@ static void test_daemon_integration(void) {
         char s43[2048];
         snprintf(s43, sizeof(s43),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "sleep 5\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "sleep 5\nprintf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  slowlog43);
         CHECK(write_text_file(slowcur43, s43) == 0);
         CHECK(chmod(slowcur43, 0755) == 0);
@@ -16223,7 +16552,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
         unsetenv("FAKE_CURL_LOG");
-        const char *argv43[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv43[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid43 = spawn_capture_argv(argv43, out, err);
         CHECK(pid43 > 0);
         CHECK(wait_file_contains(slowlog43, "CALL", 4000));
@@ -16267,7 +16596,7 @@ static void test_daemon_integration(void) {
         fmt_path_buf(mout43, sizeof(mout43), "%s/manual43.out", root);
         fmt_path_buf(merr43, sizeof(merr43), "%s/manual43.err", root);
         setenv("MTRTOOL_TEST_NOW_EPOCH", bDstr, 1);
-        const char *manual43[] = {"./mtrtool", "report", "--config", cfg,
+        const char *manual43[] = {MTRTOOL_TEST_BIN, "report", "--config", cfg,
                                   "--send", "--lang", "en", NULL};
         pid_t mpid43 = spawn_capture_argv(manual43, mout43, merr43);
         CHECK(mpid43 > 0);
@@ -16482,7 +16811,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_BODY");
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
-        const char *argv45[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv45[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid45 = spawn_capture_argv(argv45, out, err);
         CHECK(pid45 > 0);
         CHECK(wait_file_contains(err, "daily report send failed", 8000));
@@ -16544,7 +16873,7 @@ static void test_daemon_integration(void) {
         char cs46[2048];
         snprintf(cs46, sizeof(cs46),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  log46);
         CHECK(write_text_file(cur46, cs46) == 0);
         CHECK(chmod(cur46, 0755) == 0);
@@ -16632,7 +16961,7 @@ static void test_daemon_integration(void) {
         CHECK(write_text_file(faillog46b, "") == 0);
         snprintf(s46b, sizeof(s46b),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  log46b);
         CHECK(write_text_file(cur46b, s46b) == 0);
         CHECK(chmod(cur46b, 0755) == 0);
@@ -16799,7 +17128,7 @@ static void test_daemon_integration(void) {
         char s47b[2048];
         snprintf(s47b, sizeof(s47b),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "sleep 5\nprintf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "sleep 5\nprintf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  log47b);
         CHECK(write_text_file(slow47b, s47b) == 0);
         CHECK(chmod(slow47b, 0755) == 0);
@@ -16868,7 +17197,7 @@ static void test_daemon_integration(void) {
         char s48[2048];
         snprintf(s48, sizeof(s48),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  log48);
         CHECK(write_text_file(cur48, s48) == 0);
         CHECK(chmod(cur48, 0755) == 0);
@@ -16937,7 +17266,7 @@ static void test_daemon_integration(void) {
         char now48str[32];
         snprintf(now48str, sizeof(now48str), "%lld", (long long)t48);
         setenv("MTRTOOL_TEST_NOW_EPOCH", now48str, 1);
-        const char *badcli48[] = {"./mtrtool", "report", "--config", cfg,
+        const char *badcli48[] = {MTRTOOL_TEST_BIN, "report", "--config", cfg,
                                   "--send", "--lang", "en", NULL};
         char mout48[1200], merr48[1200], merr48buf[8192];
         fmt_path_buf(mout48, sizeof(mout48), "%s/mout48", root);
@@ -16962,7 +17291,7 @@ static void test_daemon_integration(void) {
         fmt_path_buf(cur48b, sizeof(cur48b), "%s/cur48b.sh", root);
         snprintf(s48, sizeof(s48),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  log48b);
         CHECK(write_text_file(cur48b, s48) == 0);
         CHECK(chmod(cur48b, 0755) == 0);
@@ -16980,7 +17309,7 @@ static void test_daemon_integration(void) {
         char m48bbuf[8192];
         fmt_path_buf(rerr48b, sizeof(rerr48b), "%s/m48bout", root);
         fmt_path_buf(m48berr, sizeof(m48berr), "%s/m48berr", root);
-        const char *cli48b[] = {"./mtrtool", "report", "--config", cfg,
+        const char *cli48b[] = {MTRTOOL_TEST_BIN, "report", "--config", cfg,
                                 "--send", "--lang", "en", NULL};
         pid_t pid48b = spawn_capture_argv(cli48b, rerr48b, m48berr);
         CHECK(pid48b > 0);
@@ -17000,7 +17329,7 @@ static void test_daemon_integration(void) {
         fmt_path_buf(cur48c, sizeof(cur48c), "%s/cur48c.sh", root);
         snprintf(s48, sizeof(s48),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  log48c);
         CHECK(write_text_file(cur48c, s48) == 0);
         CHECK(chmod(cur48c, 0755) == 0);
@@ -17018,7 +17347,7 @@ static void test_daemon_integration(void) {
         setenv("MTRTOOL_CURL_PATH", cur48c, 1);
         char m48berr2[1200], m48bbuf2[8192];
         fmt_path_buf(m48berr2, sizeof(m48berr2), "%s/m48cerr", root);
-        const char *cli48c[] = {"./mtrtool", "report", "--config", cfg,
+        const char *cli48c[] = {MTRTOOL_TEST_BIN, "report", "--config", cfg,
                                 "--send", "--lang", "en", NULL};
         pid_t pid48c = spawn_capture_argv(cli48c, rerr48b, m48berr2);
         CHECK(pid48c > 0);
@@ -17049,7 +17378,7 @@ static void test_daemon_integration(void) {
         snprintf(s49, sizeof(s49),
                  "#!/bin/sh\ncat >/dev/null\nprintf 'CALL\\n' >> '%s'\n"
                  "chmod 0555 '%s'\n"
-                 "printf '{\"code\":0,\"msg\":\"success\"}'\n",
+                 "printf '{\"code\":0,\"msg\":\"success\"}'\nprintf '\\n200'\n",
                  log49, statedir49);
         CHECK(write_text_file(cur49, s49) == 0);
         CHECK(chmod(cur49, 0755) == 0);
@@ -17068,7 +17397,7 @@ static void test_daemon_integration(void) {
         unsetenv("FAKE_CURL_BODY");
         unsetenv("FAKE_CURL_EXIT");
         unsetenv("FAKE_CURL_SLEEP");
-        const char *argv49[] = {"./mtrtool", "daemon", "--config", cfg, NULL};
+        const char *argv49[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg, NULL};
         pid_t pid49 = spawn_capture_argv(argv49, out, err);
         CHECK(pid49 > 0);
         CHECK(wait_file_contains(err, "holding report.lock and retrying",
@@ -17144,7 +17473,7 @@ static void test_daemon_integration(void) {
             CHECK(write_role_config(cfg, langs[li], absdir, 1, 1, "10:00", 0,
                                     0, webhook, secret, 0, 0.1, 99.0, 1,
                                     60) == 0);
-            const char *argv[] = {"./mtrtool", "daemon", "--config", cfg,
+            const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfg,
                                   NULL};
             pid_t pid = spawn_capture_argv(argv, out, err);
             CHECK(pid > 0);
@@ -17202,7 +17531,7 @@ static void test_logo_and_ui_model(void) {
     /* Help/about shows only the version: no retired tagline or version slogan. */
     i18n_set_lang(I18N_LANG_EN);
     const char *about_en = i18n_get("help.about");
-    CHECK(strcmp(about_en, "mtrtool 0.5.1") == 0);
+    CHECK(strcmp(about_en, "mtrtool 0.5.3") == 0);
     CHECK(strstr(about_en, "v0.4b") == NULL);
     CHECK(strstr(about_en, "five-page") == NULL);
     CHECK(strstr(about_en, "TUI") == NULL);
@@ -17210,7 +17539,7 @@ static void test_logo_and_ui_model(void) {
     CHECK(strstr(about_en, "lightweight") == NULL);
     i18n_set_lang(I18N_LANG_ZH);
     const char *about_zh = i18n_get("help.about");
-    CHECK(strcmp(about_zh, "mtrtool 0.5.1") == 0);
+    CHECK(strcmp(about_zh, "mtrtool 0.5.3") == 0);
     CHECK(strstr(about_zh, "v0.4b") == NULL);
     CHECK(strstr(about_zh,
                  "\xE4\xBA\x94\xE9\xA1\xB5") == NULL); /* 五页 */
@@ -17351,6 +17680,41 @@ static void test_logo_and_ui_model(void) {
     CHECK(ui_axis_build(0, NAN, NAN, NAN, UI_UNIT_PCT, 4, &axis) == 0);
     CHECK(axis.max > axis.min);
     CHECK(axis.tick_count >= 2);
+    /* Extreme finite values must not overflow float-to-int tick conversion
+       or produce an invalid/runaway tick count. */
+    {
+        static const double extreme_vals[] = {
+            1e308, -1e308, 1e300, 1e-300, 9.9e307, 0.0, NAN, INFINITY,
+            -INFINITY
+        };
+        for (size_t i = 0; i < sizeof(extreme_vals) / sizeof(extreme_vals[0]);
+             i++) {
+            CHECK(ui_axis_build(0, NAN, extreme_vals[i], NAN, UI_UNIT_PLAIN,
+                                5, &axis) == 0);
+            CHECK(axis.tick_count >= 2 &&
+                  axis.tick_count <= UI_MAX_AXIS_TICKS);
+            CHECK(isfinite(axis.max) && axis.max > 0.0);
+            for (int t = 0; t < axis.tick_count; t++) {
+                CHECK(isfinite(axis.ticks[t].value));
+                CHECK(axis.ticks[t].label[0] != '\0');
+            }
+        }
+        CHECK(ui_axis_build(0, NAN, 1e308, 1e308, UI_UNIT_MS, 5, &axis) ==
+              0);
+        CHECK(axis.tick_count >= 2 &&
+              axis.tick_count <= UI_MAX_AXIS_TICKS);
+        CHECK(ui_axis_build(1, 1e308, 0.0, NAN, UI_UNIT_PLAIN, 5, &axis) ==
+              0);
+        CHECK(axis.tick_count >= 2 &&
+              axis.tick_count <= UI_MAX_AXIS_TICKS);
+        ui_time_tick_t extreme_ticks[5];
+        int xt = ui_time_ticks_build(2, INT64_MIN, INT64_MAX, 5,
+                                     extreme_ticks, 5);
+        CHECK(xt == 5);
+        for (int i = 0; i < xt; i++) {
+            CHECK(extreme_ticks[i].label[0] != '\0');
+        }
+    }
 
     /* Time axis labels per range */
     int64_t ep = local_epoch(2026, 12, 22, 12, 34, 0);
@@ -17495,6 +17859,7 @@ static void test_logo_and_ui_model(void) {
         "page.system", "page.network", "page.disks", "page.diskio",
         "table.pid", "label.gpu.util", "label.gpu.mem", "label.gpu.temp",
         "history.disabled", "history.none", "history.unavailable",
+        "history.disk_unavailable",
         "history.insufficient", "history.stale", "msg.refresh_mounts",
         "msg.reset_live", "help.service_sort", "help.key.range",
         "help.key.refresh", "help.key.disk", "help.windows", "help.history",
@@ -17506,6 +17871,16 @@ static void test_logo_and_ui_model(void) {
             const char *s = i18n_get(new_keys[i]);
             CHECK(s && strcmp(s, new_keys[i]) != 0 && s[0] != '\0');
         }
+    }
+    /* Help text references configuration keys instead of hard-coded 5 s. */
+    for (int li = 0; li < 2; li++) {
+        i18n_set_lang(li == 0 ? I18N_LANG_ZH : I18N_LANG_EN);
+        const char *hk = i18n_get("help.key.refresh");
+        const char *hh = i18n_get("help.history");
+        CHECK(strstr(hk, "disk_usage_seconds") != NULL);
+        CHECK(strstr(hk, "5 s") == NULL && strstr(hk, "5s") == NULL);
+        CHECK(strstr(hh, "raw_interval_seconds") != NULL);
+        CHECK(strstr(hh, "5 s") == NULL && strstr(hh, "5s") == NULL);
     }
     /* The splash dismiss hint key was removed entirely. */
     i18n_set_lang(I18N_LANG_EN);
@@ -17847,6 +18222,43 @@ static void test_ui_history_data(void) {
                                NULL, 101.0, wall_now, win_start, wall_now,
                                3.0) == 0);
     CHECK(series.count == 0);
+    /* Host history readable but the selected disk file cannot be read: keep
+       host state OK, record a separate disk-specific notice, clear on disk
+       switch/aggregate and recover on retry. */
+    {
+        char date[9], badpath[1200], badlink[1200];
+        util_format_local_date(end, date);
+        fmt_path_buf(badpath, sizeof(badpath),
+                     "%s/history/disk-vdbad-%s.bin", dir, date);
+        fmt_path_buf(badlink, sizeof(badlink), "%s/external_disk_target",
+                     root);
+        CHECK(write_text_file(badlink, "x") == 0);
+        CHECK(symlink(badlink, badpath) == 0);
+        CHECK(ui_history_disk_notice_key(&h) == NULL);
+        CHECK(ui_history_load_disk(&h, &cfg, "vdbad") < 0);
+        CHECK(h.disk_read_error == 1);
+        CHECK(ui_history_state(&h, end) == UI_HIST_OK);
+        CHECK(ui_history_notice_key(&h, end) == NULL);
+        CHECK(ui_history_disk_notice_key(&h) != NULL);
+        CHECK(strcmp(ui_history_disk_notice_key(&h),
+                     "history.disk_unavailable") == 0);
+        /* Switching to a readable disk clears the disk error. */
+        CHECK(ui_history_load_disk(&h, &cfg, "vda") == 0);
+        CHECK(h.disk_read_error == 0);
+        CHECK(ui_history_disk_notice_key(&h) == NULL);
+        /* Switching back fails again; aggregate (NULL) clears it. */
+        CHECK(ui_history_load_disk(&h, &cfg, "vdbad") < 0);
+        CHECK(ui_history_disk_notice_key(&h) != NULL);
+        CHECK(ui_history_load_disk(&h, &cfg, NULL) == 0);
+        CHECK(h.disk_read_error == 0);
+        CHECK(ui_history_disk_notice_key(&h) == NULL);
+        /* Retry after removing the bad file recovers to no data, no error. */
+        CHECK(ui_history_load_disk(&h, &cfg, "vdbad") < 0);
+        CHECK(unlink(badpath) == 0);
+        CHECK(ui_history_load_disk(&h, &cfg, "vdbad") == 0);
+        CHECK(h.disk_read_error == 0);
+        CHECK(ui_history_disk_notice_key(&h) == NULL);
+    }
     metric_ring_free(&ring);
     ui_series_free(&series);
     ui_history_free(&h);
@@ -18539,18 +18951,19 @@ static void cgroup_progress_write(const char *cgroot, unsigned n) {
 
 static int write_tui_config(const char *path, const char *lang,
                             const char *storage_dir, int storage_enabled,
-                            const char *range, int interval,
+                            const char *range, int disk_usage_seconds,
+                            int interval,
                             int services_seconds) {
     char buf[2048];
     snprintf(buf, sizeof(buf),
              "[general]\nlanguage = %s\n\n"
              "[sampling]\ninterval_seconds = %d\nhistory_seconds = 900\n"
-             "disk_usage_seconds = 5\nservices_seconds = %d\n\n"
+             "disk_usage_seconds = %d\nservices_seconds = %d\n\n"
              "[storage]\nenabled = %s\ndir = %s\n\n"
              "[report]\nenabled = false\n\n"
              "[alerts]\nenabled = false\n\n"
              "[ui]\ndefault_range = %s\n",
-             lang, interval, services_seconds,
+             lang, interval, disk_usage_seconds, services_seconds,
              storage_enabled ? "true" : "false", storage_dir, range);
     return write_text_file(path, buf);
 }
@@ -18590,9 +19003,9 @@ static void test_ui_pty(void) {
     snprintf(cfg_a, sizeof(cfg_a), "%.480s/a.ini", root_abs);
     snprintf(cfg_b, sizeof(cfg_b), "%.480s/b.ini", root_abs);
     snprintf(cfg_c, sizeof(cfg_c), "%.480s/c.ini", root_abs);
-    CHECK(write_tui_config(cfg_a, "en", storage_a, 1, "1h", 1, 1) == 0);
-    CHECK(write_tui_config(cfg_b, "en", storage_b, 1, "7d", 1, 1) == 0);
-    CHECK(write_tui_config(cfg_c, "en", storage_c, 1, "1h", 1, 1) == 0);
+    CHECK(write_tui_config(cfg_a, "en", storage_a, 1, "1h", 5, 1, 1) == 0);
+    CHECK(write_tui_config(cfg_b, "en", storage_b, 1, "7d", 5, 1, 1) == 0);
+    CHECK(write_tui_config(cfg_c, "en", storage_c, 1, "1h", 5, 1, 1) == 0);
 
     char helper[512];
     snprintf(helper, sizeof(helper), "%.440s/probe.sh", root_abs);
@@ -18617,16 +19030,16 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
     pty_session_t t;
-    const char *argv_a[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+    const char *argv_a[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
     CHECK(pty_spawn(&t, argv_a, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
     {
         char splash[32768];
         pty_drain(&t, 100);
         pty_grid_text(&t, splash, sizeof(splash));
         CHECK(strstr(splash, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
-        CHECK(strstr(splash, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(splash, "mtrtool 0.5.3") != NULL);
         CHECK(strstr(splash, "Press any key to continue") == NULL);
         CHECK(strstr(splash, "entering dashboard") == NULL);
         CHECK(strstr(splash,
@@ -18646,7 +19059,7 @@ static void test_ui_pty(void) {
     {
         char screen[32768];
         pty_grid_text(&t, screen, sizeof(screen));
-        CHECK(strstr(screen, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.3") != NULL);
         CHECK(strstr(screen, "1/5") != NULL);
         CHECK(strstr(screen, "System") != NULL);
         CHECK(strstr(screen, "Quit") != NULL);
@@ -18787,7 +19200,7 @@ static void test_ui_pty(void) {
         CHECK(strstr(screen, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88") != NULL);
         CHECK(strstr(screen, "Pages:") != NULL);
         CHECK(strstr(screen, "any other key closes") != NULL);
-        CHECK(strstr(screen, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(screen, "mtrtool 0.5.3") != NULL);
         CHECK(strstr(screen, "v0.4b") == NULL);
         CHECK(strstr(screen, "five-page") == NULL);
         CHECK(strstr(screen, "Lightweight host monitor") == NULL);
@@ -18902,16 +19315,16 @@ static void test_ui_pty(void) {
 
     /* ============ Scenario A1: zh splash hides hint and auto-dismisses === */
     {
-        const char *argv_a1[] = {"./mtrtool", "tui", "--lang", "zh",
+        const char *argv_a1[] = {MTRTOOL_TEST_BIN, "tui", "--lang", "zh",
                                  "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_a1, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
         {
             char splash[32768];
             pty_drain(&t, 100);
             pty_grid_text(&t, splash, sizeof(splash));
-            CHECK(strstr(splash, "mtrtool 0.5.1") != NULL);
+            CHECK(strstr(splash, "mtrtool 0.5.3") != NULL);
             CHECK(strstr(splash, "Press any key to continue") == NULL);
             CHECK(strstr(splash, "entering dashboard") == NULL);
             CHECK(strstr(splash,
@@ -18948,10 +19361,10 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
     {
-        const char *argv_s2[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        const char *argv_s2[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s2, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         CHECK(pty_wait_text(&t, "Daemon not running or history stale", 2000));
@@ -19006,15 +19419,15 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_NVIDIA_SMI_PATH", nosmi, 1);
     setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
-    const char *argv_b[] = {"./mtrtool", "tui", "--config", cfg_b, NULL};
+    const char *argv_b[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_b, NULL};
     CHECK(pty_spawn(&t, argv_b, "xterm-256color", 30, 120) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
     {
         char splash[32768];
         pty_drain(&t, 100);
         pty_grid_text(&t, splash, sizeof(splash));
-        CHECK(strstr(splash, "mtrtool 0.5.1") != NULL);
+        CHECK(strstr(splash, "mtrtool 0.5.3") != NULL);
         CHECK(strstr(splash, "Press any key to continue") == NULL);
         CHECK(strstr(splash, "entering dashboard") == NULL);
         CHECK(strstr(splash,
@@ -19125,10 +19538,10 @@ static void test_ui_pty(void) {
     setenv("MTRTOOL_NVIDIA_SMI_PATH", nosmi, 1);
     setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
     setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
-    const char *argv_c[] = {"./mtrtool", "tui", "--config", cfg_c, NULL};
+    const char *argv_c[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_c, NULL};
     CHECK(pty_spawn(&t, argv_c, "xterm-256color", 24, 80) == 0);
     CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-    CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
     pty_send_str(&t, " ");
     CHECK(pty_wait_text(&t, "CPU Usage", 2500));
     CHECK(pty_wait_text(&t, "History shorter than 1h", 2000));
@@ -19253,12 +19666,81 @@ static void test_ui_pty(void) {
         (void)waitpid(updater, &ust, 0);
     }
 
+    /* ===== Scenario D: non-default refresh period + per-disk history error === */
+    {
+        char storage_d[512], cfg_d[512], cfg_d_path[512];
+        snprintf(storage_d, sizeof(storage_d), "%.400s/storage_d", root_abs);
+        char errd[256];
+        CHECK(storage_ensure_dirs(storage_d, errd, sizeof(errd)) ==
+              STORAGE_OK);
+        storage_host_record_t hr = host_rec_default(base - 3590, 5.0, 1000.0,
+                                                    25.0);
+        CHECK(storage_append_host(storage_d, &hr) == STORAGE_OK);
+        hr = host_rec_default(base - 5, 8.0, 2000.0, 30.0);
+        CHECK(storage_append_host(storage_d, &hr) == STORAGE_OK);
+        char ddate[9], diskpath[1200], exttarget[1200];
+        util_format_local_date(base, ddate);
+        fmt_path_buf(diskpath, sizeof(diskpath),
+                     "%s/history/disk-vda-%s.bin", storage_d, ddate);
+        fmt_path_buf(exttarget, sizeof(exttarget), "%s/ext_disk_target",
+                     root_abs);
+        CHECK(write_text_file(exttarget, "target") == 0);
+        CHECK(symlink(exttarget, diskpath) == 0);
+        snprintf(cfg_d_path, sizeof(cfg_d_path), "%.480s/d.ini", root_abs);
+        snprintf(cfg_d, sizeof(cfg_d), "%s", cfg_d_path);
+        CHECK(write_tui_config(cfg_d, "en", storage_d, 1, "1h", 10, 1, 1) ==
+              0);
+        setenv("MTRTOOL_TEST_NOW_EPOCH", base_s, 1);
+        setenv("MTRTOOL_CGROUP_ROOT", nocg, 1);
+        setenv("MTRTOOL_PROC_MOUNTS", "tests/fixtures/mounts.txt", 1);
+        setenv("MTRTOOL_MOUNT_PROBE_HELPER", helper, 1);
+        setenv("MTRTOOL_DEV_ROOT", nodev, 1);
+        setenv("MTRTOOL_SYS_DRM_ROOT", nodrm, 1);
+        setenv("MTRTOOL_NVIDIA_SMI_PATH", nosmi, 1);
+        setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+        setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+        const char *argv_d[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_d, NULL};
+        CHECK(pty_spawn(&t, argv_d, "xterm-256color", 24, 80) == 0);
+        CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
+        pty_send_str(&t, " ");
+        CHECK(pty_wait_text(&t, "CPU Usage", 2500));
+        /* Mount refresh period follows cfg.disk_usage_seconds (10s, not 5s). */
+        pty_send_str(&t, "3");
+        CHECK(pty_wait_text(&t, "Disks", 1200));
+        CHECK(pty_wait_text(&t, "Refresh: 10s", 1500));
+        CHECK(pty_wait_no_text(&t, "Refresh: 5s", 500));
+        /* Host history is readable; selecting a disk whose history file is a
+           symlink (unreadable) must show a disk-specific notice. */
+        pty_send_str(&t, "4");
+        CHECK(pty_wait_text(&t, "Disk IO", 1200));
+        pty_send_str(&t, "d");
+        CHECK(pty_wait_text(&t, "Disk: vda", 1200));
+        CHECK(pty_wait_text(&t, "Cannot read history storage for the selected disk",
+                            2000));
+        /* Aggregate mode uses Host state, so the disk notice clears. */
+        pty_send_str(&t, "d");
+        CHECK(pty_wait_text(&t, "Disk: Aggregate (all disks)", 1200));
+        CHECK(pty_wait_no_text(&t, "selected disk", 1500));
+        /* Selecting the bad disk again fails; removing the bad file and
+           forcing a refresh recovers (no fabricated history, notice clears). */
+        pty_send_str(&t, "d");
+        CHECK(pty_wait_text(&t, "selected disk", 2000));
+        CHECK(unlink(diskpath) == 0);
+        pty_send_str(&t, "4");
+        CHECK(pty_wait_no_text(&t, "selected disk", 2500));
+        pty_send_str(&t, "q");
+        CHECK(pty_finish(&t, 2500, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        pty_free(&t);
+    }
+
     /* ================= signal handling and terminal restore ================ */
     for (int si = 0; si < 2; si++) {
-        const char *argv_s[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        const char *argv_s[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_s, "xterm-256color", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2000));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 2500));
         int sigsent = si == 0 ? SIGINT : SIGTERM;
@@ -19272,7 +19754,7 @@ static void test_ui_pty(void) {
 
     /* ================= TERM=dumb / missing terminfo / non-TTY =========== */
     {
-        const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        const char *argv_e[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_e, "dumb", 24, 80) == 0);
         CHECK(pty_finish(&t, 2000, &code, &sig));
         CHECK(code == 1 && sig == 0);
@@ -19282,7 +19764,7 @@ static void test_ui_pty(void) {
         pty_free(&t);
     }
     {
-        const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        const char *argv_e[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_e, "no_such_term_xyz", 24, 80) == 0);
         CHECK(pty_finish(&t, 2000, &code, &sig));
         CHECK(code == 1 && sig == 0);
@@ -19293,10 +19775,10 @@ static void test_ui_pty(void) {
     }
     {
         /* Monochrome vt100 terminal: no colors, must render and exit cleanly. */
-        const char *argv_e[] = {"./mtrtool", "tui", "--config", cfg_a, NULL};
+        const char *argv_e[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg_a, NULL};
         CHECK(pty_spawn(&t, argv_e, "vt100", 24, 80) == 0);
         CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
-        CHECK(pty_wait_text(&t, "mtrtool 0.5.1", 1000));
+        CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1000));
         pty_send_str(&t, " ");
         CHECK(pty_wait_text(&t, "CPU Usage", 3000));
         CHECK(t.raw != NULL && strstr(t.raw, "\x1b[31m") == NULL);
@@ -19310,7 +19792,7 @@ static void test_ui_pty(void) {
         char out_f[512], err_f[512];
         snprintf(out_f, sizeof(out_f), "%.440s/nontty.out", root_abs);
         snprintf(err_f, sizeof(err_f), "%.440s/nontty.err", root_abs);
-        const char *argv_nt[] = {"./mtrtool", "tui", "--lang", "en",
+        const char *argv_nt[] = {MTRTOOL_TEST_BIN, "tui", "--lang", "en",
                                  "--config", cfg_a, NULL};
         pid_t pid = spawn_capture_argv(argv_nt, out_f, err_f);
         CHECK(pid > 0);
@@ -19322,6 +19804,1468 @@ static void test_ui_pty(void) {
     }
 
     for (int i = 0; i < ENV_COUNT; i++) {
+        restore_env_var(env_names[i], &saved[i]);
+    }
+    remove_tree(root);
+}
+
+/* ---------------- second security/hardening batch tests ---------------- */
+
+static int test_count_event_lines_cb(const char *line, void *user) {
+    (void)line;
+    (*(int *)user)++;
+    return 0;
+}
+
+static int test_count_open_fds(void) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static void test_util_sanitize_display(void) {
+    char out[256], again[256];
+    const char hostile[] =
+        "svc\x1b[31m\tname\r\n\xe2\x80\xae" /* U+202E */
+        "\xc2\x85"                         /* C1 NEL */
+        "\xe4\xb8\xad\xe6\x96\x87";       /* 中文 */
+    size_t n = util_sanitize_display(hostile, out, sizeof(out));
+    CHECK(n > 0 && n == strlen(out));
+    CHECK(strstr(out, "\x1b") == NULL);
+    CHECK(strchr(out, '\n') == NULL);
+    CHECK(strchr(out, '\r') == NULL);
+    CHECK(strchr(out, '\t') == NULL);
+    CHECK(strstr(out, "\xe2\x80\xae") == NULL);
+    CHECK(strstr(out, "\xe4\xb8\xad\xe6\x96\x87") != NULL);
+    CHECK(strchr(out, '?') != NULL);
+    CHECK(util_sanitize_display(out, again, sizeof(again)) == n);
+    CHECK(strcmp(out, again) == 0);
+
+    const char invalid[] = "a\xff\xfe\xe4\xb8z";
+    CHECK(util_sanitize_display(invalid, out, sizeof(out)) > 0);
+    CHECK(strstr(out, "\xEF\xBF\xBD") != NULL);
+    CHECK(strstr(out, "a") != NULL && strstr(out, "z") != NULL);
+    CHECK(util_sanitize_display("abcdef", out, 4) == 3);
+    CHECK(strcmp(out, "abc") == 0);
+    CHECK(util_sanitize_display(NULL, out, sizeof(out)) == 0);
+    CHECK(out[0] == '\0');
+    CHECK(util_sanitize_display("x", out, 0) == 0);
+}
+
+static void test_input_limits_and_config(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char path[1200], err[512];
+    config_t cfg;
+    config_set_warnings_enabled(0);
+
+    /* Overlong config line is rejected as a whole. */
+    snprintf(path, sizeof(path), "%s/long.ini", root);
+    FILE *fp = fopen(path, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        fputs("[general]\nlanguage = ", fp);
+        for (int i = 0; i < 20000; i++) fputc('a', fp);
+        fputc('\n', fp);
+        fclose(fp);
+    }
+    err[0] = '\0';
+    CHECK(config_load(path, &cfg, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "too long") != NULL);
+
+    /* Embedded NUL in a config line is rejected. */
+    snprintf(path, sizeof(path), "%s/nul.ini", root);
+    const char nul_line[] = "[general]\nlanguage = en\0hidden\n";
+    CHECK(write_bytes_file(path, nul_line, sizeof(nul_line) - 1) == 0);
+    err[0] = '\0';
+    CHECK(config_load(path, &cfg, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "NUL") != NULL);
+
+    /* Duplicate sections/keys keep last-value-wins semantics. */
+    snprintf(path, sizeof(path), "%s/dup.ini", root);
+    CHECK(write_text_file(path,
+        "[general]\nlanguage = en\nlanguage = zh\n"
+        "[sampling]\ninterval_seconds = 2\ninterval_seconds = 3\n") == 0);
+    err[0] = '\0';
+    CHECK(config_load(path, &cfg, err, sizeof(err)) == 0);
+    if (err[0] == '\0') {
+        CHECK(strcmp(cfg.language, "zh") == 0);
+        CHECK(cfg.interval_seconds == 3);
+    }
+    config_free(&cfg);
+
+    /* A line within the limit still rejects an over-CONFIG_STR_MAX value. */
+    snprintf(path, sizeof(path), "%s/longval.ini", root);
+    fp = fopen(path, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        fputs("[alerts.feishu]\nwebhook = ", fp);
+        for (int i = 0; i < 600; i++) fputc('a', fp);
+        fputc('\n', fp);
+        fclose(fp);
+    }
+    err[0] = '\0';
+    CHECK(config_load(path, &cfg, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "too long") != NULL);
+
+    /* Storage text inputs: overlong/NUL lines are skipped whole, valid lines
+       still load, and existing identity data stays intact. */
+    char dir[1024], absdir[400];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    CHECK(storage_ensure_dirs(absdir, err, sizeof(err)) == STORAGE_OK);
+    int64_t now = local_epoch(2026, 12, 22, 12, 0, 0);
+
+    char meta_dir[1300], meta_path[1400];
+    snprintf(meta_path, sizeof(meta_path), "%s/meta", absdir);
+    CHECK(mkdir(meta_path, 0700) == 0 || errno == EEXIST);
+    snprintf(meta_path, sizeof(meta_path), "%s/meta/services.tsv", absdir);
+    const char *svc_path = "system.slice/limit-ok.service";
+    char svc_hash[STORAGE_HASH_HEX_SIZE];
+    storage_hash_hex(svc_path, svc_hash);
+    fp = fopen(meta_path, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        (void)fchmod(fileno(fp), 0600);
+        for (int i = 0; i < 40000; i++) fputc('x', fp);
+        fputc('\n', fp);
+        fprintf(fp, "%s\t%s\tlimit-ok.service\n", svc_hash, svc_path);
+        fclose(fp);
+    }
+    storage_service_meta_t sm;
+    memset(&sm, 0, sizeof(sm));
+    CHECK(storage_meta_lookup_service(absdir, svc_hash, &sm) == 1);
+    CHECK(strcmp(sm.path, svc_path) == 0);
+    (void)meta_dir;
+
+    char state_path[1300];
+    snprintf(state_path, sizeof(state_path), "%s/state", absdir);
+    fp = fopen(state_path, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        (void)fchmod(fileno(fp), 0600);
+        for (int i = 0; i < 20000; i++) fputc('y', fp);
+        fputs("\nlast_report_date=2026-12-23\npending_report_date=\n", fp);
+        fclose(fp);
+    }
+    storage_state_t st;
+    CHECK(storage_state_load(absdir, &st) == STORAGE_OK);
+    CHECK(strcmp(st.last_report_date, "2026-12-23") == 0);
+    /* Embedded NUL state line is ignored instead of truncating into a date. */
+    const char state_nul[] =
+        "last_report_date=2026-01-01\0evil\npending_report_date=2026-12-24\n";
+    CHECK(write_bytes_file(state_path, state_nul, sizeof(state_nul) - 1) == 0);
+    CHECK(storage_state_load(absdir, &st) == STORAGE_OK);
+    CHECK(st.last_report_date[0] == '\0');
+    CHECK(strcmp(st.pending_report_date, "2026-12-24") == 0);
+
+    char ev_path[1300];
+    snprintf(ev_path, sizeof(ev_path), "%s/events/events-20261222.log",
+             absdir);
+    CHECK(storage_event_append(absdir, now, "daemon_start", "info", "first",
+                               NULL) == STORAGE_OK);
+    fp = fopen(ev_path, "ab");
+    CHECK(fp != NULL);
+    if (fp) {
+        for (int i = 0; i < 40000; i++) fputc('z', fp);
+        fputc('\n', fp);
+        fclose(fp);
+    }
+    CHECK(storage_event_append(absdir, now + 1, "daemon_start", "info",
+                               "second", NULL) == STORAGE_OK);
+    int ev_lines = 0;
+    storage_read_stats_t estats;
+    storage_read_stats_reset(&estats);
+    CHECK(storage_read_event_lines(absdir, now - 10, now + 10,
+                                   test_count_event_lines_cb, &ev_lines,
+                                   &estats) == STORAGE_OK);
+    CHECK(ev_lines == 2);
+
+    remove_tree(root);
+}
+
+static void test_csv_formula_and_display(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dir[1024], absdir[400], err[512];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    CHECK(storage_ensure_dirs(absdir, err, sizeof(err)) == STORAGE_OK);
+    int64_t now = local_epoch(2026, 12, 22, 12, 0, 0);
+
+    /* Mount meta with formula-leading key/mount, control chars, normal values. */
+    const char *keys[3] = {"=cmd", "/mnt/ctrl", "/mnt/normal"};
+    const char *labels[3] = {" +1+2", "\x1b[31mSafe\tName",
+                             "Normal, \"Q\""};
+    storage_mount_meta_t mm[3];
+    memset(mm, 0, sizeof(mm));
+    storage_mount_record_t mr;
+    memset(&mr, 0, sizeof(mr));
+    mr.epoch = now - 10;
+    mr.used_bytes = 1000.0;
+    mr.total_bytes = 4000.0;
+    mr.avail_bytes = 3000.0;
+    mr.use_pct = 25.0;
+    for (int i = 0; i < 3; i++) {
+        storage_hash_hex(keys[i], mm[i].hash);
+        snprintf(mm[i].key, sizeof(mm[i].key), "%s", keys[i]);
+        snprintf(mm[i].mount, sizeof(mm[i].mount), "%s", labels[i]);
+        snprintf(mm[i].device, sizeof(mm[i].device), "/dev/vd%c", 'a' + i);
+        snprintf(mm[i].fstype, sizeof(mm[i].fstype), "ext4");
+        CHECK(storage_append_mount(absdir, mm[i].hash, &mr) == STORAGE_OK);
+    }
+    CHECK(storage_meta_upsert_mounts(absdir, mm, 3) == STORAGE_OK);
+
+    const char *svc_paths[2] = {"=svcpath", "system.slice/ok.service"};
+    const char *svc_names[2] = {"@evil", "ok.service"};
+    storage_service_meta_t sm[2];
+    memset(sm, 0, sizeof(sm));
+    storage_service_record_t sr;
+    memset(&sr, 0, sizeof(sr));
+    sr.epoch = now - 10;
+    sr.tasks = 1;
+    sr.cpu_pct = 2.5;
+    sr.memory_bytes = 4096.0;
+    for (int i = 0; i < 2; i++) {
+        storage_hash_hex(svc_paths[i], sm[i].hash);
+        snprintf(sm[i].path, sizeof(sm[i].path), "%s", svc_paths[i]);
+        snprintf(sm[i].name, sizeof(sm[i].name), "%s", svc_names[i]);
+        CHECK(storage_append_service(absdir, sm[i].hash, &sr) == STORAGE_OK);
+    }
+    CHECK(storage_meta_upsert_services(absdir, sm, 2) == STORAGE_OK);
+
+    config_t cfg;
+    config_set_defaults(&cfg);
+    snprintf(cfg.storage_dir, sizeof(cfg.storage_dir), "%s", absdir);
+    char out[1200], csvbuf[16384];
+    snprintf(out, sizeof(out), "%s/mount.csv", root);
+    size_t rows = 0;
+    err[0] = '\0';
+    CHECK(history_export_run(&cfg, now - 3600, now, "mount", NULL, out,
+                             &rows, NULL, err, sizeof(err)) == 0);
+    CHECK(rows == 3);
+    CHECK(read_text_file_test(out, csvbuf, sizeof(csvbuf)) > 0);
+    CHECK(strstr(csvbuf, ",'=cmd,' +1+2,") != NULL);
+    CHECK(strstr(csvbuf, "?[31mSafe Name") != NULL);
+    CHECK(strstr(csvbuf, "\x1b") == NULL);
+    CHECK(strchr(csvbuf, '\t') == NULL);
+    CHECK(strstr(csvbuf, "\"Normal, \"\"Q\"\"\"") != NULL);
+    CHECK(strstr(csvbuf, ",'1000") == NULL);
+    CHECK(strstr(csvbuf, ",'25") == NULL);
+
+    snprintf(out, sizeof(out), "%s/service.csv", root);
+    rows = 0;
+    err[0] = '\0';
+    CHECK(history_export_run(&cfg, now - 3600, now, "service", NULL, out,
+                             &rows, NULL, err, sizeof(err)) == 0);
+    CHECK(rows == 2);
+    CHECK(read_text_file_test(out, csvbuf, sizeof(csvbuf)) > 0);
+    CHECK(strstr(csvbuf, ",'=svcpath,'@evil,") != NULL);
+    CHECK(strstr(csvbuf, ",ok.service,") != NULL);
+    remove_tree(root);
+}
+
+static void test_display_sanitization_outputs(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dir[1024], absdir[400], err[512];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    CHECK(storage_ensure_dirs(absdir, err, sizeof(err)) == STORAGE_OK);
+    int64_t now = local_epoch(2026, 12, 22, 12, 0, 0);
+    const char *evil = "/mnt/evil\x1b[31m\t\n\r\xe2\x80\xae";
+    const char *evil_svc =
+        "evil\x1b[31m\t\n\r\xe2\x80\xae.service";
+    storage_mount_meta_t mm;
+    memset(&mm, 0, sizeof(mm));
+    storage_hash_hex(evil, mm.hash);
+    snprintf(mm.key, sizeof(mm.key), "%s", evil);
+    snprintf(mm.mount, sizeof(mm.mount), "%s", evil);
+    snprintf(mm.device, sizeof(mm.device), "/dev/vda2");
+    snprintf(mm.fstype, sizeof(mm.fstype), "ext4");
+    CHECK(storage_meta_upsert_mounts(absdir, &mm, 1) == STORAGE_OK);
+    storage_mount_record_t mr;
+    memset(&mr, 0, sizeof(mr));
+    mr.epoch = now - 10;
+    mr.used_bytes = 100.0;
+    mr.total_bytes = 200.0;
+    mr.avail_bytes = 100.0;
+    mr.use_pct = 50.0;
+    CHECK(storage_append_mount(absdir, mm.hash, &mr) == STORAGE_OK);
+    storage_service_meta_t sm;
+    memset(&sm, 0, sizeof(sm));
+    storage_hash_hex("system.slice/evil.service", sm.hash);
+    snprintf(sm.path, sizeof(sm.path), "system.slice/evil.service");
+    snprintf(sm.name, sizeof(sm.name), "%s", evil_svc);
+    CHECK(storage_meta_upsert_services(absdir, &sm, 1) == STORAGE_OK);
+    storage_service_record_t sr;
+    memset(&sr, 0, sizeof(sr));
+    sr.epoch = now - 10;
+    sr.tasks = 1;
+    sr.cpu_pct = 1.0;
+    sr.memory_bytes = 1024.0;
+    CHECK(storage_append_service(absdir, sm.hash, &sr) == STORAGE_OK);
+
+    /* Raw identity preserved in meta storage. */
+    storage_service_meta_t sm_out;
+    memset(&sm_out, 0, sizeof(sm_out));
+    CHECK(storage_meta_lookup_service(absdir, sm.hash, &sm_out) == 1);
+    CHECK(strstr(sm_out.name, "\x1b") != NULL);
+    CHECK(strstr(sm_out.name, "\xe2\x80\xae") != NULL);
+
+    config_t cfg;
+    config_set_defaults(&cfg);
+    snprintf(cfg.language, sizeof(cfg.language), "en");
+    snprintf(cfg.storage_dir, sizeof(cfg.storage_dir), "%s", absdir);
+    cfg.raw_interval_seconds = 5;
+    cfg.disk_usage_seconds = 5;
+    char *text = NULL;
+    report_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    CHECK(report_generate(&cfg, I18N_LANG_EN, now, 3600, &text, &meta) ==
+          STORAGE_OK);
+    CHECK(text != NULL);
+    if (text) {
+        CHECK(strstr(text, "\x1b") == NULL);
+        CHECK(strstr(text, "\xe2\x80\xae") == NULL);
+        CHECK(strchr(text, '\t') == NULL);
+        CHECK(strchr(text, '\r') == NULL);
+        CHECK(strstr(text, "/mnt/evil?[31m") != NULL);
+        CHECK(strstr(text, "evil?[31m") != NULL);
+        free(text);
+    }
+
+    /* Event log sanitizes controls/bidi before JSON escaping. */
+    storage_event_extra_t ex;
+    memset(&ex, 0, sizeof(ex));
+    ex.has_reason = 1;
+    ex.reason = "reason\x1b[31m\t\xe2\x80\xae";
+    CHECK(storage_event_append(absdir, now, "test_evt", "warn",
+                               "bad\x1b[31m\tline\xe2\x80\xae", &ex) ==
+          STORAGE_OK);
+    char evpath[1300], evbuf[4096];
+    snprintf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+             absdir);
+    CHECK(read_text_file_test(evpath, evbuf, sizeof(evbuf)) > 0);
+    CHECK(strstr(evbuf, "\x1b") == NULL);
+    CHECK(strstr(evbuf, "\xe2\x80\xae") == NULL);
+    CHECK(strstr(evbuf, "\\u001b") == NULL);
+    CHECK(strchr(evbuf, '\t') == NULL);
+    CHECK(strstr(evbuf, "bad?[31m line?") != NULL);
+
+    /* Feishu alert payload hostname and text payloads stay safe. */
+    snprintf(cfg.feishu_webhook, sizeof(cfg.feishu_webhook), "%s",
+             "https://example.invalid/hook?token=wsecret");
+    cfg.feishu_secret[0] = '\0';
+    feishu_alert_t alert;
+    memset(&alert, 0, sizeof(alert));
+    snprintf(alert.hostname, sizeof(alert.hostname), "%s",
+             "node\x1b[31m\t\xe2\x80\xae");
+    snprintf(alert.rule_name, sizeof(alert.rule_name), "%s", "cpu");
+    alert.level = ALERT_LEVEL_WARN;
+    alert.value = 90.0;
+    alert.threshold = 80.0;
+    alert.duration_seconds = 5.0;
+    alert.timestamp = (double)now;
+    char pbuf[8192];
+    CHECK(feishu_build_payload(&alert, &cfg, pbuf, sizeof(pbuf)) ==
+          MTRTOOL_OK);
+    CHECK(json_is_valid(pbuf));
+    CHECK(strstr(pbuf, "\x1b") == NULL);
+    CHECK(strstr(pbuf, "\xe2\x80\xae") == NULL);
+    CHECK(strstr(pbuf, "\\u001b") == NULL);
+    CHECK(strstr(pbuf, "node?[31m") != NULL);
+    char *text2 = NULL;
+    CHECK(report_generate(&cfg, I18N_LANG_EN, now, 3600, &text2, &meta) ==
+          STORAGE_OK);
+    if (text2) {
+        CHECK(feishu_build_text_payload(&cfg, text2, pbuf, sizeof(pbuf)) ==
+              MTRTOOL_OK);
+        CHECK(json_is_valid(pbuf));
+        CHECK(strstr(pbuf, "\x1b") == NULL);
+        CHECK(strstr(pbuf, "\xe2\x80\xae") == NULL);
+        free(text2);
+    }
+    remove_tree(root);
+}
+
+static void test_storage_file_safety_checks(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dir[1024], absdir[400], err[512], date8[9];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    CHECK(storage_ensure_dirs(absdir, err, sizeof(err)) == STORAGE_OK);
+    int64_t now = local_epoch(2026, 12, 22, 12, 0, 0);
+    util_format_local_date(now, date8);
+
+    storage_host_record_t hr = host_rec_default(now, 1.0, 1.0, 1.0);
+    CHECK(storage_append_host(absdir, &hr) == STORAGE_OK);
+    char hpath[1300], hlink[1300];
+    snprintf(hpath, sizeof(hpath), "%s/history/host-%s.bin", absdir, date8);
+    snprintf(hlink, sizeof(hlink), "%s/host_alias.bin", root);
+    long hsize = file_size_test(hpath);
+    CHECK(hsize > 0);
+    CHECK(link(hpath, hlink) == 0);
+    storage_host_record_t hr2 = host_rec_default(now + 5, 2.0, 2.0, 2.0);
+    CHECK(storage_append_host(absdir, &hr2) != STORAGE_OK);
+    CHECK(file_size_test(hpath) == hsize);
+    CHECK(file_size_test(hlink) == hsize);
+    CHECK(unlink(hlink) == 0);
+    CHECK(storage_append_host(absdir, &hr2) == STORAGE_OK);
+    CHECK(file_size_test(hpath) > hsize);
+    hsize = file_size_test(hpath);
+    CHECK(chmod(hpath, 0660) == 0);
+    storage_host_record_t hr3 = host_rec_default(now + 10, 3.0, 3.0, 3.0);
+    CHECK(storage_append_host(absdir, &hr3) != STORAGE_OK);
+    CHECK(file_size_test(hpath) == hsize);
+    CHECK(chmod(hpath, 0644) == 0);
+    CHECK(storage_append_host(absdir, &hr3) == STORAGE_OK);
+    CHECK(chmod(hpath, 0600) == 0);
+
+    /* Events log hard link and group-writable mode are rejected unchanged. */
+    CHECK(storage_event_append(absdir, now, "daemon_start", "info", "ok",
+                               NULL) == STORAGE_OK);
+    char evpath[1300], evlink[1300];
+    snprintf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+             absdir);
+    snprintf(evlink, sizeof(evlink), "%s/ev_alias.log", root);
+    long evsize = file_size_test(evpath);
+    CHECK(link(evpath, evlink) == 0);
+    CHECK(storage_event_append(absdir, now + 1, "daemon_start", "info",
+                               "blocked", NULL) != STORAGE_OK);
+    CHECK(file_size_test(evpath) == evsize);
+    CHECK(unlink(evlink) == 0);
+    CHECK(chmod(evpath, 0660) == 0);
+    CHECK(storage_event_append(absdir, now + 1, "daemon_start", "info",
+                               "blocked", NULL) != STORAGE_OK);
+    CHECK(file_size_test(evpath) == evsize);
+    CHECK(chmod(evpath, 0600) == 0);
+    CHECK(storage_event_append(absdir, now + 1, "daemon_start", "info",
+                               "after", NULL) == STORAGE_OK);
+
+    /* Meta/state hard links and loose modes are rejected without edits. */
+    storage_mount_meta_t mm;
+    memset(&mm, 0, sizeof(mm));
+    snprintf(mm.hash, sizeof(mm.hash), "aaaaaaaaaaaaaaaa");
+    snprintf(mm.key, sizeof(mm.key), "/p");
+    snprintf(mm.mount, sizeof(mm.mount), "/p");
+    snprintf(mm.device, sizeof(mm.device), "/dev/p");
+    snprintf(mm.fstype, sizeof(mm.fstype), "ext4");
+    CHECK(storage_meta_upsert_mounts(absdir, &mm, 1) == STORAGE_OK);
+    char meta_path[1300], meta_link[1300];
+    snprintf(meta_path, sizeof(meta_path), "%s/meta/mounts.tsv", absdir);
+    snprintf(meta_link, sizeof(meta_link), "%s/meta_alias.tsv", root);
+    CHECK(link(meta_path, meta_link) == 0);
+    mm.key[0] = '\0';
+    snprintf(mm.key, sizeof(mm.key), "/p2");
+    CHECK(storage_meta_upsert_mounts(absdir, &mm, 1) != STORAGE_OK);
+    CHECK(storage_meta_lookup_mount(absdir, "aaaaaaaaaaaaaaaa", NULL) != 1);
+    CHECK(unlink(meta_link) == 0);
+    CHECK(storage_meta_upsert_mounts(absdir, &mm, 1) == STORAGE_OK);
+
+    storage_state_t st;
+    storage_state_init(&st);
+    snprintf(st.last_report_date, sizeof(st.last_report_date), "2026-12-22");
+    CHECK(storage_state_save(absdir, &st) == STORAGE_OK);
+    char state_path[1300], state_link[1300];
+    snprintf(state_path, sizeof(state_path), "%s/state", absdir);
+    snprintf(state_link, sizeof(state_link), "%s/state_alias", root);
+    CHECK(link(state_path, state_link) == 0);
+    storage_state_t loaded;
+    CHECK(storage_state_load(absdir, &loaded) != STORAGE_OK);
+    CHECK(unlink(state_link) == 0);
+    CHECK(chmod(state_path, 0660) == 0);
+    CHECK(storage_state_load(absdir, &loaded) != STORAGE_OK);
+    CHECK(chmod(state_path, 0600) == 0);
+    CHECK(storage_state_load(absdir, &loaded) == STORAGE_OK);
+    CHECK(strcmp(loaded.last_report_date, "2026-12-22") == 0);
+
+    /* report-state delivery proof hard link/loose mode is rejected. */
+    char rsdir[1300], rspath[1400], rs_link[1400];
+    snprintf(rsdir, sizeof(rsdir), "%s/report-state", absdir);
+    CHECK(mkdir(rsdir, 0700) == 0 || errno == EEXIST);
+    snprintf(rspath, sizeof(rspath), "%s/2026-12-22", rsdir);
+    const char *reccontent =
+        "version=1\ndate=2026-12-22\nstatus=delivered\nattempt=1\n"
+        "started_ts=1700000000\nupdated_ts=1700000000\ntoken=1\n"
+        "prev_attempt=0\nprev_started_ts=0\nprev_updated_ts=0\n";
+    CHECK(write_text_file(rspath, reccontent) == 0);
+    CHECK(chmod(rspath, 0600) == 0);
+    config_t rcfg;
+    config_set_defaults(&rcfg);
+    snprintf(rcfg.language, sizeof(rcfg.language), "en");
+    snprintf(rcfg.storage_dir, sizeof(rcfg.storage_dir), "%s", absdir);
+    snprintf(rcfg.feishu_webhook, sizeof(rcfg.feishu_webhook), "%s",
+             "https://example.invalid/hook?token=wsecret");
+    rcfg.feishu_timeout_seconds = 1;
+    int64_t rnow = local_epoch(2026, 12, 22, 12, 0, 0);
+    storage_state_t rst;
+    storage_state_init(&rst);
+    report_attempt_result_t res;
+    memset(&res, 0, sizeof(res));
+    unlink(state_path);
+    CHECK(report_attempt(&rcfg, I18N_LANG_EN, rnow, &rst, 0, &res) ==
+          STORAGE_OK);
+    CHECK(res.already_sent == 1);
+    snprintf(rs_link, sizeof(rs_link), "%s/rs_alias", root);
+    CHECK(link(rspath, rs_link) == 0);
+    storage_state_init(&rst);
+    memset(&res, 0, sizeof(res));
+    unlink(state_path);
+    CHECK(report_attempt(&rcfg, I18N_LANG_EN, rnow, &rst, 0, &res) ==
+          STORAGE_OK);
+    CHECK(res.state_corrupt == 1);
+    CHECK(unlink(rs_link) == 0);
+    CHECK(chmod(rspath, 0660) == 0);
+    storage_state_init(&rst);
+    memset(&res, 0, sizeof(res));
+    unlink(state_path);
+    CHECK(report_attempt(&rcfg, I18N_LANG_EN, rnow, &rst, 0, &res) ==
+          STORAGE_OK);
+    CHECK(res.state_corrupt == 1);
+    CHECK(chmod(rspath, 0600) == 0);
+    storage_state_init(&rst);
+    memset(&res, 0, sizeof(res));
+    unlink(state_path);
+    CHECK(report_attempt(&rcfg, I18N_LANG_EN, rnow, &rst, 0, &res) ==
+          STORAGE_OK);
+    CHECK(res.already_sent == 1);
+    remove_tree(root);
+}
+
+static void test_storage_bounded_lock_wait(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char dir[1024], absdir[400], err[512], date8[9];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    CHECK(storage_ensure_dirs(absdir, err, sizeof(err)) == STORAGE_OK);
+    int64_t now = local_epoch(2026, 12, 22, 12, 0, 0);
+    util_format_local_date(now, date8);
+
+    /* History append skips the write after a bounded wait while another
+       process/open description holds LOCK_EX; existing data is unchanged. */
+    storage_host_record_t hr = host_rec_default(now, 1.0, 1.0, 1.0);
+    CHECK(storage_append_host(absdir, &hr) == STORAGE_OK);
+    char hpath[1300];
+    snprintf(hpath, sizeof(hpath), "%s/history/host-%s.bin", absdir, date8);
+    long hsize = file_size_test(hpath);
+    int hfd = open(hpath, O_RDWR | O_CLOEXEC);
+    CHECK(hfd >= 0);
+    if (hfd < 0) {
+        remove_tree(root);
+        return;
+    }
+    CHECK(flock(hfd, LOCK_EX) == 0);
+    storage_host_record_t hr2 = host_rec_default(now + 5, 2.0, 2.0, 2.0);
+    double t0 = test_mono_s();
+    int rc = storage_append_host(absdir, &hr2);
+    double elapsed = test_mono_s() - t0;
+    CHECK(rc == STORAGE_ERR_LOCKED);
+    CHECK(elapsed >= 0.05 && elapsed < 1.5);
+    CHECK(file_size_test(hpath) == hsize);
+    CHECK(flock(hfd, LOCK_UN) == 0);
+    close(hfd);
+    CHECK(storage_append_host(absdir, &hr2) == STORAGE_OK);
+    CHECK(file_size_test(hpath) > hsize);
+
+    /* Event append uses the same bounded wait and preserves the log. */
+    CHECK(storage_event_append(absdir, now, "daemon_start", "info", "ok",
+                               NULL) == STORAGE_OK);
+    char evpath[1300], ev_before[4096], ev_after[4096];
+    snprintf(evpath, sizeof(evpath), "%s/events/events-20261222.log",
+             absdir);
+    CHECK(read_text_file_test(evpath, ev_before, sizeof(ev_before)) > 0);
+    int evfd = open(evpath, O_RDWR | O_CLOEXEC);
+    CHECK(evfd >= 0);
+    if (evfd < 0) {
+        remove_tree(root);
+        return;
+    }
+    CHECK(flock(evfd, LOCK_EX) == 0);
+    t0 = test_mono_s();
+    rc = storage_event_append(absdir, now + 1, "daemon_start", "info",
+                              "blocked", NULL);
+    elapsed = test_mono_s() - t0;
+    CHECK(rc == STORAGE_ERR_LOCKED);
+    CHECK(elapsed >= 0.05 && elapsed < 1.5);
+    CHECK(read_text_file_test(evpath, ev_after, sizeof(ev_after)) > 0);
+    CHECK(strcmp(ev_before, ev_after) == 0);
+
+    /* Signal interruption ends the wait immediately (no infinite EINTR retry). */
+    struct sigaction old_sa;
+    memset(&old_sa, 0, sizeof(old_sa));
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = test_alarm_handler;
+    sigemptyset(&sa.sa_mask);
+    CHECK(sigaction(SIGALRM, &sa, &old_sa) == 0);
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    it.it_value.tv_usec = 30000;
+    CHECK(setitimer(ITIMER_REAL, &it, NULL) == 0);
+    t0 = test_mono_s();
+    rc = storage_event_append(absdir, now + 2, "daemon_start", "info",
+                              "interrupted", NULL);
+    elapsed = test_mono_s() - t0;
+    memset(&it, 0, sizeof(it));
+    (void)setitimer(ITIMER_REAL, &it, NULL);
+    (void)sigaction(SIGALRM, &old_sa, NULL);
+    CHECK(rc == STORAGE_ERR_LOCKED);
+    CHECK(elapsed < 0.5);
+    CHECK(flock(evfd, LOCK_UN) == 0);
+    close(evfd);
+    CHECK(storage_event_append(absdir, now + 3, "daemon_start", "info",
+                               "after", NULL) == STORAGE_OK);
+
+    /* Daemon integration: holding the host history file lock must not freeze
+       sampling/events or exceed the shutdown budget. */
+    char cfgpath[1200], out[1200], errp[1200];
+    snprintf(cfgpath, sizeof(cfgpath), "%s/daemon_lock.ini", root);
+    snprintf(out, sizeof(out), "%s/daemon_lock.out", root);
+    snprintf(errp, sizeof(errp), "%s/daemon_lock.err", root);
+    char ddir[1024], absd[400];
+    snprintf(ddir, sizeof(ddir), "%s/daemon_storage", root);
+    abs_from_cwd(ddir, absd, sizeof(absd));
+    CHECK(storage_ensure_dirs(absd, err, sizeof(err)) == STORAGE_OK);
+    CHECK(write_role_config(cfgpath, "en", absd, 1, 1, "10:00", 0, 0,
+                            "", "", 0, 0.1, 99.0, 1, 60) == 0);
+    static const char *const env_names[] = {
+        "MTRTOOL_TEST_NOW_EPOCH", "MTRTOOL_CGROUP_ROOT",
+        "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
+        "MTRTOOL_DEV_ROOT", "MTRTOOL_SYS_DRM_ROOT",
+        "MTRTOOL_NVIDIA_SMI_PATH", "MTRTOOL_PROC_DISKSTATS",
+        "MTRTOOL_SYS_BLOCK_ROOT"
+    };
+    enum { LOCK_ENV_COUNT = 9 };
+    saved_env_t saved[LOCK_ENV_COUNT];
+    for (int i = 0; i < LOCK_ENV_COUNT; i++) {
+        saved[i] = save_env_var(env_names[i]);
+    }
+    setenv("MTRTOOL_TEST_NOW_EPOCH", "1797912000", 1);
+    setenv("MTRTOOL_CGROUP_ROOT", "tests/fixtures/no_such_cgroup", 1);
+    setenv("MTRTOOL_PROC_MOUNTS", "tests/fixtures/mounts.txt", 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER",
+           "tests/fixtures/mount_probe_ok.sh", 1);
+    setenv("MTRTOOL_DEV_ROOT", "tests/fixtures/no_such_dev", 1);
+    setenv("MTRTOOL_SYS_DRM_ROOT", "tests/fixtures/no_such_drm", 1);
+    unsetenv("MTRTOOL_NVIDIA_SMI_PATH");
+    setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/diskstats_a.txt", 1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+    const char *argv[] = {MTRTOOL_TEST_BIN, "daemon", "--config", cfgpath,
+                          NULL};
+    pid_t dpid = spawn_capture_argv(argv, out, errp);
+    CHECK(dpid > 0);
+    if (dpid > 0) {
+        CHECK(wait_file_contains(errp, "daemon started", 4000));
+        char ddate[9];
+        util_format_local_date(1797912000, ddate);
+        char dhpath[1300], devpath[1300];
+        snprintf(dhpath, sizeof(dhpath), "%s/history/host-%s.bin", absd,
+                 ddate);
+        snprintf(devpath, sizeof(devpath), "%s/events/events-%s.log", absd,
+                 ddate);
+        double dw = test_mono_s();
+        while (!file_exists_test(dhpath) &&
+               (test_mono_s() - dw) < 3000.0) {
+            usleep(20000);
+        }
+        CHECK(file_exists_test(dhpath));
+        int dfd = open(dhpath, O_RDWR | O_CLOEXEC);
+        CHECK(dfd >= 0);
+        struct stat dst;
+        if (dfd >= 0) {
+            CHECK(flock(dfd, LOCK_EX) == 0);
+            CHECK(fstat(dfd, &dst) == 0);
+        }
+        long dsize = dfd >= 0 ? (long)dst.st_size : file_size_test(dhpath);
+        CHECK(wait_file_contains(devpath, "\"type\":\"storage_error\"", 4000));
+        usleep(300000);
+        CHECK(pid_is_alive(dpid) == 1);
+        CHECK(file_size_test(dhpath) == dsize);
+        double tsig = test_mono_s();
+        CHECK(kill(dpid, SIGTERM) == 0);
+        int code = -1, sig = 0;
+        CHECK(wait_child_exit(dpid, 3000, &code, &sig));
+        CHECK(code == 0 && sig == 0);
+        CHECK(test_mono_s() - tsig < 2.5);
+        if (dfd >= 0) {
+            CHECK(flock(dfd, LOCK_UN) == 0);
+            close(dfd);
+        }
+    }
+    for (int i = 0; i < LOCK_ENV_COUNT; i++) {
+        restore_env_var(env_names[i], &saved[i]);
+    }
+    remove_tree(root);
+}
+
+static void test_collectors_input_limits(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char err[128];
+    config_t cfg;
+    config_set_defaults(&cfg);
+    collectors_paths_t paths;
+    metrics_snapshot_t snap;
+
+    /* Mounts: an overlong line is skipped whole; the following valid line
+       is still parsed and probed. */
+    char mounts[1200];
+    snprintf(mounts, sizeof(mounts), "%s/mounts_big.txt", root);
+    FILE *fp = fopen(mounts, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        fputs("none ", fp);
+        for (int i = 0; i < 40000; i++) fputc('a', fp);
+        fputs(" ext4 rw 0 0\n", fp);
+        fputs("/dev/vda2 /mnt/limit-ok ext4 rw 0 0\n", fp);
+        fclose(fp);
+    }
+    set_missing_paths(&paths);
+    set_ok_probe_helper(&paths);
+    fmt_path_buf(paths.proc_mounts, sizeof(paths.proc_mounts), "%s", mounts);
+    collectors_ctx_t *ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(wait_disk_usage_update(ctx, 100.0, &snap, err, sizeof(err)) ==
+              1);
+        CHECK(snap.disk_usage_count == 1);
+        collectors_ctx_destroy(ctx);
+    }
+
+    /* /proc/diskstats: overlong line, overlong/invalid names are rejected;
+       only the valid disk is tracked. */
+    char dspath[1200];
+    snprintf(dspath, sizeof(dspath), "%s/diskstats_bad.txt", root);
+    fp = fopen(dspath, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        for (int i = 0; i < 40000; i++) fputc(' ', fp);
+        fputs("\n", fp);
+        fputs("   8       0 bad/name 1 0 10 1 0 0 0 0 0 2 2 0\n", fp);
+        fputs("   8       0 verylongdeviceeeeeeeeeeeeeeeeeeeeeeeee "
+              "1 0 10 1 0 0 0 0 0 2 2 0\n", fp);
+        fputs("   8       1 vda 1 0 10 1 0 0 0 0 0 2 2 0\n", fp);
+        fclose(fp);
+    }
+    set_missing_paths(&paths);
+    fmt_path_buf(paths.proc_diskstats, sizeof(paths.proc_diskstats), "%s",
+                 dspath);
+    snprintf(paths.sys_block_root, sizeof(paths.sys_block_root),
+             "tests/fixtures/sys_block");
+    ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(snap.disk_io_count == 1);
+        collectors_ctx_destroy(ctx);
+    }
+
+    /* /proc/net/dev: overlong line and overlong iface name are skipped. */
+    char netpath[1200];
+    snprintf(netpath, sizeof(netpath), "%s/netdev_bad.txt", root);
+    fp = fopen(netpath, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        for (int i = 0; i < 40000; i++) fputc('n', fp);
+        fputs("\n", fp);
+        fputs("verylonginterfacenameeeeeeeeeeeeeeeeeeeee: 1 0 0 0 0 0 0 0 "
+              "1000 0 0 0 0 0 0 0\n", fp);
+        fputs("  eth0: 100 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0\n", fp);
+        fclose(fp);
+    }
+    set_missing_paths(&paths);
+    fmt_path_buf(paths.proc_net_dev, sizeof(paths.proc_net_dev), "%s",
+                 netpath);
+    ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(isnan(snap.net_public_tx_mbps));
+        fp = fopen(netpath, "wb");
+        CHECK(fp != NULL);
+        if (fp) {
+            for (int i = 0; i < 40000; i++) fputc('n', fp);
+            fputs("\n", fp);
+            fputs("verylonginterfacenameeeeeeeeeeeeeeeeeeeee: 1 0 0 0 0 0 0 0 "
+                  "1000 0 0 0 0 0 0 0\n", fp);
+            fputs("  eth0: 100 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0\n", fp);
+            fclose(fp);
+        }
+        CHECK(test_collect_at(ctx, 101.0, &snap, err, sizeof(err)) == 0);
+        CHECK(near(snap.net_public_tx_mbps, 0.008));
+        collectors_ctx_destroy(ctx);
+    }
+
+    /* cgroup io.stat: an overlong line rejects the file as a whole, yielding
+       unavailable rates instead of parsing a truncated prefix. */
+    char cgroot[1024], rel_path[2048], io_path[2300];
+    snprintf(cgroot, sizeof(cgroot), "%s/cg_limit", root);
+    CHECK(mkdir(cgroot, 0755) == 0);
+    write_cgroup_files(cgroot, "system.slice/big-io.service", "1\n",
+                       "4096\n", "usage_usec 100000\n", NULL);
+    snprintf(rel_path, sizeof(rel_path),
+             "%s/system.slice/big-io.service", cgroot);
+    snprintf(io_path, sizeof(io_path), "%s/io.stat", rel_path);
+    fp = fopen(io_path, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        for (int i = 0; i < 20000; i++) fputc('a', fp);
+        fputs("\n8:0 rbytes=10 wbytes=20\n", fp);
+        fclose(fp);
+    }
+    set_missing_paths(&paths);
+    fmt_path_buf(paths.cgroup_root, sizeof(paths.cgroup_root), "%s", cgroot);
+    ctx = test_ctx_create(&cfg);
+    CHECK(ctx != NULL);
+    if (ctx) {
+        collectors_ctx_set_paths(ctx, &paths);
+        CHECK(test_collect_at(ctx, 100.0, &snap, err, sizeof(err)) == 0);
+        CHECK(snap.service_count == 1);
+        if (snap.service_count == 1) {
+            CHECK(isnan(snap.services[0].input_bps));
+            CHECK(isnan(snap.services[0].output_bps));
+        }
+        collectors_ctx_destroy(ctx);
+    }
+    remove_tree(root);
+}
+
+static void test_subprocess_parent_death_fd_hygiene(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char helper[1200], pidfile[1200];
+    snprintf(helper, sizeof(helper), "%s/hang_holder.sh", root);
+    snprintf(pidfile, sizeof(pidfile), "%s/holder.pid", root);
+    char script[2048];
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\nprintf '%%s\\n' \"$$\" > '%s'\nexec sleep 30\n",
+             pidfile);
+    write_exec_script(helper, script);
+
+    /* Mount probe helper exits when its parent process is SIGKILLed. */
+    {
+        unlink(pidfile);
+        pid_t child = fork();
+        if (child == 0) {
+            config_t c;
+            config_set_defaults(&c);
+            c.disk_usage_seconds = 5;
+            collectors_paths_t p;
+            set_missing_paths(&p);
+            fixture_path_into("mounts.txt", p.proc_mounts,
+                              sizeof(p.proc_mounts));
+            fmt_path_buf(p.mount_probe_helper, sizeof(p.mount_probe_helper),
+                         "%s", helper);
+            collectors_ctx_t *cctx = test_ctx_create(&c);
+            if (!cctx) _exit(2);
+            collectors_ctx_set_paths(cctx, &p);
+            metrics_snapshot_t cs;
+            char cerr[128];
+            (void)test_collect_at(cctx, 100.0, &cs, cerr, sizeof(cerr));
+            for (;;) pause();
+        }
+        CHECK(child > 0);
+        double w0 = test_mono_s();
+        while (!file_exists_test(pidfile) &&
+               (test_mono_s() - w0) < 3000.0) {
+            usleep(10000);
+        }
+        CHECK(file_exists_test(pidfile));
+        char pbuf[64] = {0};
+        CHECK(read_text_file_test(pidfile, pbuf, sizeof(pbuf)) > 0);
+        pid_t holder = (pid_t)strtol(pbuf, NULL, 10);
+        CHECK(holder > 0 && pid_is_alive(holder) == 1);
+        CHECK(kill(child, SIGKILL) == 0);
+        int st = 0;
+        CHECK(waitpid(child, &st, 0) == child);
+        double w1 = test_mono_s();
+        while (pid_is_alive(holder) && (test_mono_s() - w1) < 2500.0) {
+            usleep(10000);
+        }
+        CHECK(pid_is_alive(holder) == 0);
+    }
+
+    /* NVIDIA probe helper exits when its parent process is SIGKILLed. */
+    {
+        char devroot[1200], smi[1200], smipid[1200], smiscript[2048];
+        snprintf(devroot, sizeof(devroot), "%s/dev_nv", root);
+        CHECK(mkdir(devroot, 0755) == 0);
+        char nvnode[1300];
+        snprintf(nvnode, sizeof(nvnode), "%s/nvidia0", devroot);
+        CHECK(write_text_file(nvnode, "") == 0);
+        snprintf(smi, sizeof(smi), "%s/fake_smi.sh", root);
+        snprintf(smipid, sizeof(smipid), "%s/smi.pid", root);
+        snprintf(smiscript, sizeof(smiscript),
+                 "#!/bin/sh\nprintf '%%s\\n' \"$$\" > '%s'\nexec sleep 30\n",
+                 smipid);
+        write_exec_script(smi, smiscript);
+        unlink(smipid);
+        pid_t child = fork();
+        if (child == 0) {
+            config_t c;
+            config_set_defaults(&c);
+            collectors_paths_t p;
+            set_missing_paths(&p);
+            fmt_path_buf(p.dev_root, sizeof(p.dev_root), "%s", devroot);
+            fmt_path_buf(p.nvidia_smi_path, sizeof(p.nvidia_smi_path), "%s",
+                         smi);
+            collectors_ctx_t *cctx = test_ctx_create(&c);
+            if (!cctx) _exit(2);
+            collectors_ctx_set_paths(cctx, &p);
+            metrics_snapshot_t cs;
+            char cerr[128];
+            (void)test_collect_at(cctx, 100.0, &cs, cerr, sizeof(cerr));
+            for (;;) pause();
+        }
+        CHECK(child > 0);
+        double w0 = test_mono_s();
+        while (!file_exists_test(smipid) &&
+               (test_mono_s() - w0) < 3000.0) {
+            usleep(10000);
+        }
+        CHECK(file_exists_test(smipid));
+        char pbuf[64] = {0};
+        CHECK(read_text_file_test(smipid, pbuf, sizeof(pbuf)) > 0);
+        pid_t holder = (pid_t)strtol(pbuf, NULL, 10);
+        CHECK(holder > 0 && pid_is_alive(holder) == 1);
+        CHECK(kill(child, SIGKILL) == 0);
+        int st = 0;
+        CHECK(waitpid(child, &st, 0) == child);
+        double w1 = test_mono_s();
+        while (pid_is_alive(holder) && (test_mono_s() - w1) < 2500.0) {
+            usleep(10000);
+        }
+        CHECK(pid_is_alive(holder) == 0);
+    }
+
+    /* curl child exits when its parent process is SIGKILLed, and inherited
+       non-CLOEXEC parent fds are closed before exec while fd 3 payload stays. */
+    {
+        char curlpath[1200], curlpid[1200], curlscript[2048];
+        snprintf(curlpath, sizeof(curlpath), "%s/hang_curl.sh", root);
+        snprintf(curlpid, sizeof(curlpid), "%s/curl.pid", root);
+        snprintf(curlscript, sizeof(curlscript),
+                 "#!/bin/sh\nprintf '%%s\\n' \"$$\" > '%s'\nexec sleep 30\n",
+                 curlpid);
+        write_exec_script(curlpath, curlscript);
+        unlink(curlpid);
+        saved_env_t sv = save_env_var("MTRTOOL_CURL_PATH");
+        setenv("MTRTOOL_CURL_PATH", curlpath, 1);
+        pid_t child = fork();
+        if (child == 0) {
+            config_t c;
+            config_set_defaults(&c);
+            snprintf(c.language, sizeof(c.language), "en");
+            snprintf(c.feishu_webhook, sizeof(c.feishu_webhook), "%s",
+                     "https://example.invalid/hook/token");
+            c.feishu_timeout_seconds = 10;
+            feishu_alert_t a;
+            memset(&a, 0, sizeof(a));
+            snprintf(a.hostname, sizeof(a.hostname), "h");
+            snprintf(a.rule_name, sizeof(a.rule_name), "cpu");
+            a.level = ALERT_LEVEL_WARN;
+            char e[128];
+            (void)feishu_send_alert(&c, &a, e, sizeof(e));
+            for (;;) pause();
+        }
+        CHECK(child > 0);
+        double w0 = test_mono_s();
+        while (!file_exists_test(curlpid) &&
+               (test_mono_s() - w0) < 3000.0) {
+            usleep(10000);
+        }
+        CHECK(file_exists_test(curlpid));
+        char pbuf[64] = {0};
+        CHECK(read_text_file_test(curlpid, pbuf, sizeof(pbuf)) > 0);
+        pid_t holder = (pid_t)strtol(pbuf, NULL, 10);
+        CHECK(holder > 0 && pid_is_alive(holder) == 1);
+        CHECK(kill(child, SIGKILL) == 0);
+        int st = 0;
+        CHECK(waitpid(child, &st, 0) == child);
+        double w1 = test_mono_s();
+        while (pid_is_alive(holder) && (test_mono_s() - w1) < 2500.0) {
+            usleep(10000);
+        }
+        CHECK(pid_is_alive(holder) == 0);
+        restore_env_var("MTRTOOL_CURL_PATH", &sv);
+    }
+
+    /* FD hygiene for curl: a non-CLOEXEC sentinel fd in the parent must not
+       reach the child, the payload fd 3 must remain readable, and repeated
+       sends must not leak fds in the parent. */
+    {
+        char sentinel[1200], flagfile[1200], scriptpath[1200], log[1200];
+        snprintf(sentinel, sizeof(sentinel), "%s/sentinel.dat", root);
+        snprintf(flagfile, sizeof(flagfile), "%s/fd_check.log", root);
+        snprintf(scriptpath, sizeof(scriptpath), "%s/fd_curl.sh", root);
+        snprintf(log, sizeof(log), "%s/fd_curl.log", root);
+        CHECK(write_text_file(sentinel, "SENTINEL") == 0);
+        char sc[4096];
+        snprintf(sc, sizeof(sc),
+                 "#!/bin/sh\n"
+                 "out='%s'\n"
+                 "sent='%s'\n"
+                 "cat >/dev/null\n"
+                 "for f in /proc/self/fd/*; do\n"
+                 "  t=$(readlink \"$f\" 2>/dev/null) || continue\n"
+                 "  if [ \"$t\" = \"$sent\" ]; then echo LEAK >> \"$out\"; fi\n"
+                 "done\n"
+                 "b=$(cat /dev/fd/3 2>/dev/null)\n"
+                 "case \"$b\" in *mtrtool*) echo BODYOK >> \"$out\";; esac\n"
+                 "printf '{\"code\":0}\\n200'\n",
+                 flagfile, sentinel);
+        write_exec_script(scriptpath, sc);
+        int sfd = open(sentinel, O_RDONLY);
+        CHECK(sfd >= 0);
+        if (sfd >= 0) {
+            CHECK(dup2(sfd, 10) == 10);
+            close(sfd);
+            int fl = fcntl(10, F_GETFD, 0);
+            if (fl >= 0) (void)fcntl(10, F_SETFD, fl & ~FD_CLOEXEC);
+        }
+        saved_env_t svcurl = save_env_var("MTRTOOL_CURL_PATH");
+        saved_env_t svlog = save_env_var("FAKE_CURL_LOG");
+        setenv("MTRTOOL_CURL_PATH", scriptpath, 1);
+        unsetenv("FAKE_CURL_LOG");
+        config_t c;
+        config_set_defaults(&c);
+        snprintf(c.language, sizeof(c.language), "en");
+        snprintf(c.feishu_webhook, sizeof(c.feishu_webhook), "%s",
+                 "https://example.invalid/hook/token");
+        c.feishu_timeout_seconds = 2;
+        int before = test_count_open_fds();
+        char e[256];
+        int saved_out = -1;
+        CHECK(capture_stdout_begin(log, &saved_out) == 0);
+        for (int i = 0; i < 3; i++) {
+            e[0] = '\0';
+            CHECK(feishu_send_test(&c, e, sizeof(e)) == MTRTOOL_OK);
+        }
+        capture_stdout_end(saved_out);
+        int after = test_count_open_fds();
+        CHECK(before > 0 && before == after);
+        char flog[512];
+        CHECK(read_text_file_test(flagfile, flog, sizeof(flog)) > 0);
+        CHECK(strstr(flog, "LEAK") == NULL);
+        CHECK(strstr(flog, "BODYOK") != NULL);
+        unlink(sentinel);
+        restore_env_var("MTRTOOL_CURL_PATH", &svcurl);
+        restore_env_var("FAKE_CURL_LOG", &svlog);
+        close(10);
+    }
+
+    /* Mount probe helper also has all fds >= 3 closed (sentinel invisible). */
+    {
+        char mpflag[1200], mpscript[4096];
+        snprintf(mpflag, sizeof(mpflag), "%s/mp_fd.log", root);
+        snprintf(mpscript, sizeof(mpscript), "%s/fd_helper.sh", root);
+        char sentinel[1200];
+        snprintf(sentinel, sizeof(sentinel), "%s/mp_sentinel", root);
+        CHECK(write_text_file(sentinel, "S") == 0);
+        char sc[4096];
+        snprintf(sc, sizeof(sc),
+                 "#!/bin/sh\n"
+                 "out='%s'\n"
+                 "sent='%s'\n"
+                 "for f in /proc/self/fd/*; do\n"
+                 "  t=$(readlink \"$f\" 2>/dev/null) || continue\n"
+                 "  if [ \"$t\" = \"$sent\" ]; then echo LEAK >> \"$out\"; fi\n"
+                 "done\n"
+                 "echo CHECKED >> \"$out\"\n"
+                 "printf 'OK 424242 1000000 600000 400000 4096\\n'\n",
+                 mpflag, sentinel);
+        write_exec_script(mpscript, sc);
+        int sfd = open(sentinel, O_RDONLY);
+        CHECK(sfd >= 0);
+        if (sfd >= 0) {
+            CHECK(dup2(sfd, 11) == 11);
+            close(sfd);
+            int fl = fcntl(11, F_GETFD, 0);
+            if (fl >= 0) (void)fcntl(11, F_SETFD, fl & ~FD_CLOEXEC);
+        }
+        config_t c;
+        config_set_defaults(&c);
+        c.disk_usage_seconds = 5;
+        collectors_paths_t p;
+        set_missing_paths(&p);
+        fixture_path_into("mounts.txt", p.proc_mounts, sizeof(p.proc_mounts));
+        fmt_path_buf(p.mount_probe_helper, sizeof(p.mount_probe_helper), "%s",
+                     mpscript);
+        collectors_ctx_t *cctx = test_ctx_create(&c);
+        CHECK(cctx != NULL);
+        if (cctx) {
+            collectors_ctx_set_paths(cctx, &p);
+            metrics_snapshot_t cs;
+            char cerr[128];
+            CHECK(test_collect_at(cctx, 100.0, &cs, cerr, sizeof(cerr)) == 0);
+            CHECK(wait_disk_usage_update(cctx, 100.0, &cs, cerr,
+                                         sizeof(cerr)) == 1);
+            collectors_ctx_destroy(cctx);
+        }
+        char flog[512];
+        CHECK(read_text_file_test(mpflag, flog, sizeof(flog)) > 0);
+        CHECK(strstr(flog, "LEAK") == NULL);
+        close(11);
+    }
+    remove_tree(root);
+}
+
+static void test_diagnostics_redaction_fragments(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    saved_env_t svcurl = save_env_var("MTRTOOL_CURL_PATH");
+    saved_env_t svlog = save_env_var("FAKE_CURL_LOG");
+    unsetenv("FAKE_CURL_LOG");
+    config_t cfg;
+    config_set_defaults(&cfg);
+    snprintf(cfg.language, sizeof(cfg.language), "en");
+    const char *token = "tok_AbCdEf1234567890XYZ";
+    snprintf(cfg.feishu_webhook, sizeof(cfg.feishu_webhook),
+             "https://example.invalid/open-apis/bot/v2/hook/%s", token);
+    snprintf(cfg.feishu_secret, sizeof(cfg.feishu_secret), "%s",
+             "sec_TopSecret_987654321");
+    cfg.feishu_timeout_seconds = 2;
+    char err[1024];
+
+    /* Truncated URL token prefix in curl stderr. */
+    char script[1200], sc[2048];
+    snprintf(script, sizeof(script), "%s/trunc_err.sh", root);
+    snprintf(sc, sizeof(sc),
+             "#!/bin/sh\n"
+             "cat >/dev/null\n"
+             "cat /dev/fd/3 >/dev/null 2>&1\n"
+             "printf '%%s' 'curl: truncated "
+             "https://example.invalid/open-apis/bot/v2/hook/tok_AbCdEf1234' "
+             ">&2\n"
+             "exit 7\n");
+    write_exec_script(script, sc);
+    setenv("MTRTOOL_CURL_PATH", script, 1);
+    err[0] = '\0';
+    CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "[redacted]") != NULL);
+    CHECK(strstr(err, "tok_AbCdEf") == NULL);
+    CHECK(strstr(err, "AbCdEf1234") == NULL);
+    CHECK(strstr(err, token) == NULL);
+
+    /* Percent-encoded token (and mixed raw/encoded) in stderr. */
+    snprintf(script, sizeof(script), "%s/enc_err.sh", root);
+    snprintf(sc, sizeof(sc),
+             "#!/bin/sh\n"
+             "cat >/dev/null\n"
+             "cat /dev/fd/3 >/dev/null 2>&1\n"
+             "printf '%%s' 'curl: enc "
+             "https://example.invalid/open-apis/bot/v2/hook/"
+             "%%74%%6f%%6b%%5F%%41%%62%%43%%64%%45%%66%%31%%32%%33%%34' >&2\n"
+             "exit 7\n");
+    write_exec_script(script, sc);
+    setenv("MTRTOOL_CURL_PATH", script, 1);
+    err[0] = '\0';
+    CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "[redacted]") != NULL);
+    CHECK(strstr(err, "%74%6f%6b%5F") == NULL);
+    CHECK(strstr(err, "AbCdEf1234") == NULL);
+
+    /* Standalone secret fragment (no URL) is redacted. */
+    snprintf(script, sizeof(script), "%s/secret_frag.sh", root);
+    snprintf(sc, sizeof(sc),
+             "#!/bin/sh\n"
+             "cat >/dev/null\n"
+             "cat /dev/fd/3 >/dev/null 2>&1\n"
+             "printf '%%s' 'curl: leaked TopSecret_987 fragment' >&2\n"
+             "exit 7\n");
+    write_exec_script(script, sc);
+    setenv("MTRTOOL_CURL_PATH", script, 1);
+    err[0] = '\0';
+    CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "[redacted]") != NULL);
+    CHECK(strstr(err, "TopSecret_987") == NULL);
+
+    /* Response body echoing a truncated URL/token fragment is redacted too. */
+    snprintf(script, sizeof(script), "%s/body_frag.sh", root);
+    snprintf(sc, sizeof(sc),
+             "#!/bin/sh\n"
+             "cat >/dev/null\n"
+             "cat /dev/fd/3 >/dev/null 2>&1\n"
+             "printf '%%s' '{\"code\":9,\"msg\":\"bad "
+             "https://example.invalid/open-apis/bot/v2/hook/tok_AbCdEf1234\"}'"
+             "\n"
+             "printf '\\n200'\n"
+             "exit 0\n");
+    write_exec_script(script, sc);
+    setenv("MTRTOOL_CURL_PATH", script, 1);
+    err[0] = '\0';
+    CHECK(feishu_send_test(&cfg, err, sizeof(err)) < 0);
+    CHECK(strstr(err, "[redacted]") != NULL);
+    CHECK(strstr(err, "tok_AbCdEf") == NULL);
+    CHECK(strstr(err, "AbCdEf1234") == NULL);
+    restore_env_var("MTRTOOL_CURL_PATH", &svcurl);
+    restore_env_var("FAKE_CURL_LOG", &svlog);
+    remove_tree(root);
+}
+
+static void test_production_hooks_ignored(void) {
+    char rootdir[1024], err[512];
+    char *root = make_test_temp_dir(rootdir, sizeof(rootdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    const char *prodbin = "./mtrtool";
+    CHECK(access(prodbin, X_OK) == 0);
+    static const char *const env_names[] = {
+        "MTRTOOL_TEST_NOW_EPOCH", "MTRTOOL_CURL_PATH",
+        "MTRTOOL_CGROUP_ROOT", "MTRTOOL_PROC_MOUNTS",
+        "MTRTOOL_MOUNT_PROBE_HELPER", "MTRTOOL_DEV_ROOT",
+        "MTRTOOL_SYS_DRM_ROOT", "MTRTOOL_NVIDIA_SMI_PATH",
+        "MTRTOOL_PROC_DISKSTATS", "MTRTOOL_SYS_BLOCK_ROOT",
+        "no_proxy", "NO_PROXY", "MTRTOOL_FEISHU_WEBHOOK",
+        "MTRTOOL_FEISHU_SECRET", "MTRTOOL_STORAGE_DIR"
+    };
+    enum { PROD_ENV_COUNT = 15 };
+    saved_env_t saved[PROD_ENV_COUNT];
+    for (int i = 0; i < PROD_ENV_COUNT; i++) {
+        saved[i] = save_env_var(env_names[i]);
+    }
+    unsetenv("MTRTOOL_FEISHU_WEBHOOK");
+    unsetenv("MTRTOOL_FEISHU_SECRET");
+    unsetenv("MTRTOOL_STORAGE_DIR");
+
+    /* MTRTOOL_TEST_NOW_EPOCH is honored by the test binary and ignored by
+       the production binary. */
+    char dir[1024], absdir[400], cfgpath[1200], out[1200], errp[1200];
+    snprintf(dir, sizeof(dir), "%s/storage", root);
+    abs_from_cwd(dir, absdir, sizeof(absdir));
+    CHECK(storage_ensure_dirs(absdir, err, sizeof(err)) == STORAGE_OK);
+    int64_t real_now = (int64_t)time(NULL);
+    storage_host_record_t hr =
+        host_rec_default(real_now - 10, 10.0, 1000.0, 25.0);
+    CHECK(storage_append_host(absdir, &hr) == STORAGE_OK);
+    snprintf(cfgpath, sizeof(cfgpath), "%s/report.ini", root);
+    CHECK(write_role_config(cfgpath, "en", absdir, 1, 300, "10:00", 0, 0,
+                            "", "", 0, 0.1, 99.0, 1, 60) == 0);
+    snprintf(out, sizeof(out), "%s/now.out", root);
+    snprintf(errp, sizeof(errp), "%s/now.err", root);
+    setenv("MTRTOOL_TEST_NOW_EPOCH", "946684800", 1);
+    const char *test_argv[] = {MTRTOOL_TEST_BIN, "report", "--config",
+                               cfgpath, "--lang", "en", NULL};
+    pid_t tp = spawn_capture_argv(test_argv, out, errp);
+    CHECK(tp > 0);
+    int code = -1, sig = 0;
+    CHECK(wait_child_exit(tp, 4000, &code, &sig));
+    CHECK(code == 1 && sig == 0);
+    const char *prod_argv[] = {prodbin, "report", "--config", cfgpath,
+                               "--lang", "en", NULL};
+    pid_t pp = spawn_capture_argv(prod_argv, out, errp);
+    CHECK(pp > 0);
+    CHECK(wait_child_exit(pp, 4000, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    char outbuf[65536];
+    CHECK(read_text_file_test(out, outbuf, sizeof(outbuf)) > 0);
+    CHECK(strstr(outbuf, "2000-01-01") == NULL);
+    char year[16];
+    time_t rt = time(NULL);
+    struct tm tmv;
+    CHECK(localtime_r(&rt, &tmv) != NULL);
+    snprintf(year, sizeof(year), "%04d-", tmv.tm_year + 1900);
+    CHECK(strstr(outbuf, year) != NULL);
+
+    /* MTRTOOL_CURL_PATH is ignored by production (fake marker not created). */
+    char marker[1200], fakecurl[1200], sc[2048];
+    snprintf(marker, sizeof(marker), "%s/fake_marker", root);
+    snprintf(fakecurl, sizeof(fakecurl), "%s/fake_curl.sh", root);
+    snprintf(sc, sizeof(sc),
+             "#!/bin/sh\nprintf 'called\\n' > '%s'\n"
+             "printf '{\"code\":0}\\n200'\n", marker);
+    write_exec_script(fakecurl, sc);
+    char fcfg[1200];
+    snprintf(fcfg, sizeof(fcfg), "%s/feishu.ini", root);
+    CHECK(write_feishu_config_file(fcfg, "en",
+                                   "https://127.0.0.1:1/hook/token", "", 1) ==
+          0);
+    setenv("MTRTOOL_CURL_PATH", fakecurl, 1);
+    setenv("no_proxy", "127.0.0.1", 1);
+    setenv("NO_PROXY", "127.0.0.1", 1);
+    const char *prod_feishu[] = {prodbin, "test-feishu", "--config", fcfg,
+                                 "--lang", "en", NULL};
+    unlink(marker);
+    pp = spawn_capture_argv(prod_feishu, out, errp);
+    CHECK(pp > 0);
+    CHECK(wait_child_exit(pp, 5000, &code, &sig));
+    CHECK(code != 0 && sig == 0);
+    CHECK(file_exists_test(marker) == 0);
+
+    /* Collector path overrides are ignored by production TUI. */
+    char cgroot[1024], mountsfile[1200], helper[1200], dsfile[1200];
+    snprintf(cgroot, sizeof(cgroot), "%s/prod_cgroup", root);
+    CHECK(mkdir(cgroot, 0755) == 0);
+    write_cgroup_files(cgroot, "system.slice/prod-hook-marker.service", "1\n",
+                       "4096\n", "usage_usec 100000\n", NULL);
+    snprintf(mountsfile, sizeof(mountsfile), "%s/prod_mounts.txt", root);
+    CHECK(write_text_file(mountsfile,
+                          "/dev/vda2 /mnt/prod-hook-marker ext4 rw 0 0\n") ==
+          0);
+    snprintf(helper, sizeof(helper), "%s/prod_probe.sh", root);
+    write_exec_script(helper,
+                      "#!/bin/sh\nprintf 'OK 1 1000 500 500 4096\\n'\n");
+    snprintf(dsfile, sizeof(dsfile), "%s/prod_diskstats.txt", root);
+    CHECK(write_text_file(dsfile,
+        "   8       0 hookmarker0 1 0 10 1 0 0 0 0 0 2 2 0\n") == 0);
+    char tcfg[1200], sdir[512], sdir_abs[700];
+    snprintf(sdir, sizeof(sdir), "%s/nostorage", root);
+    abs_from_cwd(sdir, sdir_abs, sizeof(sdir_abs));
+    snprintf(tcfg, sizeof(tcfg), "%s/prod_tui.ini", root);
+    CHECK(write_tui_config(tcfg, "en", sdir_abs, 0, "1h", 5, 1, 1) == 0);
+    setenv("MTRTOOL_CGROUP_ROOT", cgroot, 1);
+    setenv("MTRTOOL_PROC_MOUNTS", mountsfile, 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER", helper, 1);
+    setenv("MTRTOOL_DEV_ROOT", "tests/fixtures/no_such_dev", 1);
+    setenv("MTRTOOL_SYS_DRM_ROOT", "tests/fixtures/no_such_drm", 1);
+    unsetenv("MTRTOOL_NVIDIA_SMI_PATH");
+    setenv("MTRTOOL_PROC_DISKSTATS", dsfile, 1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/sys_block", 1);
+    pty_session_t t;
+    const char *prod_tui[] = {prodbin, "tui", "--config", tcfg, NULL};
+    CHECK(pty_spawn(&t, prod_tui, "xterm-256color", 24, 100) == 0);
+    CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1500));
+    pty_send_str(&t, " ");
+    CHECK(pty_wait_text(&t, "CPU Usage", 3000));
+    pty_send_str(&t, "5");
+    CHECK(pty_wait_text(&t, "Services", 1500));
+    pty_drain(&t, 500);
+    char screen[32768];
+    pty_grid_text(&t, screen, sizeof(screen));
+    CHECK(strstr(screen, "prod-hook-marker") == NULL);
+    pty_send_str(&t, "3");
+    CHECK(pty_wait_text(&t, "Disks", 1500));
+    pty_drain(&t, 700);
+    pty_grid_text(&t, screen, sizeof(screen));
+    CHECK(strstr(screen, "prod-hook-marker") == NULL);
+    pty_send_str(&t, "4");
+    CHECK(pty_wait_text(&t, "Disk IO", 1500));
+    pty_drain(&t, 700);
+    pty_grid_text(&t, screen, sizeof(screen));
+    CHECK(strstr(screen, "hookmarker0") == NULL);
+    pty_send_str(&t, "q");
+    CHECK(pty_finish(&t, 2500, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    pty_free(&t);
+    for (int i = 0; i < PROD_ENV_COUNT; i++) {
+        restore_env_var(env_names[i], &saved[i]);
+    }
+    remove_tree(root);
+}
+
+static void test_ui_hostile_names_pty(void) {
+    char tmpdir[512];
+    char *root = make_test_temp_dir(tmpdir, sizeof(tmpdir));
+    CHECK(root != NULL);
+    if (!root) return;
+    char root_abs[512];
+    abs_from_cwd(root, root_abs, sizeof(root_abs));
+    static const char *const env_names[] = {
+        "MTRTOOL_TEST_NOW_EPOCH", "MTRTOOL_CGROUP_ROOT",
+        "MTRTOOL_PROC_MOUNTS", "MTRTOOL_MOUNT_PROBE_HELPER",
+        "MTRTOOL_DEV_ROOT", "MTRTOOL_SYS_DRM_ROOT",
+        "MTRTOOL_NVIDIA_SMI_PATH", "MTRTOOL_PROC_DISKSTATS",
+        "MTRTOOL_SYS_BLOCK_ROOT"
+    };
+    enum { HOSTILE_ENV_COUNT = 9 };
+    saved_env_t saved[HOSTILE_ENV_COUNT];
+    for (int i = 0; i < HOSTILE_ENV_COUNT; i++) {
+        saved[i] = save_env_var(env_names[i]);
+    }
+    char cgroot[1024], mountsfile[1200], cfg[1200], sdir[1024];
+    snprintf(cgroot, sizeof(cgroot), "%s/cg_hostile", root_abs);
+    CHECK(mkdir(cgroot, 0755) == 0);
+    const char *evil_rel =
+        "system.slice/evil\x1b]0;PWNED_TITLE\x07\t\n\xe2\x80\xae.service";
+    write_cgroup_files(cgroot, evil_rel, "1\n", "4096\n",
+                       "usage_usec 100000\n", "8:0 rbytes=10 wbytes=20\n");
+    snprintf(mountsfile, sizeof(mountsfile), "%s/mounts_hostile.txt",
+             root_abs);
+    CHECK(write_text_file(mountsfile,
+        "none /mnt/evil\\033]0;PWNED_TITLE\\007\\011\\012\\342\\200\\256 "
+        "ext4 rw 0 0\n") == 0);
+    snprintf(sdir, sizeof(sdir), "%s/nostorage", root_abs);
+    snprintf(cfg, sizeof(cfg), "%s/hostile.ini", root_abs);
+    CHECK(write_tui_config(cfg, "en", sdir, 0, "1h", 1, 1, 1) == 0);
+    int64_t base = local_epoch(2026, 12, 22, 12, 0, 0);
+    char base_s[32];
+    snprintf(base_s, sizeof(base_s), "%lld", (long long)base);
+    setenv("MTRTOOL_TEST_NOW_EPOCH", base_s, 1);
+    setenv("MTRTOOL_CGROUP_ROOT", cgroot, 1);
+    setenv("MTRTOOL_PROC_MOUNTS", mountsfile, 1);
+    setenv("MTRTOOL_MOUNT_PROBE_HELPER",
+           "tests/fixtures/mount_probe_ok.sh", 1);
+    setenv("MTRTOOL_DEV_ROOT", "tests/fixtures/no_such_dev", 1);
+    setenv("MTRTOOL_SYS_DRM_ROOT", "tests/fixtures/no_such_drm", 1);
+    unsetenv("MTRTOOL_NVIDIA_SMI_PATH");
+    setenv("MTRTOOL_PROC_DISKSTATS", "tests/fixtures/no_such_diskstats.txt",
+           1);
+    setenv("MTRTOOL_SYS_BLOCK_ROOT", "tests/fixtures/no_such_sysblock", 1);
+    pty_session_t t;
+    const char *argv[] = {MTRTOOL_TEST_BIN, "tui", "--config", cfg, NULL};
+    CHECK(pty_spawn(&t, argv, "xterm-256color", 24, 100) == 0);
+    CHECK(pty_wait_text(&t, "\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88", 2500));
+    CHECK(pty_wait_text(&t, "mtrtool 0.5.3", 1500));
+    pty_send_str(&t, " ");
+    CHECK(pty_wait_text(&t, "CPU Usage", 3000));
+    pty_send_str(&t, "5");
+    CHECK(pty_wait_text(&t, "Services", 1500));
+    CHECK(pty_wait_text(&t, "evil", 3000));
+    pty_drain(&t, 300);
+    char screen[32768];
+    pty_grid_text(&t, screen, sizeof(screen));
+    CHECK(strstr(screen, "evil") != NULL);
+    CHECK(t.raw != NULL &&
+          strstr(t.raw, "\x1b]0;PWNED_TITLE") == NULL);
+    CHECK(t.raw != NULL && strstr(t.raw, "\xe2\x80\xae") == NULL);
+    pty_send_str(&t, "3");
+    CHECK(pty_wait_text(&t, "Disks", 1500));
+    CHECK(pty_wait_text(&t, "/mnt/evil", 3000));
+    pty_drain(&t, 300);
+    pty_grid_text(&t, screen, sizeof(screen));
+    CHECK(strstr(screen, "/mnt/evil") != NULL);
+    CHECK(t.raw != NULL &&
+          strstr(t.raw, "\x1b]0;PWNED_TITLE") == NULL);
+    CHECK(t.raw != NULL && strstr(t.raw, "\xe2\x80\xae") == NULL);
+    pty_send_str(&t, "q");
+    int code = -1, sig = 0;
+    CHECK(pty_finish(&t, 2500, &code, &sig));
+    CHECK(code == 0 && sig == 0);
+    pty_free(&t);
+    for (int i = 0; i < HOSTILE_ENV_COUNT; i++) {
         restore_env_var(env_names[i], &saved[i]);
     }
     remove_tree(root);
@@ -19353,6 +21297,7 @@ int main(int argc, char **argv) {
     run_test("config_unknown_keys", test_config_unknown_keys);
     run_test("example_config_matches_defaults", test_example_config_matches_defaults);
     run_test("config_env_override", test_config_env_override);
+    run_test("config_permission_warnings", test_config_permission_warnings);
     run_test("utf8_width", test_utf8_width);
     run_test("format_helpers", test_format_helpers);
     run_test("metrics_snapshot", test_metrics_snapshot);
@@ -19455,6 +21400,21 @@ int main(int argc, char **argv) {
              test_collectors_service_pid_and_refresh);
     run_test("ui_history_data", test_ui_history_data);
     run_test("ui_pty", test_ui_pty);
+    run_test("util_sanitize_display", test_util_sanitize_display);
+    run_test("input_limits_and_config", test_input_limits_and_config);
+    run_test("csv_formula_and_display", test_csv_formula_and_display);
+    run_test("display_sanitization_outputs",
+             test_display_sanitization_outputs);
+    run_test("storage_file_safety_checks",
+             test_storage_file_safety_checks);
+    run_test("storage_bounded_lock_wait", test_storage_bounded_lock_wait);
+    run_test("collectors_input_limits", test_collectors_input_limits);
+    run_test("subprocess_parent_death_fd_hygiene",
+             test_subprocess_parent_death_fd_hygiene);
+    run_test("diagnostics_redaction_fragments",
+             test_diagnostics_redaction_fragments);
+    run_test("production_hooks_ignored", test_production_hooks_ignored);
+    run_test("ui_hostile_names_pty", test_ui_hostile_names_pty);
 
     printf("\n------------------------------------------------------------\n");
     printf("Total: %d tests, %d checks, %d failures\n", g_tests, g_checks, g_failures);

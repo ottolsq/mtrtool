@@ -2,15 +2,21 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 #include <wchar.h>
 
 #include "common.h"
@@ -246,7 +252,7 @@ int util_locale_ensure_utf8(void) {
 /* ---------------- wall-clock / local-date helpers ---------------- */
 
 int util_test_now_env(int64_t *out) {
-    const char *v = getenv("MTRTOOL_TEST_NOW_EPOCH");
+    const char *v = util_test_env("MTRTOOL_TEST_NOW_EPOCH");
     if (!v || v[0] == '\0') return 0;
     errno = 0;
     char *end = NULL;
@@ -511,4 +517,94 @@ double util_parse_double_c(const char *s, char **endptr) {
     if (c_loc && old) (void)uselocale(old);
     errno = saved_errno;
     return v;
+}
+
+/* ---------------- display sanitization / process helpers ---------------- */
+
+static int util_cp_replace_with_space(uint32_t cp) {
+    return cp == '\t' || cp == '\n' || cp == '\r';
+}
+
+static int util_cp_needs_replace(uint32_t cp) {
+    if (cp < 0x20 || cp == 0x7f) return 1;
+    if (cp >= 0x80 && cp <= 0x9f) return 1; /* C1 controls */
+    if (cp >= 0x202a && cp <= 0x202e) return 1; /* bidi embeddings/override */
+    if (cp >= 0x2066 && cp <= 0x2069) return 1; /* bidi isolates */
+    if (cp == 0x200e || cp == 0x200f || cp == 0x061c) return 1;
+    if (cp == 0x2028 || cp == 0x2029) return 1; /* line/paragraph sep */
+    return 0;
+}
+
+size_t util_sanitize_display(const char *src, char *out, size_t outsz) {
+    if (!out || outsz == 0) return 0;
+    out[0] = '\0';
+    if (!src) return 0;
+    static const char k_replacement[] = "\xEF\xBF\xBD"; /* U+FFFD */
+    const unsigned char *p = (const unsigned char *)src;
+    size_t remaining = strlen(src);
+    size_t written = 0;
+    while (remaining > 0 && *p != '\0') {
+        uint32_t cp = 0;
+        size_t used = 0;
+        int ok = decode_utf8(p, remaining, &cp, &used);
+        if (!ok) {
+            /* Invalid UTF-8 byte: visible replacement character. */
+            size_t need = sizeof(k_replacement) - 1;
+            if (written + need + 1 > outsz) break;
+            memcpy(out + written, k_replacement, need);
+            written += need;
+            p++;
+            remaining--;
+            continue;
+        }
+        if (util_cp_needs_replace(cp)) {
+            char repl = util_cp_replace_with_space(cp) ? ' ' : '?';
+            if (written + 2 > outsz) break;
+            out[written++] = repl;
+        } else {
+            if (written + used + 1 > outsz) break;
+            memcpy(out + written, p, used);
+            written += used;
+        }
+        p += used;
+        remaining -= used;
+    }
+    out[written] = '\0';
+    return written;
+}
+
+const char *util_test_env(const char *name) {
+#ifdef MTRTOOL_TEST_HOOKS
+    return name ? getenv(name) : NULL;
+#else
+    (void)name;
+    return NULL;
+#endif
+}
+
+int util_child_arm_parent_death(pid_t parent_pid) {
+#ifdef PR_SET_PDEATHSIG
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+#endif
+    if (parent_pid > 0 && getppid() != parent_pid) return -1;
+    return 0;
+}
+
+void util_close_fds_from(int first) {
+    if (first < 0) first = 0;
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, (unsigned int)first, ~0u, 0u) == 0) {
+        return;
+    }
+#endif
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+    for (int fd = first; fd < (int)max_fd; fd++) close(fd);
+}
+
+int util_set_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl < 0) return -1;
+    if (fl & FD_CLOEXEC) return 0;
+    return fcntl(fd, F_SETFD, fl | FD_CLOEXEC) == 0 ? 0 : -1;
 }

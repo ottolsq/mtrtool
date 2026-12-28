@@ -413,18 +413,47 @@ int history_aggregate_service(const char *storage_dir, const char *hash_hex,
 
 /* ---------------- CSV export ---------------- */
 
+/*
+ * CSV text fields combine two protections:
+ *  1. External names are display-sanitized (no C0/C1 controls, ESC, CR/LF,
+ *     tab or bidi controls; invalid UTF-8 becomes U+FFFD) while commas and
+ *     quotes are preserved for RFC4180 quoting below.
+ *  2. Spreadsheet formula injection mitigation: a field whose first
+ *     non-whitespace character is '=', '+', '-', '@' (including after leading
+ *     spaces/tabs/CR) is prefixed with a single quote "'" so spreadsheet
+ *     applications treat it as text. Numeric columns use csv_number() and are
+ *     unchanged.
+ */
+static int csv_field_needs_formula_guard(const char *s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    return *s == '=' || *s == '+' || *s == '-' || *s == '@';
+}
+
 static void csv_field(FILE *fp, const char *s) {
     if (!s) s = "";
-    if (strpbrk(s, ",\"\r\n") == NULL) {
-        fputs(s, fp);
+    size_t n = strlen(s);
+    if (n > (SIZE_MAX - 1) / 3) return;
+    size_t need = n * 3 + 1;
+    char stack[1024];
+    char *clean = need <= sizeof(stack) ? stack : (char *)malloc(need);
+    if (!clean) return;
+    util_sanitize_display(s, clean, need);
+    int guard = csv_field_needs_formula_guard(clean);
+    int quote = strpbrk(clean, ",\"\r\n") != NULL;
+    if (!quote && !guard) {
+        fputs(clean, fp);
+        if (clean != stack) free(clean);
         return;
     }
-    fputc('"', fp);
-    for (const char *p = s; *p; p++) {
+    if (quote) fputc('"', fp);
+    if (guard) fputc('\'', fp);
+    for (const char *p = clean; *p; p++) {
         if (*p == '"') fputc('"', fp);
         fputc(*p, fp);
     }
-    fputc('"', fp);
+    if (quote) fputc('"', fp);
+    if (clean != stack) free(clean);
 }
 
 static void csv_number(FILE *fp, double v) {
@@ -988,7 +1017,7 @@ static int export_service(csv_ctx_t *csv, const char *storage_dir,
 /* Test-only synchronization point after export opens the output parent dirfd
  * and before the fd-based alias check. */
 static void export_before_alias_test_barrier(void) {
-    const char *dir = getenv("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER");
+    const char *dir = util_test_env("MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER");
     if (!dir || dir[0] == '\0') return;
     char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
     int rn = snprintf(ready, sizeof(ready), "%s/ready", dir);
@@ -1008,7 +1037,7 @@ static void export_before_alias_test_barrier(void) {
 /* Test-only synchronization point after export holds+validates the output
  * parent dirfd and before creating/committing temp files. */
 static void export_parent_test_barrier(void) {
-    const char *dir = getenv("MTRTOOL_TEST_EXPORT_PARENT_BARRIER");
+    const char *dir = util_test_env("MTRTOOL_TEST_EXPORT_PARENT_BARRIER");
     if (!dir || dir[0] == '\0') return;
     char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
     int rn = snprintf(ready, sizeof(ready), "%s/ready", dir);

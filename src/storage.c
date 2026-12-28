@@ -725,10 +725,69 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
+/*
+ * Validate the metadata/access invariants for an existing storage data file:
+ * regular file, single hard link, owner == current euid and not writable by
+ * group/others (mode & 0022 == 0). Files created by this library are 0600;
+ * pre-existing 0640/0644 readable files remain accepted, while group/other
+ * writable entries or hard-link aliases are rejected without being modified.
+ */
+static int validate_regular_fd(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    if (!S_ISREG(st.st_mode)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (st.st_nlink != 1 || st.st_uid != geteuid() ||
+        (st.st_mode & (mode_t)0022) != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Acquire an exclusive flock with a bounded wait. Signal interruption ends
+ * the wait immediately (no EINTR retry storm) so shutdown stays responsive.
+ * Returns 0 on success, -1 with errno ETIMEDOUT/EINTR on timeout/interrupt or
+ * the underlying flock error.
+ */
+static int flock_ex_bounded(int fd, int wait_ms) {
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) return -1;
+    if (wait_ms < 0) wait_ms = 0;
+    for (;;) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+        int saved = errno;
+        if (saved == EINTR) {
+            errno = EINTR;
+            return -1;
+        }
+        if (saved != EWOULDBLOCK && saved != EAGAIN) return -1;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+        long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L +
+                          (now.tv_nsec - start.tv_nsec) / 1000000L;
+        if (elapsed_ms < 0) elapsed_ms = 0;
+        if (elapsed_ms >= wait_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        long remain = (long)wait_ms - elapsed_ms;
+        long sleep_ms = remain > 5 ? 5 : remain;
+        if (sleep_ms < 1) sleep_ms = 1;
+        struct timespec pause = {0, sleep_ms * 1000L * 1000L};
+        if (nanosleep(&pause, NULL) != 0) {
+            if (errno == EINTR) return -1;
+        }
+    }
+}
+
 /* Test-only synchronization point after an append has opened its validated
  * subdirectory dirfd but before opening the final entry. */
 static void append_test_dir_barrier(void) {
-    const char *barrier = getenv("MTRTOOL_TEST_APPEND_DIR_BARRIER");
+    const char *barrier = util_test_env("MTRTOOL_TEST_APPEND_DIR_BARRIER");
     if (!barrier || barrier[0] == '\0') return;
     char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
     int rn = snprintf(ready, sizeof(ready), "%s/ready", barrier);
@@ -752,10 +811,10 @@ static int open_regular_at(int dirfd, const char *name, int flags) {
     int fd = openat(dirfd, name,
                     flags | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (validate_regular_fd(fd) != 0) {
+        int saved = errno;
         close(fd);
-        errno = EINVAL;
+        errno = saved;
         return -1;
     }
     return fd;
@@ -822,13 +881,12 @@ static int append_record(const char *storage_dir, const char *relname,
        opened with O_NOFOLLOW and verified regular via fstat. */
     close(hfd);
 
-    int lock_rc = 0;
-    do {
-        lock_rc = flock(fd, LOCK_EX);
-    } while (lock_rc != 0 && errno == EINTR);
+    int lock_rc = flock_ex_bounded(fd, STORAGE_APPEND_LOCK_WAIT_MS);
     if (lock_rc != 0) {
+        int saved = errno;
         close(fd);
-        return STORAGE_ERR_IO;
+        return (saved == ETIMEDOUT || saved == EINTR) ? STORAGE_ERR_LOCKED
+                                                      : STORAGE_ERR_IO;
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size < 0) {
@@ -868,7 +926,25 @@ static int append_record(const char *storage_dir, const char *relname,
     } else {
         uint8_t hdr[STORAGE_HEADER_SIZE];
         storage_header_encode(magic, record_size, 0, hdr);
-        if (write_all_fd(fd, hdr, sizeof(hdr)) != 0) {
+        int hw = 0;
+        const char *short_hdr = util_test_env("MTRTOOL_TEST_HEADER_SHORT_WRITE");
+        if (short_hdr && short_hdr[0] != '\0' && short_hdr[0] != '0') {
+            /* Test-only fault injection: simulate a partial header write
+             * followed by ENOSPC/EIO. */
+            ssize_t partial = write(fd, hdr, 7);
+            (void)partial;
+            errno = ENOSPC;
+            hw = -1;
+        } else {
+            hw = write_all_fd(fd, hdr, sizeof(hdr));
+        }
+        if (hw != 0) {
+            /* The file was empty before this call; while still holding the
+             * lock, best-effort truncate back to zero so a later same-day
+             * retry can create a fresh header instead of seeing CORRUPT.
+             * Existing non-empty short files keep the CORRUPT rejection. */
+            int trc = ftruncate(fd, 0);
+            (void)trc;
             close(fd);
             return STORAGE_ERR_IO;
         }
@@ -980,7 +1056,8 @@ int storage_validate_file(const char *path, const char *expected_magic,
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return STORAGE_ERR_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    if (validate_regular_fd(fd) != 0 || fstat(fd, &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
         return STORAGE_ERR_IO;
     }
@@ -1679,6 +1756,27 @@ static void dbuf_json_escape(dbuf_t *b, const char *s) {
     }
 }
 
+/* JSON-escape external text after visible sanitization: control characters,
+ * bidi controls and invalid UTF-8 never reach the event log verbatim. */
+static void dbuf_json_escape_display(dbuf_t *b, const char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    if (n > (SIZE_MAX - 1) / 3) {
+        b->oom = 1;
+        return;
+    }
+    size_t need = n * 3 + 1;
+    char stack[512];
+    char *tmp = need <= sizeof(stack) ? stack : (char *)malloc(need);
+    if (!tmp) {
+        b->oom = 1;
+        return;
+    }
+    util_sanitize_display(s, tmp, need);
+    dbuf_json_escape(b, tmp);
+    if (tmp != stack) free(tmp);
+}
+
 static void dbuf_append_double_c(dbuf_t *b, const char *fmt, double v) {
     char tmp[64];
     util_format_double_c(tmp, sizeof(tmp), fmt, v);
@@ -1789,6 +1887,10 @@ static int load_tsv_stream(FILE *fp, tsv_fields_t **out_rows,
     size_t count = 0, rcap = 0;
     int rc = STORAGE_OK;
     while ((nread = getline(&line, &cap, fp)) != -1) {
+        if ((size_t)nread > STORAGE_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue; /* reject overlong / embedded-NUL rows as a whole */
+        }
         while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
             line[--nread] = '\0';
         }
@@ -1836,7 +1938,8 @@ static int load_tsv_at(int dirfd, const char *name, tsv_fields_t **out_rows,
         return STORAGE_ERR_IO;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (validate_regular_fd(fd) != 0 || fstat(fd, &st) != 0 ||
+        !S_ISREG(st.st_mode)) {
         close(fd);
         return STORAGE_ERR_IO;
     }
@@ -1859,7 +1962,7 @@ static void free_tsv_rows(tsv_fields_t *rows, size_t count) {
  * directory fd; never follows a final symlink in either temp or target. */
 static int atomic_temp_create_at(int dirfd, const char *name, char tmp[256]) {
     static unsigned long seq = 0;
-    const char *forced = getenv("MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME");
+    const char *forced = util_test_env("MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME");
     for (int attempt = 0; attempt < 128; attempt++) {
         if (attempt == 0 && forced && forced[0] != '\0') {
             if (snprintf(tmp, 256, "%s", forced) >= 256) return -1;
@@ -2271,6 +2374,10 @@ int storage_meta_upsert_services(const char *storage_dir,
         size_t cap = 0;
         ssize_t nread;
         while ((nread = getline(&line, &cap, fp)) != -1) {
+            if ((size_t)nread > STORAGE_LINE_MAX ||
+                memchr(line, '\0', (size_t)nread) != NULL) {
+                continue;
+            }
             while (nread > 0 &&
                    (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
                 line[--nread] = '\0';
@@ -2334,6 +2441,10 @@ int storage_meta_upsert_services(const char *storage_dir,
             ssize_t nread;
             while (rc == STORAGE_OK &&
                    (nread = getline(&line, &cap, fp)) != -1) {
+                if ((size_t)nread > STORAGE_LINE_MAX ||
+                    memchr(line, '\0', (size_t)nread) != NULL) {
+                    continue;
+                }
                 while (nread > 0 &&
                        (line[nread - 1] == '\n' ||
                         line[nread - 1] == '\r')) {
@@ -2438,6 +2549,10 @@ int storage_meta_lookup_service(const char *storage_dir, const char *hash,
     ssize_t nread;
     int found = 0;
     while ((nread = getline(&line, &cap, fp)) != -1) {
+        if ((size_t)nread > STORAGE_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue;
+        }
         while (nread > 0 &&
                (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
             line[--nread] = '\0';
@@ -2487,21 +2602,21 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
     dbuf_appendf(&b, "{\"ts\":%lld,\"time\":\"", (long long)ts);
     dbuf_json_escape(&b, iso);
     dbuf_puts(&b, "\",\"type\":\"");
-    dbuf_json_escape(&b, type);
+    dbuf_json_escape_display(&b, type);
     dbuf_puts(&b, "\",\"level\":\"");
-    dbuf_json_escape(&b, use_level);
+    dbuf_json_escape_display(&b, use_level);
     dbuf_puts(&b, "\",\"message\":\"");
-    dbuf_json_escape(&b, message ? message : "");
+    dbuf_json_escape_display(&b, message ? message : "");
     dbuf_putc(&b, '"');
     if (extra) {
         if (extra->rule) {
             dbuf_puts(&b, ",\"rule\":\"");
-            dbuf_json_escape(&b, extra->rule);
+            dbuf_json_escape_display(&b, extra->rule);
             dbuf_putc(&b, '"');
         }
         if (extra->alert_level) {
             dbuf_puts(&b, ",\"alert_level\":\"");
-            dbuf_json_escape(&b, extra->alert_level);
+            dbuf_json_escape_display(&b, extra->alert_level);
             dbuf_putc(&b, '"');
         }
         if (extra->has_value) {
@@ -2538,12 +2653,14 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
         }
         if (extra->has_reason) {
             dbuf_puts(&b, ",\"reason\":\"");
-            dbuf_json_escape(&b, extra->reason ? extra->reason : "");
+            dbuf_json_escape_display(&b, extra->reason ? extra->reason : "");
             dbuf_putc(&b, '"');
         }
         if (extra->has_report_date) {
             dbuf_puts(&b, ",\"report_date\":\"");
-            dbuf_json_escape(&b, extra->report_date ? extra->report_date : "");
+            dbuf_json_escape_display(&b,
+                                     extra->report_date ? extra->report_date
+                                                        : "");
             dbuf_putc(&b, '"');
         }
         if (extra->has_counts) {
@@ -2579,20 +2696,23 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
        file fd is then used for flock, tail repair and append. */
     close(efd);
     int lock_rc = 0;
-    if (getenv("MTRTOOL_TEST_EVENT_FLOCK_FAIL")) {
+    int lock_errno = 0;
+    if (util_test_env("MTRTOOL_TEST_EVENT_FLOCK_FAIL")) {
         errno = EIO;
         lock_rc = -1;
+        lock_errno = EIO;
     } else {
-        do {
-            lock_rc = flock(fd, LOCK_EX);
-        } while (lock_rc != 0 && errno == EINTR);
+        lock_rc = flock_ex_bounded(fd, STORAGE_APPEND_LOCK_WAIT_MS);
+        lock_errno = errno;
     }
     if (lock_rc != 0) {
         /* Never inspect/repair/append the event log without holding the
            writer lock. */
         close(fd);
         dbuf_free(&b);
-        return STORAGE_ERR_IO;
+        return (lock_errno == ETIMEDOUT || lock_errno == EINTR)
+                   ? STORAGE_ERR_LOCKED
+                   : STORAGE_ERR_IO;
     }
     struct stat est;
     if (fstat(fd, &est) != 0 || !S_ISREG(est.st_mode)) {
@@ -2704,6 +2824,9 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                     int complete =
                         (nread > 0 && line[nread - 1] == '\n');
                     if (!complete) break;
+                    /* Reject overlong event lines as a whole (never parse a
+                       truncated prefix) and skip embedded-NUL lines. */
+                    if ((size_t)nread > STORAGE_LINE_MAX) continue;
                     /* Validate the full getline buffer before passing a C
                        string to callbacks: embedded NUL bytes could truncate
                        a binary/corrupt line into an apparently valid JSON
@@ -2786,8 +2909,8 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
     }
     /* Test-only slow-state injection (and optional barrier marker). */
     {
-        const char *dms = getenv("MTRTOOL_TEST_STATE_LOAD_DELAY_MS");
-        const char *bdir = getenv("MTRTOOL_TEST_STATE_LOAD_BARRIER");
+        const char *dms = util_test_env("MTRTOOL_TEST_STATE_LOAD_DELAY_MS");
+        const char *bdir = util_test_env("MTRTOOL_TEST_STATE_LOAD_BARRIER");
         long ms = dms && *dms ? strtol(dms, NULL, 10) : 0;
         if (ms < 0) ms = 0;
         if (ms > 30000) ms = 30000;
@@ -2807,7 +2930,10 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
     ssize_t nread;
     int rc = STORAGE_OK;
     while ((nread = getline(&line, &cap, fp)) != -1) {
-        (void)nread;
+        if ((size_t)nread > STORAGE_STATE_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue;
+        }
         trim_eol(line);
         char *eq = strchr(line, '=');
         if (!eq) continue;
@@ -2927,7 +3053,12 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
         if (wait_ms >= 0) flags |= LOCK_NB;
         if (flock(fd, flags) == 0) break;
         int saved = errno;
-        if (saved == EINTR) continue;
+        if (saved == EINTR) {
+            if (wait_ms < 0) continue;
+            close(fd);
+            close(rootfd);
+            return STORAGE_ERR_LOCKED;
+        }
         if (saved == EWOULDBLOCK || saved == EAGAIN) {
             if (wait_ms == 0) {
                 close(fd);
@@ -2944,7 +3075,11 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
                 return STORAGE_ERR_LOCKED;
             }
             struct timespec pause = {0, 20 * 1000 * 1000};
-            nanosleep(&pause, NULL);
+            if (nanosleep(&pause, NULL) != 0 && errno == EINTR) {
+                close(fd);
+                close(rootfd);
+                return STORAGE_ERR_LOCKED;
+            }
             continue;
         }
         close(fd);
@@ -2954,7 +3089,9 @@ static int lock_acquire_named(const char *storage_dir, const char *filename,
     /* Validate the opened entry (not a symlink, regular file, no hidden
        hard-link alias) before truncating/rwriting the PID. */
     struct stat lst;
-    if (fstat(fd, &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_nlink != 1) {
+    if (fstat(fd, &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        lst.st_nlink != 1 || lst.st_uid != geteuid() ||
+        (lst.st_mode & (mode_t)0022) != 0) {
         close(fd);
         close(rootfd);
         return STORAGE_ERR_IO;
@@ -3216,6 +3353,10 @@ static int cleanup_prune_meta_at(int meta_fd, const char *name,
     int rc = STORAGE_OK;
     size_t local_removed = 0;
     while ((nread = getline(&line, &cap, fp)) != -1) {
+        if ((size_t)nread > STORAGE_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue;
+        }
         while (nread > 0 &&
                (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
             line[--nread] = '\0';
@@ -3355,7 +3496,7 @@ int storage_cleanup(const char *storage_dir, int raw_retention_days,
                    validated meta dirfd is open, then waits for the test to
                    swap the path before metadata is read/rewritten. */
                 const char *barrier =
-                    getenv("MTRTOOL_TEST_CLEANUP_META_BARRIER");
+                    util_test_env("MTRTOOL_TEST_CLEANUP_META_BARRIER");
                 if (barrier && barrier[0] != '\0') {
                     char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
                     int rn = snprintf(ready, sizeof(ready),

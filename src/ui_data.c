@@ -48,6 +48,7 @@ int ui_history_load(ui_history_t *h, const config_t *cfg, int range_idx,
     h->loaded_wall = now_epoch;
     h->storage_disabled = cfg->storage_enabled ? 0 : 1;
     h->read_error = 0;
+    h->disk_read_error = 0;
     h->loaded = 1;
     if (h->storage_disabled) return 0;
     if (cfg->storage_dir[0] == '\0') {
@@ -80,10 +81,15 @@ int ui_history_load_disk(ui_history_t *h, const config_t *cfg,
                          const char *device) {
     if (!h || !cfg) return -1;
     ui_history_clear_disk(h);
-    if (!device || device[0] == '\0' || h->storage_disabled || h->read_error) {
+    h->disk_read_error = 0;
+    if (!device || device[0] == '\0') {
         return 0;
     }
-    if (cfg->storage_dir[0] == '\0') return -1;
+    if (h->storage_disabled || h->read_error) return 0;
+    if (cfg->storage_dir[0] == '\0') {
+        h->disk_read_error = 1;
+        return -1;
+    }
     history_disk_bucket_t *buckets = NULL;
     size_t count = 0;
     storage_read_stats_t stats;
@@ -93,6 +99,7 @@ int ui_history_load_disk(ui_history_t *h, const config_t *cfg,
                                     &count, &stats);
     if (rc != STORAGE_OK || !buckets) {
         free(buckets);
+        h->disk_read_error = 1;
         return -1;
     }
     snprintf(h->disk.name, sizeof(h->disk.name), "%s", device);
@@ -158,6 +165,11 @@ const char *ui_history_notice_key(const ui_history_t *h, int64_t now_epoch) {
     default:
         return NULL;
     }
+}
+
+const char *ui_history_disk_notice_key(const ui_history_t *h) {
+    if (!h || !h->loaded || h->storage_disabled) return NULL;
+    return h->disk_read_error ? "history.disk_unavailable" : NULL;
 }
 
 /* ---------------- series ---------------- */

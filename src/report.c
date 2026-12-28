@@ -158,8 +158,13 @@ static void fmt_uptime(double seconds, char *out, size_t outsz) {
 }
 
 static double read_uptime_seconds(void) {
-    FILE *fp = fopen("/proc/uptime", "rb");
-    if (!fp) return NAN;
+    int fd = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NAN;
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        close(fd);
+        return NAN;
+    }
     char buf[128];
     double up = NAN;
     if (fgets(buf, sizeof(buf), fp) != NULL) {
@@ -174,9 +179,14 @@ static double read_uptime_seconds(void) {
 static void hostname_str(char *out, size_t outsz) {
     if (!out || outsz == 0) return;
     char tmp[256];
+    char clean[256 * 3 + 1];
     if (gethostname(tmp, sizeof(tmp) - 1) == 0) {
         tmp[sizeof(tmp) - 1] = '\0';
-        snprintf(out, outsz, "%s", tmp);
+        util_sanitize_display(tmp, clean, sizeof(clean));
+        size_t n = strlen(clean);
+        if (n >= outsz) n = outsz - 1;
+        memcpy(out, clean, n);
+        out[n] = '\0';
     } else {
         snprintf(out, outsz, "unknown");
     }
@@ -743,8 +753,8 @@ int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         if (storage_meta_lookup_service(cfg->storage_dir, top_services[i].hash,
                                         &sm) > 0 &&
             sm.name[0] != '\0') {
-            snprintf(top_services[i].name, sizeof(top_services[i].name), "%s",
-                     sm.name);
+            util_sanitize_display(sm.name, top_services[i].name,
+                                  sizeof(top_services[i].name));
         }
     }
     if (top_service_count > 1) {
@@ -870,13 +880,18 @@ int report_generate(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
               mount_entry_cmp);
         for (size_t i = 0; i < mounts.count; i++) {
             mount_entry_t *me = &mounts.items[i];
-            char label[STORAGE_MOUNT_KEY_MAX + STORAGE_MOUNT_LABEL_MAX + 8];
+            char raw_label[STORAGE_MOUNT_KEY_MAX + STORAGE_MOUNT_LABEL_MAX +
+                           8];
             if (me->mount[0] != '\0' && strcmp(me->mount, me->key) != 0) {
-                snprintf(label, sizeof(label), "%s (%s)", me->mount, me->key);
+                snprintf(raw_label, sizeof(raw_label), "%s (%s)", me->mount,
+                         me->key);
             } else {
-                snprintf(label, sizeof(label), "%s",
+                snprintf(raw_label, sizeof(raw_label), "%s",
                          me->key[0] ? me->key : me->hash);
             }
+            char label[(STORAGE_MOUNT_KEY_MAX + STORAGE_MOUNT_LABEL_MAX + 8) *
+                           3 + 1];
+            util_sanitize_display(raw_label, label, sizeof(label));
             char cur_pct[32], used_str[32], total_str[32], peak_str[32];
             fmt_num_unit(cur_pct, sizeof(cur_pct),
                          me->has_current ? me->cur_use_pct : NAN, "%.1f", "%");
@@ -1228,7 +1243,7 @@ static int storage_write_atomic_in(const char *storage_dir,
     static unsigned long seq = 0;
     char tmp[256];
     int fd = -1;
-    const char *forced = getenv("MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME");
+    const char *forced = util_test_env("MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME");
     for (int attempt = 0; attempt < 128; attempt++) {
         if (attempt == 0 && forced && forced[0] != '\0') {
             if (snprintf(tmp, sizeof(tmp), "%s", forced) >=
@@ -1849,7 +1864,7 @@ static int report_receipt_write(const config_t *cfg, const char *today_date,
         return STORAGE_ERR_INVALID;
     }
     {
-        const char *bdir = getenv("MTRTOOL_TEST_RECEIPT_BARRIER");
+        const char *bdir = util_test_env("MTRTOOL_TEST_RECEIPT_BARRIER");
         if (bdir && *bdir) {
             char ready[STORAGE_PATH_MAX];
             int rn = snprintf(ready, sizeof(ready), "%s/started", bdir);
@@ -1859,7 +1874,7 @@ static int report_receipt_write(const config_t *cfg, const char *today_date,
                 if (bfd >= 0) close(bfd);
             }
         }
-        const char *dms = getenv("MTRTOOL_TEST_RECEIPT_DELAY_MS");
+        const char *dms = util_test_env("MTRTOOL_TEST_RECEIPT_DELAY_MS");
         long ms = dms && *dms ? strtol(dms, NULL, 10) : 0;
         if (ms < 0) ms = 0;
         if (ms > 30000) ms = 30000;
@@ -2143,8 +2158,9 @@ static int report_record_read_at(int dirfd, const char *name,
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? REPORT_REC_NONE : REPORT_REC_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        st.st_size > REPORT_RECORD_MAX_BYTES) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || (st.st_mode & (mode_t)0022) != 0 ||
+        st.st_size <= 0 || st.st_size > REPORT_RECORD_MAX_BYTES) {
         close(fd);
         return REPORT_REC_CORRUPT;
     }
@@ -2256,7 +2272,7 @@ static int report_record_write(const config_t *cfg,
     }
     if (rc != STORAGE_OK) (void)unlinkat(dfd, tmp, 0);
     if (rc == STORAGE_OK) {
-        const char *fe = getenv("MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO");
+        const char *fe = util_test_env("MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO");
         int ferc = 0;
         if (fe && *fe) {
             errno = atoi(fe);
@@ -2603,7 +2619,7 @@ static int report_save_state_checked(const config_t *cfg, i18n_lang_t lang,
 /* Test-only signal: confirms finalize reached the point after receipt/state
  * were persisted (success) or before the failure event append. */
 static void report_finalize_test_barrier(void) {
-    const char *dir = getenv("MTRTOOL_TEST_FINALIZE_BARRIER");
+    const char *dir = util_test_env("MTRTOOL_TEST_FINALIZE_BARRIER");
     if (!dir || dir[0] == '\0') return;
     char path[STORAGE_PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/ready", dir);
@@ -3151,7 +3167,6 @@ static void report_release_lock(report_async_t *ctx) {
     if (ctx->lock_held) {
         ctx->lock_held = 0;
     }
-    if (ctx->lock.fd >= 0) storage_lock_release(&ctx->lock);
 }
 
 /* Transfer a locked report.lock fd to the daemon main process so child death
@@ -3504,7 +3519,6 @@ static void report_note_dirty(report_async_t *ctx, const storage_state_t *st,
                               const char *detail) {
     if (st) ctx->state = *st;
     ctx->state_dirty = 1;
-    ctx->state_retry = 1;
     ctx->state_generation++;
     ctx->next_save_epoch = 0;
     if (detail && *detail) {
@@ -3514,7 +3528,6 @@ static void report_note_dirty(report_async_t *ctx, const storage_state_t *st,
 
 static void report_mark_clean(report_async_t *ctx) {
     ctx->state_dirty = 0;
-    ctx->state_retry = 0;
     ctx->state_generation++;
 }
 
@@ -3537,11 +3550,9 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
                                   int64_t now_epoch, int fd, int control_fd,
                                   int lock_sock_fd, pid_t parent_pid, int mode,
                                   const storage_state_t *seed_state,
-                                  int seed_dirty, int seed_load_failed,
-                                  int daily_hour, int daily_min,
+                                  int seed_dirty, int daily_hour, int daily_min,
                                   int retry_interval_seconds, int max_attempts,
                                   uint64_t attempt_token, int manual) {
-    (void)seed_load_failed;
     int out_fd = -1;
     int ctl_fd = -1;
     int lock_sock_out = -1;
@@ -3649,7 +3660,7 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         report_state_save_error_event(cfg, lang, now_epoch,
                                       "state load: failed");
     }
-    const char *delay = getenv("MTRTOOL_TEST_REPORT_PREP_DELAY_MS");
+    const char *delay = util_test_env("MTRTOOL_TEST_REPORT_PREP_DELAY_MS");
     if (delay && *delay) {
         long ms = strtol(delay, NULL, 10);
         if (ms > 0) {
@@ -3788,7 +3799,7 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         }
     }
     if (msg.rc == STORAGE_OK && !msg.intent_failed) {
-        const char *ib = getenv("MTRTOOL_TEST_PREP_INTENT_BARRIER");
+        const char *ib = util_test_env("MTRTOOL_TEST_PREP_INTENT_BARRIER");
         if (ib && *ib) {
             char ready[STORAGE_PATH_MAX], go[STORAGE_PATH_MAX];
             int rn = snprintf(ready, sizeof(ready), "%s/ready", ib);
@@ -4191,7 +4202,7 @@ static void report_finalize_reap_kill(report_finalize_t *fz) {
 }
 
 static int report_test_fail_launch_once(void) {
-    const char *e = getenv("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
+    const char *e = util_test_env("MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT");
     static int used = 0;
     if (!e || e[0] == '\0') {
         used = 0;
@@ -4273,7 +4284,6 @@ static int report_finalize_start_ex(const config_t *cfg, i18n_lang_t lang,
 void report_async_init(report_async_t *ctx) {
     if (!ctx) return;
     memset(ctx, 0, sizeof(*ctx));
-    storage_lock_init(&ctx->lock);
     storage_state_init(&ctx->state);
     ctx->phase = REPORT_PHASE_NONE;
     ctx->prep = NULL;
@@ -4327,9 +4337,6 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
     ctx->attempt_token = attempt_token;
     ctx->attempt_num = 0;
     ctx->attempt_ts = 0;
-    ctx->prev_attempt = 0;
-    ctx->prev_started_ts = 0;
-    ctx->prev_updated_ts = 0;
     int pfd[2], cpipe[2], lsock[2];
     if (pipe(pfd) != 0) return STORAGE_ERR_IO;
     if (pipe(cpipe) != 0) {
@@ -4372,8 +4379,8 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
         close(lsock[0]);
         report_prep_child_run(cfg, lang, now_epoch, pfd[1], cpipe[0],
                               lsock[1], parent_pid, REPORT_MODE_REPORT,
-                              &ctx->state, seed_dirty, 0, daily_hour,
-                              daily_min, retry_interval_seconds, max_attempts,
+                              &ctx->state, seed_dirty, daily_hour, daily_min,
+                              retry_interval_seconds, max_attempts,
                               attempt_token, manual);
         _exit(1);
     }
@@ -4399,7 +4406,6 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
     ctx->phase = REPORT_PHASE_PREP;
     ctx->now_epoch = now_epoch;
     snprintf(ctx->today_date, sizeof(ctx->today_date), "%s", today);
-    ctx->last_state_error_epoch = 0;
     ctx->next_begin_epoch = 0;
     ctx->in_flight = 1;
     res->attempted = 1;
@@ -4471,9 +4477,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
         if (pm->attempt_num > 0) ctx->attempt_num = pm->attempt_num;
         if (pm->attempt_ts > 0) ctx->attempt_ts = pm->attempt_ts;
         if (pm->attempt_token != 0) ctx->attempt_token = pm->attempt_token;
-        ctx->prev_attempt = pm->prev_attempt;
-        ctx->prev_started_ts = pm->prev_started_ts;
-        ctx->prev_updated_ts = pm->prev_updated_ts;
         if (pm->lock_held) {
             ctx->lock_holder_pid = pr->pid;
             ctx->lock_holder_fd = pr->control_fd;
@@ -4503,7 +4506,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             ctx->prep = NULL;
             ctx->in_flight = 0;
             ctx->phase = REPORT_PHASE_NONE;
-            ctx->state_retry = ctx->state_dirty ? 1 : 0;
             report_release_lock(ctx);
             return 1;
         }
@@ -4513,7 +4515,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             ctx->prep = NULL;
             ctx->in_flight = 0;
             ctx->phase = REPORT_PHASE_NONE;
-            ctx->state_retry = ctx->state_dirty ? 1 : 0;
             report_release_lock(ctx);
             return 1;
         }
@@ -4531,7 +4532,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             ctx->prep = NULL;
             ctx->in_flight = 0;
             ctx->phase = REPORT_PHASE_NONE;
-            ctx->state_retry = ctx->state_dirty ? 1 : 0;
             report_release_lock(ctx);
             return 1;
         }
@@ -4548,7 +4548,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             ctx->prep = NULL;
             ctx->in_flight = 0;
             ctx->phase = REPORT_PHASE_NONE;
-            ctx->state_retry = ctx->state_dirty ? 1 : 0;
             report_release_lock(ctx);
             return 1;
         }
@@ -4565,7 +4564,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             ctx->prep = NULL;
             ctx->in_flight = 0;
             ctx->phase = REPORT_PHASE_NONE;
-            ctx->state_retry = ctx->state_dirty ? 1 : 0;
             report_release_lock(ctx);
             return 1;
         }
@@ -4581,7 +4579,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             ctx->prep = NULL;
             ctx->in_flight = 0;
             ctx->phase = REPORT_PHASE_NONE;
-            ctx->state_retry = ctx->state_dirty ? 1 : 0;
             report_release_lock(ctx);
             return 1;
         }
@@ -4594,7 +4591,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             ctx->prep = NULL;
             ctx->in_flight = 0;
             ctx->phase = REPORT_PHASE_NONE;
-            ctx->state_retry = ctx->state_dirty ? 1 : 0;
             report_release_lock(ctx);
             return 1;
         }
@@ -4723,7 +4719,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                 snprintf(res->error, sizeof(res->error), "%s", rm->detail);
                 snprintf(res->state_error, sizeof(res->state_error), "%s",
                          rm->detail);
-                ctx->last_state_error_epoch = now_epoch;
             }
         } else if (outcome == REPORT_FINALIZE_SKIPPED) {
             if (rm->has_state) ctx->state = rm->state;
@@ -4747,7 +4742,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
         ctx->finalize = NULL;
         ctx->in_flight = 0;
         ctx->phase = REPORT_PHASE_NONE;
-        ctx->state_retry = ctx->state_dirty ? 1 : 0;
         report_release_lock(ctx);
         return 1;
     }
@@ -4780,51 +4774,6 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
         ctx->phase = REPORT_PHASE_NONE;
         report_release_lock(ctx);
         return 1;
-    }
-    return 0;
-}
-
-int report_async_retry_state(const config_t *cfg, i18n_lang_t lang,
-                             int64_t now_epoch, report_async_t *ctx,
-                             report_attempt_result_t *res) {
-    if (!cfg || !ctx || !res || (!ctx->state_retry && !ctx->state_dirty)) {
-        return 0;
-    }
-    report_fill_result_common(res, now_epoch);
-    res->attempted = 1;
-    res->archived = 1;
-    res->sent = 1;
-    snprintf(res->today_date, sizeof(res->today_date), "%s",
-             ctx->today_date);
-    snprintf(res->archive_path, sizeof(res->archive_path), "%s",
-             ctx->archive_path);
-    storage_lock_t local;
-    storage_lock_init(&local);
-    int have_local = 0;
-    if (!ctx->lock_held) {
-        int lrc = storage_report_lock_acquire(cfg->storage_dir, 0, &local);
-        if (lrc == STORAGE_ERR_LOCKED) return 0;
-        if (lrc != STORAGE_OK) return 0;
-        have_local = 1;
-    }
-    storage_state_t disk;
-    storage_state_init(&disk);
-    (void)storage_state_load(cfg->storage_dir, &disk);
-    storage_state_t merged;
-    report_state_merge(&disk, &ctx->state, &merged);
-    int sav = storage_state_save(cfg->storage_dir, &merged);
-    if (have_local) storage_lock_release(&local);
-    if (sav == STORAGE_OK) {
-        ctx->state = merged;
-        report_mark_clean(ctx);
-        return 1;
-    }
-    res->state_save_failed = 1;
-    if (ctx->last_state_error_epoch == 0 ||
-        now_epoch - ctx->last_state_error_epoch >= 60) {
-        ctx->last_state_error_epoch = now_epoch;
-        snprintf(res->error, sizeof(res->error), "%s", storage_strerror(sav));
-        report_state_save_error_event(cfg, lang, now_epoch, res->error);
     }
     return 0;
 }
@@ -5160,7 +5109,6 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
         ctx->bg_reconcile = NULL;
     }
     report_bg_reap_kill(&ctx->save_pid);
-    ctx->state_retry = ctx->state_dirty ? 1 : 0;
     if (!retain_finalize) report_release_lock(ctx);
     if (cancel_rc != STORAGE_OK) {
         char emsg[512];
@@ -5196,7 +5144,7 @@ static int report_bg_start_reconcile(const config_t *cfg, i18n_lang_t lang,
         close(pfd[0]);
         report_prep_child_run(cfg, lang, now_epoch, pfd[1], -1, -1,
                               parent_pid, REPORT_MODE_RECONCILE, NULL, 0, 0,
-                              0, 0, 0, 1, 0, 0);
+                              0, 0, 1, 0, 0);
         _exit(1);
     }
     close(pfd[1]);

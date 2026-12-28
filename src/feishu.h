@@ -16,10 +16,12 @@ extern "C" {
  *
  * Architecture reference: docs/architecture.md section 9.
  * JSON text payload, optional HMAC-SHA256 Base64 signature via libcrypto,
- * and delivery through fork/exec /usr/bin/curl (overridable with the
- * MTRTOOL_CURL_PATH environment variable for tests; never set in production).
- * Webhooks and secrets are never printed in full and are scrubbed from error
- * diagnostics.
+ * and delivery through fork/execve /usr/bin/curl (overridable with the
+ * MTRTOOL_CURL_PATH environment variable for tests only; never set in
+ * production). HTTPS is required; the webhook is passed through a curl config
+ * on stdin rather than argv, the payload through an inherited pipe fd, and
+ * curl receives only a minimal allow-listed environment. Webhooks and secrets
+ * are never printed in full and are scrubbed from error diagnostics.
  */
 
 typedef struct {
@@ -90,7 +92,7 @@ int feishu_send_text_async(const config_t *cfg, const char *text,
                            char *errbuf, size_t errbuf_sz);
 
 /*
- * Compute Base64(HMAC-SHA256(key=secret, msg=timestamp + "\n" + secret)).
+ * Compute Base64(HMAC-SHA256(key=timestamp + "\n" + secret, msg="")).
  * Empty timestamp/secret, NULL arguments or too small an output buffer return
  * MTRTOOL_ERR_INVALID_ARG. Output is NUL-terminated.
  */
@@ -98,11 +100,11 @@ int feishu_sign(const char *timestamp, const char *secret,
                 char *out_base64, size_t outsz);
 
 /*
- * Validate that a webhook is an http(s) URL with no whitespace/control
+ * Validate that a webhook is an https:// URL with no whitespace/control
  * characters and a valid authority: hostname, dotted IPv4, or bracketed IPv6
  * literal plus optional numeric port 1-65535; empty hosts, invalid labels,
- * userinfo (@), unclosed brackets and bad ports are rejected. Returns 1 when
- * valid, 0 otherwise.
+ * userinfo (@), unclosed brackets, bad ports and plain http:// are rejected.
+ * Returns 1 when valid, 0 otherwise.
  */
 int feishu_validate_webhook(const char *url);
 

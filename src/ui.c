@@ -6,6 +6,7 @@
 #include <ncurses.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,12 +23,12 @@
 #include "util.h"
 
 /*
- * ncursesw TUI (v0.4b / version 0.5.1).
+ * ncursesw TUI (v0.4b / version 0.5.3).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)
  *   2 Network & GPU (public/internal TX, GPU live charts or localized notice)
- *   3 Disks (per-mount Braille donut + legend, 5 s auto + 'f' refresh)
+ *   3 Disks (per-mount Braille donut + legend, disk_usage_seconds auto + 'f' refresh)
  *   4 Disk IO (read/write/await/svctm/busy for aggregate or one disk via 'd')
  *   5 Services (PID/Service/Tasks/%CPU/Memory/Input/s/Output/s, every column
  *     sortable asc/desc, ellipsis truncation + selected full name/cgroup path)
@@ -58,7 +59,6 @@ extern void *cur_term;
 #define HISTORY_REFRESH_SECONDS 5.0
 #define STATUS_MSG_SECONDS 3.0
 
-#define UI_HEADER_ROWS 1
 #define UI_FRAME_TOP_ROW 1
 #define UI_FOOTER_ROWS 1
 #define UI_STATUS_ROWS 2
@@ -173,8 +173,12 @@ static void draw_text_screen(int row, int col, int max_w, const char *text,
     }
     if (max_w > COLS - col) max_w = COLS - col;
     if (max_w <= 0) return;
+    /* Defense in depth: never pass control/bidi/ESC sequences from any
+     * external name to ncurses/terminal; display copies are sanitized here. */
+    char safe[4096];
+    util_sanitize_display(text, safe, sizeof(safe));
     char tmp[2048];
-    utf8_truncate_to_width(text, (size_t)max_w, tmp, sizeof(tmp));
+    utf8_truncate_to_width(safe, (size_t)max_w, tmp, sizeof(tmp));
     if (tmp[0] == '\0') return;
     attrset(attr);
     mvaddnstr(row, col, tmp, (int)strlen(tmp));
@@ -195,8 +199,10 @@ static void draw_right_screen(int row, int right_exclusive, int max_w,
     if (right_exclusive <= 0 || max_w <= 0 || !text) return;
     if (right_exclusive > COLS) right_exclusive = COLS;
     if (max_w > right_exclusive) max_w = right_exclusive;
+    char safe[2048];
+    util_sanitize_display(text, safe, sizeof(safe));
     char tmp[1024];
-    utf8_truncate_to_width(text, (size_t)max_w, tmp, sizeof(tmp));
+    utf8_truncate_to_width(safe, (size_t)max_w, tmp, sizeof(tmp));
     int w = (int)utf8_display_width(tmp);
     if (w <= 0) return;
     int col = right_exclusive - w;
@@ -574,8 +580,16 @@ static void draw_chart_panel(ui_state_t *st, rect_t r,
         for (int i = 0; i < axis.tick_count; i++) {
             int row_off = 0;
             if (span > 0.0) {
-                row_off = (int)lround((axis.max - axis.ticks[i].value) / span *
-                                      (double)(chart_h - 1));
+                double rowd =
+                    (axis.max - axis.ticks[i].value) / span *
+                    (double)(chart_h - 1);
+                if (isfinite(rowd)) {
+                    if (rowd < 0.0) rowd = 0.0;
+                    if (rowd > (double)(chart_h - 1)) {
+                        rowd = (double)(chart_h - 1);
+                    }
+                    row_off = (int)lround(rowd);
+                }
             }
             if (row_off < 0) row_off = 0;
             if (row_off > chart_h - 1) row_off = chart_h - 1;
@@ -633,8 +647,26 @@ static void draw_chart_panel(ui_state_t *st, rect_t r,
     /* X time labels */
     int max_labels = plot_w >= 30 ? 5 : (plot_w >= 20 ? 3 : 2);
     ui_time_tick_t ticks[5];
-    int64_t start_i = (int64_t)floor(win_start);
-    int64_t end_i = (int64_t)floor(win_end);
+    int64_t start_i;
+    int64_t end_i;
+    if (!isfinite(win_start)) {
+        start_i = INT64_MIN;
+    } else if (win_start <= (double)INT64_MIN) {
+        start_i = INT64_MIN;
+    } else if (win_start >= (double)INT64_MAX) {
+        start_i = INT64_MAX;
+    } else {
+        start_i = (int64_t)floor(win_start);
+    }
+    if (!isfinite(win_end)) {
+        end_i = INT64_MAX;
+    } else if (win_end <= (double)INT64_MIN) {
+        end_i = INT64_MIN;
+    } else if (win_end >= (double)INT64_MAX) {
+        end_i = INT64_MAX;
+    } else {
+        end_i = (int64_t)floor(win_end);
+    }
     int tick_n = ui_time_ticks_build(st->range_idx, start_i, end_i,
                                      max_labels, ticks, 5);
     int last_end = plot_x - 1;
@@ -644,9 +676,14 @@ static void draw_chart_panel(ui_state_t *st, rect_t r,
         int center = plot_x;
         if (span > 0.0) {
             double frac = ((double)ticks[i].epoch - win_start) / span;
+            if (!isfinite(frac)) frac = 0.0;
             if (frac < 0.0) frac = 0.0;
             if (frac > 1.0) frac = 1.0;
-            center = plot_x + (int)lround(frac * (double)(plot_w - 1));
+            double centerd =
+                (double)plot_x + frac * (double)(plot_w - 1);
+            if (isfinite(centerd)) {
+                center = (int)lround(centerd);
+            }
         }
         int col = center - lw / 2;
         if (col < plot_x) col = plot_x;
@@ -1443,7 +1480,13 @@ static rect_t content_rect(void) {
 static void build_history_notice(const ui_state_t *st, char *out,
                                  size_t outsz) {
     out[0] = '\0';
-    const char *key = ui_history_notice_key(&st->hist, st->display_wall_now);
+    const char *key = NULL;
+    if (st->page == UI_PAGE_DISKIO && st->disk_sel >= 0) {
+        key = ui_history_disk_notice_key(&st->hist);
+    }
+    if (!key) {
+        key = ui_history_notice_key(&st->hist, st->display_wall_now);
+    }
     if (!key) return;
     if (strcmp(key, "history.insufficient") == 0) {
         const char *fmt = i18n_get(key);
@@ -1491,10 +1534,13 @@ static void draw_status(ui_state_t *st) {
         if (visible_rows < 1) visible_rows = 1;
         int total_rows = count > 0 ? (count + cols - 1) / cols : 0;
         int max_scroll = total_rows > visible_rows ? total_rows - visible_rows : 0;
-        snprintf(line1, sizeof(line1), "%s: %d  %s: 5s  %s %d/%d",
+        int refresh_s = st->cfg.disk_usage_seconds > 0
+                            ? st->cfg.disk_usage_seconds
+                            : 5;
+        snprintf(line1, sizeof(line1), "%s: %d  %s: %ds  %s %d/%d",
                  i18n_get("status.mounts"), count,
-                 i18n_get("status.refresh"), i18n_get("status.scroll"),
-                 st->mount_scroll, max_scroll);
+                 i18n_get("status.refresh"), refresh_s,
+                 i18n_get("status.scroll"), st->mount_scroll, max_scroll);
         attr1 = cp_attr(st, UI_COLOR_GRAY, A_DIM);
     } else if (st->page == UI_PAGE_SERVICES) {
         snprintf(line1, sizeof(line1), "%s", i18n_get("sort.keys"));
@@ -1613,7 +1659,9 @@ static void draw_logo_row(ui_state_t *st, int row, int col, int mask_row,
         if (c >= 0xF0) clen = 4;
         else if (c >= 0xE0) clen = 3;
         else if (c >= 0xC0) clen = 2;
-        for (size_t k = 0; k < clen && p[k]; k++) p++;
+        size_t k = 0;
+        while (k < clen && p[k] != '\0') k++;
+        p += k;
         mi++;
         /* group consecutive same-class chars into one draw call */
         int first_col = col_used;
@@ -1631,7 +1679,9 @@ static void draw_logo_row(ui_state_t *st, int row, int col, int mask_row,
             if (nc >= 0xF0) nlen = 4;
             else if (nc >= 0xE0) nlen = 3;
             else if (nc >= 0xC0) nlen = 2;
-            for (size_t k = 0; k < nlen && p[k]; k++) p++;
+            size_t nk = 0;
+            while (nk < nlen && p[nk] != '\0') nk++;
+            p += nk;
             mi++;
             count++;
         }

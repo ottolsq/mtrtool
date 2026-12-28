@@ -95,7 +95,7 @@ static void print_help(void) {
 }
 
 static void print_version(void) {
-    printf("mtrtool %s%s\n", MTRTOOL_VERSION, i18n_get("version.suffix"));
+    printf("mtrtool %s\n", MTRTOOL_VERSION);
 }
 
 /* Prescan --lang so option errors and help use the requested language. */

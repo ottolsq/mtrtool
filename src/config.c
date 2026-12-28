@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include "i18n.h"
 #include "util.h"
@@ -626,9 +628,29 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
     int lineno = 0;
     section_id_t section = SEC_NONE;
 
+    /*
+     * Duplicate sections and duplicate keys use last-value-wins semantics:
+     * a later assignment overwrites the earlier value. Lines longer than
+     * CONFIG_LINE_MAX and lines containing an embedded NUL byte are rejected
+     * as a whole (never silently truncated). String values are additionally
+     * bounded by CONFIG_STR_MAX in set_string_field()/env overrides.
+     */
     while ((nread = getline(&line, &cap, fp)) != -1) {
-        (void)nread;
         lineno++;
+        if ((size_t)nread > CONFIG_LINE_MAX) {
+            set_error(errbuf, errbuf_sz,
+                      "%s:%d: line is too long (max %d bytes)", path, lineno,
+                      CONFIG_LINE_MAX);
+            free(line);
+            return -1;
+        }
+        if (memchr(line, '\0', (size_t)nread) != NULL) {
+            set_error(errbuf, errbuf_sz,
+                      "%s:%d: line contains an embedded NUL byte", path,
+                      lineno);
+            free(line);
+            return -1;
+        }
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
             line[--len] = '\0';
@@ -861,12 +883,10 @@ static int validate_config(const config_t *cfg, const char *path,
     return 0;
 }
 
-static void warn_if_loose_permissions(const char *path, const config_t *cfg) {
-    if (!g_warnings_enabled) return;
-    if (cfg->feishu_webhook[0] == '\0' && cfg->feishu_secret[0] == '\0') return;
-    struct stat st;
-    if (stat(path, &st) != 0) return;
-    if ((st.st_mode & (mode_t)077) != 0) {
+static void warn_if_loose_permissions(const char *path, int file_has_credentials,
+                                      const struct stat *fst) {
+    if (!g_warnings_enabled || !file_has_credentials || !fst) return;
+    if ((fst->st_mode & (mode_t)077) != 0) {
         fprintf(stderr,
                 "mtrtool: warning: %s contains a Feishu webhook/secret and is "
                 "readable by group/others; consider chmod 600 (not modified)\n",
@@ -927,18 +947,34 @@ int config_load(const char *path, config_t *cfg, char *errbuf, size_t errbuf_sz)
     }
     config_set_defaults(cfg);
 
-    FILE *fp = fopen(path, "r");
-    if (!fp) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         set_error(errbuf, errbuf_sz, "%s: cannot open: %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat fst;
+    int have_fst = (fstat(fd, &fst) == 0);
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        int saved = errno;
+        close(fd);
+        set_error(errbuf, errbuf_sz, "%s: cannot open: %s", path,
+                  strerror(saved));
         return -1;
     }
     int rc = parse_stream(fp, path, cfg, errbuf, errbuf_sz);
     fclose(fp);
     if (rc != 0) return -1;
 
+    /* Capture whether the *file itself* carries credentials before environment
+     * overrides are applied, and use fstat() of the actually opened file for
+     * permissions so env-only credentials are not misattributed to the file. */
+    int file_has_credentials =
+        cfg->feishu_webhook[0] != '\0' || cfg->feishu_secret[0] != '\0';
     if (apply_env_overrides(cfg, errbuf, errbuf_sz) != 0) return -1;
     if (validate_config(cfg, path, errbuf, errbuf_sz) != 0) return -1;
-    warn_if_loose_permissions(path, cfg);
+    warn_if_loose_permissions(path, file_has_credentials,
+                              have_fst ? &fst : NULL);
     return 0;
 }
 

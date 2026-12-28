@@ -31,7 +31,6 @@
  * of negative or fabricated spikes.
  */
 
-#define COLLECTORS_MAX_DISKS METRICS_MAX_DISKS
 #define COLLECTORS_MAX_DISK_STATES 256
 #define COLLECTORS_INITIAL_SERVICE_STATES 64
 #define COLLECTORS_MAX_CGROUP_DEPTH 32
@@ -42,6 +41,10 @@
 #define MOUNT_PROBE_MAX_CANDIDATES 128
 #define MOUNT_PROBE_TIMEOUT_S 0.5
 #define MOUNT_PROBE_POLL_INTERVAL_S 0.05
+#define COLLECTORS_PROC_LINE_MAX 16384
+#define COLLECTORS_MOUNTS_LINE_MAX 32768
+#define COLLECTORS_IO_STAT_LINE_MAX 16384
+#define COLLECTORS_CGROUP_PID_BUF 65536
 #ifndef O_PATH
 #define O_PATH 010000000
 #endif
@@ -80,7 +83,6 @@ typedef struct {
 typedef struct {
     char display[128];
     char *path; /* full relative cgroup path (heap-owned), e.g. "system.slice/x.service" */
-    int seen;
     unsigned long long seen_gen;
     int has_identity;
     uint64_t path_hash;
@@ -268,6 +270,25 @@ static void copy_str(char *dst, size_t dst_sz, const char *src) {
     dst[n] = '\0';
 }
 
+/* Copy display-only text with control/bidi sanitization; never use for
+ * identity fields (mount_key/service path/hash keep their original bytes). */
+static void copy_display_str(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) return;
+    util_sanitize_display(src ? src : "", dst, dst_sz);
+}
+
+/* Device/interface name allowlist: non-empty, bounded, [A-Za-z0-9._-]. */
+static int valid_kernel_name(const char *name, size_t max_len) {
+    if (!name || name[0] == '\0') return 0;
+    size_t n = strlen(name);
+    if (n >= max_len) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return 0;
+    }
+    return 1;
+}
+
 /* Join up to four non-empty path components with '/', silently truncating. */
 static void path_join(char *dst, size_t dst_sz, const char *a, const char *b,
                       const char *c, const char *d) {
@@ -286,9 +307,18 @@ static void path_join(char *dst, size_t dst_sz, const char *a, const char *b,
     dst[pos] = '\0';
 }
 
+static FILE *open_read_stream_cloexec(const char *path) {
+    if (!path) return NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) close(fd);
+    return fp;
+}
+
 static int read_file(const char *path, char *buf, size_t bufsz) {
     if (!path || !buf || bufsz == 0) return -1;
-    FILE *fp = fopen(path, "r");
+    FILE *fp = open_read_stream_cloexec(path);
     if (!fp) return -1;
     size_t total = fread(buf, 1, bufsz - 1, fp);
     int failed = ferror(fp);
@@ -383,36 +413,37 @@ void collectors_paths_default(collectors_paths_t *paths) {
     copy_str(paths->nvidia_smi_path, sizeof(paths->nvidia_smi_path), "/usr/bin/nvidia-smi");
     copy_str(paths->mount_probe_helper, sizeof(paths->mount_probe_helper),
              "/proc/self/exe");
-    /* Optional path overrides (used by PTY/integration tests and unusual
-     * container layouts); unset/empty keeps the standard host paths. */
-    const char *ov = getenv("MTRTOOL_DEV_ROOT");
+    /* Test-only path overrides are compiled in only for -DMTRTOOL_TEST_HOOKS
+     * test builds; production binaries always use the fixed host paths.
+     * Unset/empty keeps the standard host paths. */
+    const char *ov = util_test_env("MTRTOOL_DEV_ROOT");
     if (ov && ov[0]) copy_str(paths->dev_root, sizeof(paths->dev_root), ov);
-    ov = getenv("MTRTOOL_SYS_DRM_ROOT");
+    ov = util_test_env("MTRTOOL_SYS_DRM_ROOT");
     if (ov && ov[0]) {
         copy_str(paths->sys_drm_root, sizeof(paths->sys_drm_root), ov);
     }
-    ov = getenv("MTRTOOL_NVIDIA_SMI_PATH");
+    ov = util_test_env("MTRTOOL_NVIDIA_SMI_PATH");
     if (ov && ov[0]) {
         copy_str(paths->nvidia_smi_path, sizeof(paths->nvidia_smi_path), ov);
     }
-    ov = getenv("MTRTOOL_PROC_MOUNTS");
+    ov = util_test_env("MTRTOOL_PROC_MOUNTS");
     if (ov && ov[0]) copy_str(paths->proc_mounts, sizeof(paths->proc_mounts), ov);
-    ov = getenv("MTRTOOL_CGROUP_ROOT");
+    ov = util_test_env("MTRTOOL_CGROUP_ROOT");
     if (ov && ov[0]) copy_str(paths->cgroup_root, sizeof(paths->cgroup_root), ov);
-    ov = getenv("MTRTOOL_MOUNT_PROBE_HELPER");
+    ov = util_test_env("MTRTOOL_MOUNT_PROBE_HELPER");
     if (ov && ov[0]) {
         copy_str(paths->mount_probe_helper,
                  sizeof(paths->mount_probe_helper), ov);
     }
-    ov = getenv("MTRTOOL_PROC_DISKSTATS");
+    ov = util_test_env("MTRTOOL_PROC_DISKSTATS");
     if (ov && ov[0]) {
         copy_str(paths->proc_diskstats, sizeof(paths->proc_diskstats), ov);
     }
-    ov = getenv("MTRTOOL_PROC_LOADAVG");
+    ov = util_test_env("MTRTOOL_PROC_LOADAVG");
     if (ov && ov[0]) {
         copy_str(paths->proc_loadavg, sizeof(paths->proc_loadavg), ov);
     }
-    ov = getenv("MTRTOOL_SYS_BLOCK_ROOT");
+    ov = util_test_env("MTRTOOL_SYS_BLOCK_ROOT");
     if (ov && ov[0]) {
         copy_str(paths->sys_block_root, sizeof(paths->sys_block_root), ov);
     }
@@ -446,23 +477,22 @@ static int parse_proc_stat_line(const char *line, unsigned long long out[8]) {
 }
 
 static void sample_cpu(collectors_ctx_t *ctx, double now, metrics_snapshot_t *snap) {
-    char line[1024];
-    FILE *fp = fopen(ctx->paths.proc_stat, "r");
+    char *line = NULL;
+    size_t cap = 0;
+    FILE *fp = open_read_stream_cloexec(ctx->paths.proc_stat);
     if (!fp) {
         ctx->cpu_has_baseline = 0;
         snap->cpu_util_pct = NAN;
         return;
     }
-    if (!fgets(line, sizeof(line), fp)) {
-        fclose(fp);
-        ctx->cpu_has_baseline = 0;
-        snap->cpu_util_pct = NAN;
-        return;
-    }
-    fclose(fp);
-
     unsigned long long cur[8];
-    if (parse_proc_stat_line(line, cur) != 0) {
+    ssize_t nread = getline(&line, &cap, fp);
+    int ok = nread > 0 && (size_t)nread <= COLLECTORS_PROC_LINE_MAX &&
+             memchr(line, '\0', (size_t)nread) == NULL &&
+             parse_proc_stat_line(line, cur) == 0;
+    free(line);
+    fclose(fp);
+    if (!ok) {
         ctx->cpu_has_baseline = 0;
         snap->cpu_util_pct = NAN;
         return;
@@ -645,7 +675,7 @@ static void sample_network(collectors_ctx_t *ctx, double now, metrics_snapshot_t
     unsigned long long pub_tx[CONFIG_MAX_INTERFACES] = {0};
     unsigned long long int_tx[CONFIG_MAX_INTERFACES] = {0};
 
-    FILE *fp = fopen(ctx->paths.proc_net_dev, "r");
+    FILE *fp = open_read_stream_cloexec(ctx->paths.proc_net_dev);
     if (!fp) {
         for (size_t i = 0; i < pub_count; i++) ctx->net_public.ifaces[i].has_last = 0;
         for (size_t i = 0; i < int_count; i++) ctx->net_internal.ifaces[i].has_last = 0;
@@ -655,20 +685,26 @@ static void sample_network(collectors_ctx_t *ctx, double now, metrics_snapshot_t
         snap->net_internal_tx_mbps = NAN;
         return;
     }
-    char line[4096];
-    while (fgets(line, sizeof(line), fp)) {
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nread;
+    while ((nread = getline(&line, &cap, fp)) >= 0) {
+        if ((size_t)nread > COLLECTORS_PROC_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue;
+        }
         char *colon = strchr(line, ':');
         if (!colon) continue;
         char name[CONFIG_INTERFACE_NAME_MAX];
-        size_t nlen = 0;
         const char *p = line;
         while (p < colon && isspace((unsigned char)*p)) p++;
-        while (p < colon && !isspace((unsigned char)*p) &&
-               nlen + 1 < sizeof(name)) {
-            name[nlen++] = *p++;
-        }
+        const char *name_start = p;
+        while (p < colon && !isspace((unsigned char)*p)) p++;
+        size_t nlen = (size_t)(p - name_start);
+        if (nlen == 0 || nlen >= sizeof(name)) continue;
+        memcpy(name, name_start, nlen);
         name[nlen] = '\0';
-        if (nlen == 0) continue;
+        if (!valid_kernel_name(name, sizeof(name))) continue;
         unsigned long long vals[16] = {0};
         int nvals = 0;
         int bad = 0;
@@ -710,6 +746,7 @@ static void sample_network(collectors_ctx_t *ctx, double now, metrics_snapshot_t
             }
         }
     }
+    free(line);
     fclose(fp);
     sample_net_group(&ctx->net_public, pub_present, pub_tx, now,
                      &snap->net_public_tx_mbps);
@@ -829,12 +866,18 @@ static int parse_diskstats_line(const char *line, char *name, size_t name_sz,
     p = end;
     while (*p == ' ' || *p == '\t') p++;
     size_t nlen = 0;
+    int name_overflow = 0;
     while (*p != '\0' && !isspace((unsigned char)*p)) {
-        if (nlen + 1 < name_sz) name[nlen++] = *p;
+        if (nlen + 1 < name_sz) {
+            name[nlen++] = *p;
+        } else {
+            name_overflow = 1;
+        }
         p++;
     }
     name[nlen] = '\0';
-    if (nlen == 0) return -1;
+    if (nlen == 0 || name_overflow) return -1;
+    if (!valid_kernel_name(name, name_sz)) return -1;
     unsigned long long t[11] = {0};
     int count = 0;
     for (;;) {
@@ -866,7 +909,7 @@ static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap,
                            int64_t wall_epoch) {
     /* Timestamp close to the actual /proc/diskstats read; injected clock in tests. */
     double sample_time = ctx_now_seconds(ctx);
-    FILE *fp = fopen(ctx->paths.proc_diskstats, "r");
+    FILE *fp = open_read_stream_cloexec(ctx->paths.proc_diskstats);
     if (!fp) {
         for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
             ctx->disks[i].active = 0;
@@ -884,8 +927,14 @@ static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap,
     int have_busy = 0;
     int have_agg_valid = 0;
 
-    char line[2048];
-    while (fgets(line, sizeof(line), fp)) {
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t nread;
+    while ((nread = getline(&line, &cap, fp)) >= 0) {
+        if ((size_t)nread > COLLECTORS_PROC_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue;
+        }
         char name[32];
         unsigned long long vals[7];
         if (parse_diskstats_line(line, name, sizeof(name), vals) != 0) continue;
@@ -1003,6 +1052,7 @@ static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap,
             snap->disks[snap->disk_io_count++] = dio;
         }
     }
+    free(line);
     fclose(fp);
 
     for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
@@ -1181,7 +1231,10 @@ static int make_nonblocking_pipe(int fds[2]) {
         return -1;
     }
     int fdflags = fcntl(fds[0], F_GETFD, 0);
-    if (fdflags < 0 || fcntl(fds[0], F_SETFD, fdflags | FD_CLOEXEC) < 0) {
+    int fdflags1 = fcntl(fds[1], F_GETFD, 0);
+    if (fdflags < 0 || fdflags1 < 0 ||
+        fcntl(fds[0], F_SETFD, fdflags | FD_CLOEXEC) < 0 ||
+        fcntl(fds[1], F_SETFD, fdflags1 | FD_CLOEXEC) < 0) {
         close(fds[0]);
         close(fds[1]);
         fds[0] = fds[1] = -1;
@@ -1377,6 +1430,7 @@ static int mount_probe_start_helper(collectors_ctx_t *ctx,
                                     mount_probe_slot_t *slot) {
     int pipefd[2];
     if (make_nonblocking_pipe(pipefd) != 0) return -1;
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
@@ -1384,8 +1438,13 @@ static int mount_probe_start_helper(collectors_ctx_t *ctx,
         return -1;
     }
     if (pid == 0) {
+        if (util_child_arm_parent_death(parent_pid) != 0) _exit(127);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
         close(pipefd[0]);
-        int devnull = open("/dev/null", O_RDWR);
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (devnull >= 0) {
             (void)dup2(devnull, STDIN_FILENO);
             (void)dup2(devnull, STDERR_FILENO);
@@ -1393,6 +1452,7 @@ static int mount_probe_start_helper(collectors_ctx_t *ctx,
         }
         if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
         close(pipefd[1]);
+        util_close_fds_from(3);
         const char *helper = ctx->paths.mount_probe_helper;
         if (!helper || helper[0] == '\0') helper = "/proc/self/exe";
         execl(helper, helper, "--mount-probe-helper", slot->mount_key,
@@ -1535,13 +1595,18 @@ static size_t mount_probe_parse_candidates(const char *proc_mounts,
                                            mount_probe_state_t *mp) {
     if (!mp) return 0;
     mount_probe_state_clear_candidates(mp);
-    FILE *fp = fopen(proc_mounts, "r");
+    FILE *fp = open_read_stream_cloexec(proc_mounts);
     if (!fp) return 0;
     char *line = NULL;
     size_t line_cap = 0;
     size_t count = 0;
+    ssize_t nread;
     while (count < MOUNT_PROBE_MAX_CANDIDATES &&
-           getline(&line, &line_cap, fp) >= 0) {
+           (nread = getline(&line, &line_cap, fp)) >= 0) {
+        if ((size_t)nread > COLLECTORS_MOUNTS_LINE_MAX ||
+            memchr(line, '\0', (size_t)nread) != NULL) {
+            continue;
+        }
         char dev_raw[PATH_MAX], mnt_raw[PATH_MAX * 4], fstype[64];
         if (split_mount_line(line, dev_raw, sizeof(dev_raw), mnt_raw,
                              sizeof(mnt_raw), fstype, sizeof(fstype)) != 0) {
@@ -1574,10 +1639,10 @@ static size_t mount_probe_parse_candidates(const char *proc_mounts,
 static void mount_probe_fill_stale(const mount_probe_slot_t *slot,
                                    metrics_disk_usage_t *out) {
     memset(out, 0, sizeof(*out));
-    copy_str(out->mount, sizeof(out->mount), slot->mount);
+    copy_display_str(out->mount, sizeof(out->mount), slot->mount);
     copy_str(out->mount_key, sizeof(out->mount_key), slot->mount_key);
-    copy_str(out->device, sizeof(out->device), slot->device);
-    copy_str(out->fstype, sizeof(out->fstype), slot->fstype);
+    copy_display_str(out->device, sizeof(out->device), slot->device);
+    copy_display_str(out->fstype, sizeof(out->fstype), slot->fstype);
     out->stale = 1;
     out->total_bytes = NAN;
     out->used_bytes = NAN;
@@ -1643,10 +1708,10 @@ static int mount_probe_publish(collectors_ctx_t *ctx, metrics_snapshot_t *snap) 
         }
         metrics_disk_usage_t *u = &out[out_n++];
         memset(u, 0, sizeof(*u));
-        copy_str(u->mount, sizeof(u->mount), slot->mount);
+        copy_display_str(u->mount, sizeof(u->mount), slot->mount);
         copy_str(u->mount_key, sizeof(u->mount_key), slot->mount_key);
-        copy_str(u->device, sizeof(u->device), slot->device);
-        copy_str(u->fstype, sizeof(u->fstype), slot->fstype);
+        copy_display_str(u->device, sizeof(u->device), slot->device);
+        copy_display_str(u->fstype, sizeof(u->fstype), slot->fstype);
         u->stale = 0;
         u->updated = slot->publish_pending ? 1 : 0;
         u->timestamp = slot->result_time;
@@ -1846,17 +1911,24 @@ static int read_at_file(int dirfd, const char *name, char *buf, size_t bufsz) {
     if (fd < 0) return -1;
     int rc = read_fd_all(fd, buf, bufsz);
     close(fd);
+    /* A buffer-filling read is treated as a possible truncation and rejected
+     * rather than parsing a partial value prefix. */
+    if (rc == (int)(bufsz - 1)) return -1;
     return rc;
 }
 
 /*
- * cgroup v2 leader PID: read cgroup.procs (bounded first 8 KiB) and take the
- * smallest valid positive PID found. Missing/unreadable/malformed files yield
- * 0 (rendered as "--"). The service itself is still kept when pids.current>0;
+ * cgroup v2 leader PID: read cgroup.procs (bounded first 64 KiB) and take the
+ * smallest valid positive PID found. This is approximate semantics: for a
+ * cgroup whose cgroup.procs file exceeds the 64 KiB bound, only complete PID
+ * lines in that bounded prefix participate (an incomplete trailing line is
+ * ignored), so the result is the smallest PID within the prefix, not
+ * guaranteed global minimum. Missing/unreadable/malformed files yield 0
+ * (rendered as "--"). The service itself is still kept when pids.current>0;
  * PID availability never changes identity or top-K selection.
  */
 static unsigned int read_cgroup_leader_pid(int dirfd) {
-    char buf[8192];
+    char buf[COLLECTORS_CGROUP_PID_BUF];
     int fd = openat(dirfd, "cgroup.procs", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     int n = read_fd_all(fd, buf, sizeof(buf));
@@ -1994,7 +2066,13 @@ static int read_io_stat_at(int dirfd, int *have_r, double *sum_r,
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
+    /* getline reads a physical line whole; reject overlong lines as a whole
+       (never parse a truncated prefix) and reset to unavailable. */
     while ((n = getline(&line, &cap, fp)) >= 0) {
+        if ((size_t)n > COLLECTORS_IO_STAT_LINE_MAX) {
+            status = -2;
+            break;
+        }
         if ((size_t)n != strlen(line)) {
             status = -2; /* embedded NUL / corrupt */
             break;
@@ -2386,6 +2464,9 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
 
         char display[128];
         if (classify_service(ent->d_name, display, sizeof(display))) {
+            char display_safe[sizeof(display) * 3 + 1];
+            util_sanitize_display(display, display_safe,
+                                  sizeof(display_safe));
             char pbuf[128];
             unsigned long long pids = 0;
             if (read_at_file(cfd, "pids.current", pbuf, sizeof(pbuf)) >= 0 &&
@@ -2419,7 +2500,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                              * functional behavior via rebuild next sample. */
                         }
                     }
-                    copy_str(ss->display, sizeof(ss->display), display);
+                    copy_str(ss->display, sizeof(ss->display), display_safe);
                     if (!ss->path || strcmp(ss->path, child_path) != 0) {
                         char *copy = strdup(child_path);
                         if (copy) {
@@ -2427,7 +2508,6 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
                             ss->path = copy;
                         }
                     }
-                    ss->seen = 1;
                     ss->seen_gen = ctx->service_generation;
 
                     char fbuf[8192];
@@ -2477,7 +2557,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
 
                     metrics_service_t svc;
                     memset(&svc, 0, sizeof(svc));
-                    copy_str(svc.name, sizeof(svc.name), display);
+                    copy_str(svc.name, sizeof(svc.name), display_safe);
                     svc.tasks = (unsigned int)pids;
                     svc.pid = leader_pid;
                     svc.cpu_pct = cpu_pct;
@@ -2746,6 +2826,7 @@ static int nvidia_start_query(collectors_ctx_t *ctx) {
     if (ctx->nv.active || ctx->nv.reap_pid > 0) return 0;
     int pipefd[2];
     if (make_nonblocking_pipe(pipefd) != 0) return -1;
+    pid_t parent_pid = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
@@ -2753,14 +2834,20 @@ static int nvidia_start_query(collectors_ctx_t *ctx) {
         return -1;
     }
     if (pid == 0) {
+        if (util_child_arm_parent_death(parent_pid) != 0) _exit(127);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
         close(pipefd[0]);
-        int devnull = open("/dev/null", O_WRONLY);
+        int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull >= 0) {
             (void)dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
         if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
         close(pipefd[1]);
+        util_close_fds_from(3);
         execl(ctx->paths.nvidia_smi_path, ctx->paths.nvidia_smi_path,
               "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
               "--format=csv,noheader,nounits", (char *)NULL);
@@ -2922,7 +3009,7 @@ static int sample_gpu(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
 static void sample_loadavg(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
     snap->load1 = snap->load5 = snap->load15 = NAN;
     if (!ctx || !ctx->paths.proc_loadavg[0]) return;
-    FILE *fp = fopen(ctx->paths.proc_loadavg, "rb");
+    FILE *fp = open_read_stream_cloexec(ctx->paths.proc_loadavg);
     if (!fp) return;
     char buf[256];
     if (fgets(buf, sizeof(buf), fp) != NULL) {
@@ -3186,98 +3273,4 @@ int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,
                            char *errbuf, size_t errbuf_sz) {
     return collectors_ctx_collect_at(ctx, collectors_monotonic_now(), out,
                                      errbuf, errbuf_sz);
-}
-
-/* ---------------- legacy wrappers ---------------- */
-
-static collectors_ctx_t *legacy_default_ctx(void) {
-    static collectors_ctx_t *g_ctx = NULL;
-    if (!g_ctx) {
-        config_t cfg;
-        config_set_defaults(&cfg);
-        g_ctx = collectors_ctx_create(&cfg);
-    }
-    return g_ctx;
-}
-
-static int legacy_sample_metric(metrics_snapshot_t *out, char *errbuf,
-                                size_t errbuf_sz) {
-    clear_err(errbuf, errbuf_sz);
-    if (!out) return MTRTOOL_ERR_INVALID_ARG;
-    collectors_ctx_t *ctx = legacy_default_ctx();
-    if (!ctx) return MTRTOOL_ERR_NOMEM;
-    return collectors_ctx_collect(ctx, out, errbuf, errbuf_sz);
-}
-
-int collectors_cpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_memory_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_network_sample(const config_t *cfg, metrics_snapshot_t *out,
-                              char *errbuf, size_t errbuf_sz) {
-    if (!cfg) return MTRTOOL_ERR_INVALID_ARG;
-    static collectors_ctx_t *g_ctx = NULL;
-    static config_t g_cfg;
-    if (!g_ctx) {
-        g_ctx = collectors_ctx_create(cfg);
-        if (!g_ctx) return MTRTOOL_ERR_NOMEM;
-        g_cfg = *cfg;
-    } else if (strcmp(g_cfg.public_interfaces, cfg->public_interfaces) != 0 ||
-               strcmp(g_cfg.internal_interfaces, cfg->internal_interfaces) != 0 ||
-               g_cfg.interval_seconds != cfg->interval_seconds) {
-        collectors_ctx_destroy(g_ctx);
-        g_ctx = collectors_ctx_create(cfg);
-        if (!g_ctx) return MTRTOOL_ERR_NOMEM;
-        g_cfg = *cfg;
-    }
-    clear_err(errbuf, errbuf_sz);
-    if (!out) return MTRTOOL_ERR_INVALID_ARG;
-    return collectors_ctx_collect(g_ctx, out, errbuf, errbuf_sz);
-}
-
-int collectors_disk_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_disk_usage_sample(metrics_snapshot_t *out, char *errbuf,
-                                 size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_services_sample(metrics_snapshot_t *out, char *errbuf,
-                               size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_gpu_sample(metrics_snapshot_t *out, char *errbuf, size_t errbuf_sz) {
-    return legacy_sample_metric(out, errbuf, errbuf_sz);
-}
-
-int collectors_collect(const config_t *cfg, metrics_snapshot_t *out,
-                       char *errbuf, size_t errbuf_sz) {
-    if (!cfg || !out) return MTRTOOL_ERR_INVALID_ARG;
-    static collectors_ctx_t *g_ctx = NULL;
-    static config_t g_cfg;
-    int reinit = 0;
-    if (!g_ctx) {
-        reinit = 1;
-    } else if (g_cfg.interval_seconds != cfg->interval_seconds ||
-               g_cfg.disk_usage_seconds != cfg->disk_usage_seconds ||
-               g_cfg.services_seconds != cfg->services_seconds ||
-               strcmp(g_cfg.public_interfaces, cfg->public_interfaces) != 0 ||
-               strcmp(g_cfg.internal_interfaces, cfg->internal_interfaces) != 0) {
-        collectors_ctx_destroy(g_ctx);
-        g_ctx = NULL;
-        reinit = 1;
-    }
-    if (reinit) {
-        g_ctx = collectors_ctx_create(cfg);
-        if (!g_ctx) return MTRTOOL_ERR_NOMEM;
-        g_cfg = *cfg;
-    }
-    return collectors_ctx_collect(g_ctx, out, errbuf, errbuf_sz);
 }

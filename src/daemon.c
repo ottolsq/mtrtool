@@ -1,6 +1,7 @@
 #include "daemon.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -969,16 +970,21 @@ static int persist_disk_cb(const collectors_disk_sample_t *sample,
 }
 
 static void daemon_test_dump_cache(history_state_t *hist) {
-    const char *path = getenv("MTRTOOL_TEST_DAEMON_CACHE_STATS");
+    const char *path = util_test_env("MTRTOOL_TEST_DAEMON_CACHE_STATS");
     if (!path || path[0] == '\0') return;
-    const char *lookup = getenv("MTRTOOL_TEST_DAEMON_CACHE_LOOKUP");
+    const char *lookup = util_test_env("MTRTOOL_TEST_DAEMON_CACHE_LOOKUP");
     int mfound = 0, tfound = 0;
     if (lookup && lookup[0] != '\0') {
         mfound = svc_meta_find(&hist->meta_cache, lookup) ? 1 : 0;
         tfound = svc_ts_contains(&hist->svc_ts, lookup);
     }
-    FILE *fp = fopen(path, "a");
-    if (!fp) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *fp = fdopen(fd, "a");
+    if (!fp) {
+        close(fd);
+        return;
+    }
     fprintf(fp,
             "meta_count=%zu meta_cap=%zu ts_count=%zu ts_cap=%zu "
             "lookup_meta=%d lookup_ts=%d\n",
