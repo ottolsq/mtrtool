@@ -4,6 +4,35 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.4 — 2026-12-28
+
+Third review-fix batch: daily report state-machine hardening, report-boundary fixes and test reliability.
+中文简述：日报失败分类（unknown vs failed）、prep 失败保守合并、关停锁 fd/intent 竞态、旧 `report.pending` 迁移、
+旧证明回填、按日期抑制/损坏条目、storage 根 fsync、规范十进制、事件锁解耦、锁 fd 截断保护与关停预算/时间戳修复。
+
+- Classified Feishu send failures via `feishu_last_failure_definite()`: only definite non-delivery (validation/launch,
+  connection/URL/TLS setup, explicit non-2xx HTTP, or complete JSON with numeric non-zero `code`/`StatusCode`) records
+  retryable `failed`; timeouts, cancels, interrupted/empty/truncated/malformed/unparseable responses record `unknown`
+  and are never auto-retried across daemon normal/shutdown polling and manual `report --send`.
+- Prep-child early exit/`PREP_FAILED` conservatively merges date records (never downgrades `delivered`/`unknown`/
+  `intent` or a newer attempt); shutdown prep cancellation reaps until termination, drains late lock fds and rolls back
+  this attempt's matching intent under `report.lock`; missing/`MSG_CTRUNC` lock-fd transfer fails safe without curl.
+- Migrates legacy `<dir>/report.pending` (a5e9326 `attempt`/`failed`/`delivered`) into date-keyed records before
+  decisions, backfills delivered records from legacy state/receipt/`report_sent` proof (all proven dates, fixing
+  `REPORT_REC_NONE`), keeps `unknown`/`intent` suppression per report date with monotonic pacing, and reports actual
+  corrupt entry names (multi-entry/invalid-name aware).
+- Manual `report --send` failure backoff uses failure completion time; shutdown fallback preserves the captured failure
+  timestamp; `storage_ensure_dirs()` re-fsyncs the storage root on persistence/retry paths (and parent dirs on creation);
+  report-state fields require canonical decimal (leading zeros rejected).
+- Decoupled diagnostic event appends from `report.lock` release (durable result published first, finalizer child
+  detached/reaped off-path); live finalizers are only polled during the bounded 3 s shutdown budget (no concurrent
+  second parent write; timeout exits 1 with the last durable record intact).
+- Fixed test reliability gaps: full localized startup-event diagnostic assertion, preparation-specific slow-state
+  marker/delay, all millisecond-vs-second wait deadlines bounded to seconds, plus new round-11 regression tests for
+  failure classification, prep/shutdown races, legacy pending/backfill, per-date suppression, corrupt entries,
+  root-fsync error injection, canonical parsing, event-lock decoupling, lock-fd truncation/missing, timestamps and
+  shutdown budget. Bumped version to 0.5.4; updated READMEs, implementation/testing/known-issues docs.
+
 ## v0.5.3 — 2026-12-27
 
 Second review-fix batch: output/input safety, filesystem/lock hardening, subprocess lifecycle, systemd sandboxing and

@@ -2,17 +2,17 @@
 
 [English](README.md)
 
-面向单台 Ubuntu 24.04 的轻量终端运维工具（C11 + ncursesw）：中英双语五页仪表盘、ANSI Shadow 启动页/标识、带坐标轴的 Braille 折线图、常驻守护进程、
-定长历史存储、JSONL 事件日志、每日体检报告与飞书 webhook 告警。仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统统计，不会杀进程或修改服务。
+Ubuntu 24.04 轻量终端运维工具（C11 + ncursesw）：中英双语五页仪表盘、ANSI Shadow 启动页/标识、带坐标轴的 Braille 折线图、常驻守护进程、
+定长历史存储、JSONL 事件日志、每日体检报告与飞书 webhook 告警。仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统统计，不改服务/不杀进程。
 
 ## 当前状态
-- **版本 0.5.3：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
+- **版本 0.5.4：** 五页 TUI（ANSI Shadow 启动页/logo、固定黑白绿主题、坐标轴/刻度/阈值线、1h/24h/7d 历史与实时拼接、挂载 donut、
   服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警。
-- **已验证与待验证：** 测试使用 fake curl、注入时钟与 fixtures；systemd 服务与每日飞书投递已真实验证（2026-12-23 起）；
-  7 天留存、真实告警/GPU/TTY 与 7d 历史仍待验证，12-26 限频重试成功。详见 [docs/known-issues.md](docs/known-issues.md)。
+- **已验证与待验证：** 测试用 fake curl/注入时钟/fixtures；systemd 服务、每日飞书投递（含 12-26 限频重试）已验证；
+  7 天留存、真实告警/GPU/TTY 与 7d 历史待验证。详见 [docs/known-issues.md](docs/known-issues.md)。
 
 ## 依赖与快速开始
-- Ubuntu 24.04；构建工具 `gcc`（本机 13.3 验证）+ `make`；头文件/库 `libncurses-dev`、`libssl-dev`。
+- Ubuntu 24.04；构建工具 `gcc` + `make`；头文件/库 `libncurses-dev`、`libssl-dev`。
 - 运行时使用系统已有的 `libncursesw6`、`libcrypto3` 与 `/usr/bin/curl`（仅在告警/报告/`test-feishu` 时调用）；仅链接
   `-lncursesw -lcrypto -lm`，无第三方运行时依赖。
 
@@ -28,7 +28,7 @@ make test                  # 测试构建并运行单元/集成/PTY 测试（工
 ```
 
 说明：`make test` 需在仓库根目录运行（fixtures 位于 `tests/fixtures/`，临时数据在 `build/test_tmp/`），并构建
-`build/mtrtool_test`（`-DMTRTOOL_TEST_HOOKS`）与生产 `./mtrtool`；`--help`/`--version`（`mtrtool 0.5.3`）无需 TTY。默认 `storage.dir` 需
+`build/mtrtool_test`（`-DMTRTOOL_TEST_HOOKS`）与生产 `./mtrtool`；`--help`/`--version`（`mtrtool 0.5.4`）无需 TTY。默认 `storage.dir` 需
 写权限（临时 `[storage] dir` 或 `enabled=false`）；退出码见 [docs/implementation.md](docs/implementation.md)。
 
 TUI 按键：`1`–`5` 切页（系统 / 网络与 GPU / 磁盘 / 磁盘 IO / 服务）、`←/→` 切换 1h/24h/7d 范围、`↑/↓` 选择/滚动、`l` 中英切换、
@@ -127,18 +127,18 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 6. 查看状态/日志：`sudo systemctl status mtrtool.service`、`journalctl -u mtrtool.service -f`。启动日志为
    `mtrtool daemon started: host=... rules=N storage=<dir>` 并写 `daemon_start` 事件；SIGINT/SIGTERM/SIGHUP 优雅停止并退出 0。
 
-`report-state` 人工处理：先在飞书核实。若已送达，切勿删除 `report-state/YYYY-MM-DD`；仅在停止 daemon 且确认无并发发送时
-才可持久化送达水位。若确认未送达且无并发发送，删除该日期记录以允许重试。旧版中间格式 `report.pending`（合并前已被按日期
-记录取代）表示未确认发送，请人工核对处理。详见 [docs/implementation.md](docs/implementation.md)。
+`report-state` 人工处理：先核实飞书。已送达切勿删除 `report-state/YYYY-MM-DD`；仅在停止 daemon 且无并发发送时可持久化
+送达水位。确认未送达且无并发发送时删除该日期记录以允许重试。旧版 `report.pending` 自动迁移为按日期记录后仍按此处理。详见
+[docs/implementation.md](docs/implementation.md)。
 
 ## 已知限制
-- 已验证（2026-12-23 起）：systemd 服务与每日飞书报告投递（12-26 限频重试）；待验证：7 天留存、真实告警、GPU、真实 TTY、
-  7d 历史、时钟回退/跨午夜及 0.5.3 systemd 沙箱。GPU 历史仅实时；停止期间不补采；已知问题/技术债
-  （4 P1+16 P2+5 P3、运行观察、backlog、0.5.2/0.5.3 修复项）见 [docs/known-issues.md](docs/known-issues.md)。
+- 已验证（2026-12-23 起）：systemd 服务与每日飞书报告；待验证：7 天留存、真实告警、GPU、真实 TTY、7d 历史、时钟回退/
+  跨午夜及 0.5.3 systemd 沙箱。GPU 仅实时、停止不补采；已知问题（剩余 4 P2 与 backlog 等）见
+  [docs/known-issues.md](docs/known-issues.md)。
 
 ## 路线图与文档
 - **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、
-  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0/0.5.1/0.5.2/0.5.3）；详见 [CHANGELOG.md](CHANGELOG.md)。
+  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0–0.5.4）；详见 [CHANGELOG.md](CHANGELOG.md)。
 
 文档索引：[architecture.md](docs/architecture.md)（v0.2/v0.3）、[architecture-v0.4.md](docs/architecture-v0.4.md)（v0.4 设计）、
 [implementation.md](docs/implementation.md)（存储/daemon/日报/export/TUI/env）、[testing.md](docs/testing.md)（测试/PTY/env）、

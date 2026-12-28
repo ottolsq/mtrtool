@@ -203,10 +203,33 @@ notes/PR history for every individual case):
   clock, test binary uses injected clock), ignores `MTRTOOL_CURL_PATH` (fake marker absent) and ignores collector
   path/helper overrides in a production TUI PTY run (fixture service/mount/disk names absent).
 
+### Third review-fix batch (v0.5.4)
+
+- Failure classification: sync/manual and async/daemon report paths tested with fake curl timeout, empty body, partial
+  JSON, explicit success, explicit rate-limit rejection (`code=11232`) and curl exit 7; uncertain outcomes record
+  `unknown` and block retries, definite failures record retryable `failed` with 300 s backoff/cap.
+- Prep/shutdown races: injected prep early exit before header with pre-existing delivered/unknown/intent/newer-failed
+  records asserts no downgrade/state pollution; intent-barrier and delayed-lock-fd shutdown tests assert reap-wait,
+  lock-fd draining, intent rollback/restore, lock release and subsequent successful retry; missing/`MSG_CTRUNC`
+  lock-fd hooks (truncate/skip) assert no curl, retryable state and clean later attempt.
+- Legacy migration/backfill: old `report.pending` `attempt`/`failed`/`delivered`/malformed/future-date cases; legacy
+  state/receipt/event proof combinations 0/N including prior-date backfill.
+- Per-date/corrupt/durability: unknown-record suppression under clock rollback and next-day sends; future unknown does
+  not block today; multi-date and invalid-name corrupt entries report actual names; `MTRTOOL_TEST_ROOT_FSYNC_ERRNO`
+  root fsync failure aborts without curl; canonical decimal parsing rejects leading-zero fields (`version=01` etc.)
+  while accepting single `0`.
+- Decoupling/shutdown budget: event-log locks held for two days while reports still complete/release `report.lock`;
+  captured failure timestamp preserved across shutdown fallback; slow receipt beyond the 3 s shutdown budget yields
+  bounded exit 1 with durable delivered record and restart backfill/no resend; manual slow failure backoff timestamp
+  uses completion time (real clock).
+- Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
+  uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
+  2–5 seconds; PTY/UI version assertions follow the current version `mtrtool 0.5.4`.
+
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.3` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.4` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -230,7 +253,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.3` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.4` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4

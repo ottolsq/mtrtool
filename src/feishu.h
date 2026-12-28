@@ -157,6 +157,16 @@ feishu_async_state_t feishu_async_state(void);
 /* Localized result detail for the last completed send (never contains secrets). */
 const char *feishu_async_message(void);
 
+/*
+ * 1 when the last failed send is known not to have been accepted by Feishu
+ * (validation/launch failure, connection/TLS setup failure before the
+ * request, explicit non-2xx HTTP rejection, or an explicit numeric non-zero
+ * Feishu business code). 0 when delivery is uncertain (timeout, cancel,
+ * signal, interrupted connection, empty/truncated/malformed/unparseable
+ * response). Always 0 after a successful send.
+ */
+int feishu_last_failure_definite(void);
+
 /* Cancel and reap any in-flight send (SIGKILL + bounded waitpid loop). */
 void feishu_cancel_async(void);
 

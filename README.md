@@ -7,7 +7,7 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 `/proc`, `/sys`, cgroup v2 and filesystem stats, and never kills processes or changes services.
 
 ## Current status
-- **Version 0.5.3:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
+- **Version 0.5.4:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
   merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts.
 - **Validated vs pending:** tests use fake curl, injected clocks and fixtures; systemd service (since 2026-12-23) and daily Feishu reports
   (12-26 rate-limit retry) are verified; 7-day retention, alerts, GPU/TTY and long 7d history remain pending. See [docs/known-issues.md](docs/known-issues.md).
@@ -29,7 +29,7 @@ make test                  # test build + unit/integration/PTY tests (ASan+UBSan
 ```
 
 Notes: `make test` runs from repo root (fixtures `tests/fixtures/`, temp `build/test_tmp/`) and builds `build/mtrtool_test`
-(`-DMTRTOOL_TEST_HOOKS`) plus production `./mtrtool`; `--help`/`--version` (`mtrtool 0.5.3`) need no TTY. Default `storage.dir` needs
+(`-DMTRTOOL_TEST_HOOKS`) plus production `./mtrtool`; `--help`/`--version` (`mtrtool 0.5.4`) need no TTY. Default `storage.dir` needs
 write access (temp `[storage] dir` or `enabled=false`); exit codes: [docs/implementation.md](docs/implementation.md).
 
 TUI keys: `1`–`5` pages (System / Network & GPU / Disks / Disk IO / Services), `←/→` range 1h/24h/7d, `↑/↓` select/scroll, `l` language,
@@ -130,16 +130,16 @@ address-family/W^X/native-arch; no `PrivateDevices`). Steps:
 
 Report-state manual handling: verify Feishu first. If delivered, never delete `report-state/YYYY-MM-DD`; only with daemon stopped and no concurrent send may a
 delivered watermark be persisted. If confirmed not delivered (and no concurrent send), remove that date record to allow retry. Legacy `report.pending`
-(intermediate dev format, superseded before merge) means an unconfirmed send; reconcile manually. See [docs/implementation.md](docs/implementation.md).
+(a5e9326 intermediate format) is migrated automatically into date records; handle per-date as above. See [docs/implementation.md](docs/implementation.md).
 
 ## Known limitations
 - Verified since 2026-12-23: systemd service and daily Feishu delivery (12-26 rate-limit retry); pending: 7-day retention, real alerts, GPU,
-  real TTY, 7d history, clock rollback/midnight and the new 0.5.3 systemd sandbox. GPU history is live-only; no backfill while stopped;
-  known issues/tech debt (4 P1 + 16 P2 + 5 P3, runtime notes, backlog, 0.5.2/0.5.3 fixed items): [docs/known-issues.md](docs/known-issues.md).
+  real TTY, 7d history, clock rollback/midnight and the 0.5.3 systemd sandbox. GPU history is live-only; no backfill while stopped;
+  known issues/tech debt (remaining 4 P2 + runtime notes/backlog; 0.5.2–0.5.4 fixed items): [docs/known-issues.md](docs/known-issues.md).
 
 ## Roadmap and documentation
 - **Next:** event-log enhancements, Docker name mapping, nftables/cloud bandwidth, multi-host, Web UI (separate design). Past: v0.1 skeleton,
-  v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0/0.5.1/0.5.2/0.5.3); see [CHANGELOG.md](CHANGELOG.md).
+  v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0–0.5.4); see [CHANGELOG.md](CHANGELOG.md).
 
 Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (v0.4 design),
 [implementation.md](docs/implementation.md) (storage/daemon/report/export/TUI/env), [testing.md](docs/testing.md) (tests/PTY/env),
