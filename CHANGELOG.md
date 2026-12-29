@@ -4,6 +4,46 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.6 — 2026-12-28
+
+Fifth batch: safe performance optimizations with before/after benchmarks and 2026-12-28 real validation doc updates.
+中文简述：实施磁盘拓扑缓存、cgroup 扫描缓冲复用、TUI 无变化不复制/不重绘、mount/GPU 结果按变化发布、7d 历史增量缓存与
+导出元数据索引；按 2026-12-28 只读核对更新真实告警/12-28 日报失败重试等验证记录，版本 0.5.6。
+
+- Performance (no report/CSV/storage format changes, no structural file split):
+  - Disk topology cache in `collectors.c`: verdict keyed by name+major/minor, sysfs entry dev/ino/mtime/ctime rechecked each
+    sample, full revalidation every 5 s, O(1) slot hint and baseline reset on same-name major/minor change. Local benchmark:
+    256 disks + 1024 invalid lines 5.892 → 1.198 ms/sample (16 disks 0.295 → 0.147 ms, 128 disks 1.830 → 0.610 ms);
+    added `collectors_disk_topology_cache` (recreate/hotplug/major-minor/TTL).
+  - cgroup scan scratch reuse: per-depth path buffers, reusable `io.stat` line buffer with raw-read line parser, reused
+    service index table. Local benchmark: 100/1,000/4,096 services 2.418→1.636, 27.584→18.094, 106.870→72.836 ms/sample
+    with 0 per-sample repo allocations (was 102/1002/4098); added `collectors_services_scratch_reuse`.
+  - TUI no-change fast path: `collectors_ctx_collect_at_changed()` skips the ~358 KiB snapshot copy on idle poll ticks;
+    UI collects directly into `st->snap` (single copy, no local snapshot) and only redraws on updates or second-level
+    clock/state changes. 20 s idle PTY with slow mount helper: CPU 60–70 → 40–50 ms, PTY bytes 2.6–2.9 → 2.2–2.9 KB.
+  - Async publishing: `mount_probe_publish()` skips rebuilding the 16-mount output when nothing is pending (2000 steady
+    calls 0.041→0.010 ms/call); GPU publishes `METRICS_UPDATE_GPU` only when GPU presence/values actually change (first
+    result, timeout clearing and value changes still publish); added `collectors_gpu_publish_change`. Mount candidate
+    dedup/probe reduction evaluated but not implemented (bind/subvolume/remount semantics risk).
+  - 7d history incremental cache: storage host-file info/incremental APIs (`storage_host_file_info_at`,
+    `storage_read_host_from_at`) plus UI cache keyed by root/history/file dev/ino/size/mtime and parsed offset; only
+    appended records and boundary buckets refresh, with safe full fallback for root/inode replacement, tail repair,
+    cross-day, clock rollback, future records and layout changes. Local benchmark (120,961 records, 5 s sliding window):
+    static warm 1h/24h/7d 0.375→0.242, 3.592→0.546, 22.149→0.360 ms/load; with one appended record per load
+    0.407→0.278, 3.647→0.442, 23.648→0.347 ms/load; added `ui_history_cache_refresh` (~303k assertions comparing every
+    step against full `history_aggregate_host`) and single-disk/real-time merge coverage.
+  - Export metadata index: single-load `storage_meta_index_t` reused across export series (first-valid-row-wins and
+    pinned storage rootfd preserved); 2000 services/500 mounts export 196.969→23.814 ms (service) and 95.903→8.796 ms
+    (mount), mount export allocation calls 4.5M→9,105; added `storage_meta_index_behavior`.
+- Documentation from real 2026-12-28 read-only verification: `docs/known-issues.md` sections 2/3 now record the
+  2026-12-27 19:10:43 CPU CRIT alert and 19:10:53 RECOVERED delivery (journalctl), the 12-28 10:00 `code=19006 internal
+  error` report failure with 10:05 retry archived as `reports/report-20261228-1005.txt` (plus 12-26 `code=11232`
+  rate-limit retry), and the still-deployed 0.4.0 binary/old unit (`KillMode=process`, `ProtectSystem=no`,
+  `UMask=0022`). Unverified items remain listed (real GPU/history, real TTY/SSH, 7-day retention due around 12-30,
+  7d long-run history, Ubuntu 26, other FS/containers, clock rollback, new sandboxed unit). README/README.zh-CN and
+  docs/testing/implementation updated; version bumped to 0.5.6; binary 346,528 B (≤350,000 B).
+  Not GPT/codex reviewed.
+
 ## v0.5.5 — 2026-12-28
 
 Fourth review-fix batch: remaining four old P2s, binary size below 350 KB, documentation guard and minimal CI.

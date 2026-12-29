@@ -32,6 +32,8 @@
  */
 
 #define COLLECTORS_MAX_DISK_STATES 256
+#define COLLECTORS_DISK_CACHE_SLOTS 2048
+#define COLLECTORS_DISK_TOPO_TTL_S 5.0
 #define COLLECTORS_INITIAL_SERVICE_STATES 64
 #define COLLECTORS_MAX_CGROUP_DEPTH 32
 #define NVIDIA_QUERY_TIMEOUT_MS 500.0
@@ -51,6 +53,8 @@
 
 typedef struct {
     char name[32];
+    unsigned int major;
+    unsigned int minor;
     int active;
     int has_baseline;
     double last_time;
@@ -66,6 +70,28 @@ typedef struct {
     double last_io_time;
     int64_t last_io_wall_epoch;
 } disk_state_t;
+
+/* Per-device disk topology verdict cache. The key is name+major+minor; the
+ * sysfs block-entry identity (dev/ino) is rechecked on every sample and the
+ * full topology is recomputed at least once per TTL so hotplug, same-name
+ * recreation and in-place sysfs changes are reflected. */
+typedef struct {
+    char name[32];
+    unsigned int major;
+    unsigned int minor;
+    int used;
+    int physical;
+    int name_only; /* verdict follows from the device name alone */
+    int sysfs_present;
+    dev_t sys_dev;
+    ino_t sys_ino;
+    int64_t sys_mtime_sec;
+    int64_t sys_mtime_nsec;
+    int64_t sys_ctime_sec;
+    int64_t sys_ctime_nsec;
+    double verified_time;
+    int slot_hint;
+} disk_topo_cache_entry_t;
 
 typedef struct {
     char iface[CONFIG_INTERFACE_NAME_MAX];
@@ -176,6 +202,7 @@ typedef struct {
     mount_probe_candidate_t candidates[MOUNT_PROBE_MAX_CANDIDATES];
     size_t candidate_count;
     unsigned int generation;
+    int publish_dirty;
 } mount_probe_state_t;
 
 struct collectors_ctx {
@@ -204,6 +231,7 @@ struct collectors_ctx {
 
     /* Disk IO baselines (all physical disks; snapshot detail is capped) */
     disk_state_t disks[COLLECTORS_MAX_DISK_STATES];
+    disk_topo_cache_entry_t disk_cache[COLLECTORS_DISK_CACHE_SLOTS];
 
     /* cgroup v2 service baselines and bounded per-key top-K heaps */
     service_state_t *services;
@@ -216,6 +244,12 @@ struct collectors_ctx {
     size_t service_top_count[3];
     unsigned long long service_generation;
 
+    /* Reusable per-depth cgroup path buffers and io.stat line buffer. */
+    char *scan_path_buf[COLLECTORS_MAX_CGROUP_DEPTH + 2];
+    size_t scan_path_cap[COLLECTORS_MAX_CGROUP_DEPTH + 2];
+    char *io_stat_line;
+    size_t io_stat_line_cap;
+
     /* GPU detection/query */
     int gpu_detected;
     gpu_kind_t gpu_kind;
@@ -223,6 +257,12 @@ struct collectors_ctx {
     nvidia_query_state_t nv;
     int pending_gpu_update;
     double pending_gpu_timestamp;
+    int gpu_published;
+    int gpu_pub_present;
+    double gpu_pub_util;
+    double gpu_pub_mem_used;
+    double gpu_pub_mem_total;
+    double gpu_pub_temp;
 
     /* Mount-path probe slots (helpers run as separate child processes). */
     mount_probe_state_t *mount_probe;
@@ -760,6 +800,22 @@ static int has_prefix(const char *s, const char *prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
+#define FNV_OFFSET_BASIS 14695981039346656037ULL
+#define FNV_PRIME 1099511628211ULL
+
+static uint64_t fnv_byte(uint64_t h, unsigned char b) {
+    h ^= (uint64_t)b;
+    h *= FNV_PRIME;
+    return h;
+}
+
+static uint64_t fnv_str(uint64_t h, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h = fnv_byte(h, *p);
+    }
+    return h;
+}
+
 static int is_virtual_block(const char *name) {
     static const char *const prefixes[] = {
         "loop", "ram", "sr", "zram", "fd", "dm-", "md", "nbd", "rbd",
@@ -828,14 +884,20 @@ static int disk_has_slaves(const collectors_paths_t *paths, const char *name) {
  *     (catches zvol zd*, loop, dm, md, etc. even without slaves links).
  *     If sysfs itself is unavailable, fall back to the name rules above.
  */
-static int disk_is_physical(const collectors_paths_t *paths, const char *name) {
-    if (is_virtual_block(name)) return 0;
-    if (disk_is_partition(paths, name)) return 0;
-    if (disk_has_slaves(paths, name)) return 0;
+static int disk_is_physical_fresh(const collectors_paths_t *paths,
+                                  const char *name, int *out_sysfs_present,
+                                  struct stat *out_est) {
+    if (out_sysfs_present) *out_sysfs_present = 0;
     char entry[COLLECTORS_PATH_MAX * 2];
     path_join(entry, sizeof(entry), paths->sys_block_root, name, NULL, NULL);
     struct stat est;
-    if (lstat(entry, &est) != 0) return 1;
+    int present = lstat(entry, &est) == 0;
+    if (out_sysfs_present) *out_sysfs_present = present ? 1 : 0;
+    if (present && out_est) *out_est = est;
+    if (is_virtual_block(name)) return 0;
+    if (disk_is_partition(paths, name)) return 0;
+    if (disk_has_slaves(paths, name)) return 0;
+    if (!present) return 1;
     char devlink[COLLECTORS_PATH_MAX * 3];
     path_join(devlink, sizeof(devlink), entry, "device", NULL, NULL);
     struct stat dst;
@@ -847,13 +909,119 @@ static int disk_is_physical(const collectors_paths_t *paths, const char *name) {
     return 1;
 }
 
+static uint64_t disk_cache_hash(const char *name, unsigned int major,
+                                unsigned int minor) {
+    uint64_t h = FNV_OFFSET_BASIS;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        h = fnv_byte(h, *p);
+    }
+    h = fnv_byte(h, (unsigned char)(major >> 8));
+    h = fnv_byte(h, (unsigned char)major);
+    h = fnv_byte(h, (unsigned char)(minor >> 8));
+    h = fnv_byte(h, (unsigned char)minor);
+    return h;
+}
+
+static disk_topo_cache_entry_t *disk_cache_find(collectors_ctx_t *ctx,
+                                                const char *name,
+                                                unsigned int major,
+                                                unsigned int minor,
+                                                int *free_slot) {
+    size_t mask = COLLECTORS_DISK_CACHE_SLOTS - 1;
+    size_t pos = (size_t)disk_cache_hash(name, major, minor) & mask;
+    *free_slot = -1;
+    for (size_t n = 0; n < COLLECTORS_DISK_CACHE_SLOTS; n++) {
+        disk_topo_cache_entry_t *e = &ctx->disk_cache[pos];
+        if (!e->used) {
+            *free_slot = (int)pos;
+            return NULL;
+        }
+        if (e->major == major && e->minor == minor &&
+            strcmp(e->name, name) == 0) {
+            return e;
+        }
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
+}
+
+/* Return the cached or freshly computed physical-disk verdict. */
+static int disk_is_physical_cached(collectors_ctx_t *ctx, const char *name,
+                                   unsigned int major, unsigned int minor,
+                                   double now, int *slot_hint) {
+    int free_slot = -1;
+    disk_topo_cache_entry_t *e =
+        disk_cache_find(ctx, name, major, minor, &free_slot);
+    if (e) {
+        *slot_hint = e->slot_hint;
+        if (e->name_only) return e->physical;
+        char entry[COLLECTORS_PATH_MAX * 2];
+        path_join(entry, sizeof(entry), ctx->paths.sys_block_root, name, NULL,
+                  NULL);
+        struct stat est;
+        int present = lstat(entry, &est) == 0;
+        int same_identity =
+            present == e->sysfs_present &&
+            (!present || (est.st_dev == e->sys_dev &&
+                          est.st_ino == e->sys_ino &&
+                          est.st_mtim.tv_sec == e->sys_mtime_sec &&
+                          est.st_mtim.tv_nsec == e->sys_mtime_nsec &&
+                          est.st_ctim.tv_sec == e->sys_ctime_sec &&
+                          est.st_ctim.tv_nsec == e->sys_ctime_nsec));
+        int fresh_time = isfinite(now) && isfinite(e->verified_time) &&
+                         now >= e->verified_time &&
+                         now - e->verified_time < COLLECTORS_DISK_TOPO_TTL_S;
+        if (same_identity && fresh_time) return e->physical;
+    }
+    int physical = 0;
+    int name_only = 0;
+    int sysfs_present = 0;
+    struct stat est;
+    memset(&est, 0, sizeof(est));
+    if (is_virtual_block(name)) {
+        physical = 0;
+        name_only = 1;
+    } else if (looks_like_partition(name)) {
+        physical = 0;
+        name_only = 1;
+    } else {
+        physical = disk_is_physical_fresh(&ctx->paths, name, &sysfs_present,
+                                          &est);
+    }
+    if (!e && free_slot >= 0) {
+        e = &ctx->disk_cache[free_slot];
+        memset(e, 0, sizeof(*e));
+        e->used = 1;
+        copy_str(e->name, sizeof(e->name), name);
+        e->major = major;
+        e->minor = minor;
+        e->slot_hint = -1;
+    }
+    if (e) {
+        e->physical = physical;
+        e->name_only = name_only;
+        e->sysfs_present = sysfs_present;
+        e->sys_dev = est.st_dev;
+        e->sys_ino = est.st_ino;
+        e->sys_mtime_sec = (int64_t)est.st_mtim.tv_sec;
+        e->sys_mtime_nsec = (int64_t)est.st_mtim.tv_nsec;
+        e->sys_ctime_sec = (int64_t)est.st_ctim.tv_sec;
+        e->sys_ctime_nsec = (int64_t)est.st_ctim.tv_nsec;
+        e->verified_time = now;
+        *slot_hint = e->slot_hint;
+    }
+    return physical;
+}
+
 /*
  * Parse one /proc/diskstats line with strict unsigned decimal tokens.
  * vals[0..6] = reads, sectors_read, ms_reading, writes, sectors_written,
  * ms_writing, ms_io (fields 4, 6, 7, 8, 10, 11, 13).
  */
 static int parse_diskstats_line(const char *line, char *name, size_t name_sz,
-                                unsigned long long vals[7]) {
+                                unsigned long long vals[7],
+                                unsigned int *out_major,
+                                unsigned int *out_minor) {
     const char *p = line;
     const char *end = NULL;
     unsigned long long major = 0, minor = 0;
@@ -895,6 +1063,8 @@ static int parse_diskstats_line(const char *line, char *name, size_t name_sz,
         p = end;
     }
     if (count < 10) return -1;
+    if (out_major) *out_major = (unsigned int)major;
+    if (out_minor) *out_minor = (unsigned int)minor;
     vals[0] = t[0];
     vals[1] = t[2];
     vals[2] = t[3];
@@ -937,18 +1107,34 @@ static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap,
         }
         char name[32];
         unsigned long long vals[7];
-        if (parse_diskstats_line(line, name, sizeof(name), vals) != 0) continue;
-        if (!disk_is_physical(&ctx->paths, name)) continue;
+        unsigned int major = 0, minor = 0;
+        if (parse_diskstats_line(line, name, sizeof(name), vals, &major,
+                                 &minor) != 0) {
+            continue;
+        }
+        int slot_hint = -1;
+        if (!disk_is_physical_cached(ctx, name, major, minor, sample_time,
+                                     &slot_hint)) {
+            continue;
+        }
 
         unsigned long long r = vals[0], sr = vals[1], msr = vals[2];
         unsigned long long w = vals[3], sw = vals[4], msw = vals[5];
         unsigned long long msio = vals[6];
 
         int slot = -1;
-        for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
-            if (ctx->disks[i].active && strcmp(ctx->disks[i].name, name) == 0) {
-                slot = i;
-                break;
+        if (slot_hint >= 0 && slot_hint < COLLECTORS_MAX_DISK_STATES &&
+            ctx->disks[slot_hint].active &&
+            strcmp(ctx->disks[slot_hint].name, name) == 0) {
+            slot = slot_hint;
+        }
+        if (slot < 0) {
+            for (int i = 0; i < COLLECTORS_MAX_DISK_STATES; i++) {
+                if (ctx->disks[i].active &&
+                    strcmp(ctx->disks[i].name, name) == 0) {
+                    slot = i;
+                    break;
+                }
             }
         }
         if (slot < 0) {
@@ -961,10 +1147,19 @@ static void sample_disk_io(collectors_ctx_t *ctx, metrics_snapshot_t *snap,
         }
         if (slot < 0) continue;
         disk_state_t *st = &ctx->disks[slot];
-        if (!st->active || strcmp(st->name, name) != 0) {
+        if (!st->active || strcmp(st->name, name) != 0 ||
+            st->major != major || st->minor != minor) {
             memset(st, 0, sizeof(*st));
             st->active = 1;
             copy_str(st->name, sizeof(st->name), name);
+            st->major = major;
+            st->minor = minor;
+        }
+        {
+            int free_slot = -1;
+            disk_topo_cache_entry_t *ce =
+                disk_cache_find(ctx, name, major, minor, &free_slot);
+            if (ce) ce->slot_hint = slot;
         }
         seen[slot] = 1;
 
@@ -1358,6 +1553,7 @@ static void mount_probe_state_free(mount_probe_state_t *mp) {
 static void mount_probe_state_reset(collectors_ctx_t *ctx,
                                     mount_probe_state_t *mp) {
     if (!mp) return;
+    mp->publish_dirty = 1;
     double real_now = collectors_monotonic_now();
     for (int i = 0; i < MOUNT_PROBE_MAX_SLOTS; i++) {
         mount_probe_slot_t *slot = &mp->slots[i];
@@ -1385,6 +1581,7 @@ static void mount_probe_state_reset(collectors_ctx_t *ctx,
 
 static void mount_probe_state_cancel_active(mount_probe_state_t *mp) {
     if (!mp) return;
+    mp->publish_dirty = 1;
     for (int i = 0; i < MOUNT_PROBE_MAX_SLOTS; i++) {
         mount_probe_slot_t *slot = &mp->slots[i];
         if (!slot->present || slot->pid <= 0) continue;
@@ -1671,14 +1868,15 @@ static int mount_entry_same(const metrics_disk_usage_t *a,
 static int mount_probe_publish(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
     mount_probe_state_t *mp = ctx ? ctx->mount_probe : NULL;
     if (!mp) return 0;
-    metrics_disk_usage_t out[METRICS_MAX_MOUNTS];
-    size_t out_n = 0;
     int dirty_any = 0;
-    unsigned long long seen_devs[METRICS_MAX_MOUNTS];
-    size_t seen_dev_count = 0;
     for (int i = 0; i < MOUNT_PROBE_MAX_SLOTS; i++) {
         if (mp->slots[i].publish_pending) dirty_any = 1;
     }
+    if (!dirty_any && !mp->publish_dirty) return 0;
+    metrics_disk_usage_t out[METRICS_MAX_MOUNTS];
+    size_t out_n = 0;
+    unsigned long long seen_devs[METRICS_MAX_MOUNTS];
+    size_t seen_dev_count = 0;
     for (size_t i = 0; i < mp->candidate_count && out_n < METRICS_MAX_MOUNTS;
          i++) {
         const char *key = mp->candidates[i].mount_key;
@@ -1729,13 +1927,14 @@ static int mount_probe_publish(collectors_ctx_t *ctx, metrics_snapshot_t *snap) 
         memcpy(snap->disk_usages, out, out_n * sizeof(out[0]));
     }
     snap->disk_usage_count = out_n;
-    if (differs || dirty_any) {
+    int changed = (differs || dirty_any);
+    if (changed) {
         for (int i = 0; i < MOUNT_PROBE_MAX_SLOTS; i++) {
             mp->slots[i].publish_pending = 0;
         }
-        return 1;
     }
-    return 0;
+    mp->publish_dirty = 0;
+    return changed;
 }
 
 int mount_probe_poll(collectors_ctx_t *ctx, metrics_snapshot_t *snap, double now) {
@@ -1747,6 +1946,7 @@ int mount_probe_poll(collectors_ctx_t *ctx, metrics_snapshot_t *snap, double now
 int mount_probe_due(collectors_ctx_t *ctx, metrics_snapshot_t *snap, double now) {
     mount_probe_state_t *mp = ctx ? ctx->mount_probe : NULL;
     if (!mp) return 0;
+    mp->publish_dirty = 1;
     mount_probe_poll_slots(ctx, now);
     size_t n = mount_probe_parse_candidates(ctx->paths.proc_mounts, mp);
     mp->candidate_count = n;
@@ -2048,48 +2248,99 @@ static int parse_io_stat_line(const char *line, int *have_r, double *sum_r,
  * unavailable and resets the baseline); a readable empty file is valid zero
  * traffic.
  */
-static int read_io_stat_at(int dirfd, int *have_r, double *sum_r,
-                           int *have_w, double *sum_w) {
+static int io_stat_line_reserve(collectors_ctx_t *ctx, size_t need) {
+    if (!ctx) return -1;
+    if (ctx->io_stat_line && ctx->io_stat_line_cap >= need) return 0;
+    size_t cap = ctx->io_stat_line_cap ? ctx->io_stat_line_cap : 256;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) return -1;
+        cap *= 2;
+    }
+    char *nbuf = (char *)realloc(ctx->io_stat_line, cap);
+    if (!nbuf) return -1;
+    ctx->io_stat_line = nbuf;
+    ctx->io_stat_line_cap = cap;
+    return 0;
+}
+
+/* Parse one accumulated physical line (newline already stripped). Returns 0
+ * ok, 1 blank, -2 malformed. */
+static int io_stat_process_line(collectors_ctx_t *ctx, size_t *line_len,
+                                int *have_r, double *sum_r, int *have_w,
+                                double *sum_w, int *non_empty) {
+    while (*line_len > 0 && ctx->io_stat_line[*line_len - 1] == '\r') {
+        (*line_len)--;
+    }
+    ctx->io_stat_line[*line_len] = '\0';
+    int rc = parse_io_stat_line(ctx->io_stat_line, have_r, sum_r, have_w,
+                                sum_w);
+    if (rc < 0) return -2;
+    if (rc == 0) *non_empty = 1;
+    return 0;
+}
+
+static int read_io_stat_at(collectors_ctx_t *ctx, int dirfd, int *have_r,
+                           double *sum_r, int *have_w, double *sum_w) {
     *have_r = 0;
     *have_w = 0;
     *sum_r = 0.0;
     *sum_w = 0.0;
     int fd = openat(dirfd, "io.stat", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    FILE *fp = fdopen(fd, "r");
-    if (!fp) {
-        close(fd);
-        return -1;
-    }
     int non_empty = 0;
     int status = 0;
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    /* getline reads a physical line whole; reject overlong lines as a whole
-       (never parse a truncated prefix) and reset to unavailable. */
-    while ((n = getline(&line, &cap, fp)) >= 0) {
-        if ((size_t)n > COLLECTORS_IO_STAT_LINE_MAX) {
-            status = -2;
+    size_t line_len = 0;
+    char chunk[4096];
+    /* Stream the whole file line by line using a reusable line buffer; reject
+       overlong lines and embedded NUL as a whole (never parse a prefix). */
+    for (;;) {
+        ssize_t r = read(fd, chunk, sizeof(chunk));
+        if (r > 0) {
+            for (ssize_t i = 0; i < r; i++) {
+                char c = chunk[i];
+                if (c == '\n') {
+                    if (line_len >= COLLECTORS_IO_STAT_LINE_MAX) {
+                        status = -2;
+                        break;
+                    }
+                    if (io_stat_process_line(ctx, &line_len, have_r, sum_r,
+                                             have_w, sum_w,
+                                             &non_empty) != 0) {
+                        status = -2;
+                        break;
+                    }
+                    line_len = 0;
+                    continue;
+                }
+                if (c == '\0' ||
+                    line_len + 1 > COLLECTORS_IO_STAT_LINE_MAX) {
+                    status = -2;
+                    break;
+                }
+                if (io_stat_line_reserve(ctx, line_len + 2) != 0) {
+                    status = -1;
+                    break;
+                }
+                ctx->io_stat_line[line_len++] = c;
+            }
+            if (status != 0) break;
+            continue;
+        }
+        if (r == 0) {
+            if (line_len > 0) {
+                if (io_stat_process_line(ctx, &line_len, have_r, sum_r,
+                                         have_w, sum_w,
+                                         &non_empty) != 0) {
+                    status = -2;
+                }
+            }
             break;
         }
-        if ((size_t)n != strlen(line)) {
-            status = -2; /* embedded NUL / corrupt */
-            break;
-        }
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
-            line[--n] = '\0';
-        }
-        int rc = parse_io_stat_line(line, have_r, sum_r, have_w, sum_w);
-        if (rc < 0) {
-            status = -2;
-            break;
-        }
-        if (rc == 0) non_empty = 1;
+        if (errno == EINTR) continue;
+        status = -1;
+        break;
     }
-    if (ferror(fp)) status = -1;
-    free(line);
-    fclose(fp);
+    close(fd);
     if (status != 0) {
         *have_r = 0;
         *have_w = 0;
@@ -2138,22 +2389,6 @@ static double delta_rate_metric(int *has_last, double *last_time, double *last_v
     *last_val = value;
     *has_last = 1;
     return rate;
-}
-
-#define FNV_OFFSET_BASIS 14695981039346656037ULL
-#define FNV_PRIME 1099511628211ULL
-
-static uint64_t fnv_byte(uint64_t h, unsigned char b) {
-    h ^= (uint64_t)b;
-    h *= FNV_PRIME;
-    return h;
-}
-
-static uint64_t fnv_str(uint64_t h, const char *s) {
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        h = fnv_byte(h, *p);
-    }
-    return h;
 }
 
 static void reset_service_baselines(service_state_t *ss) {
@@ -2208,6 +2443,28 @@ static int alloc_service_state_slot(collectors_ctx_t *ctx) {
     return slot;
 }
 
+static char *scan_path_reserve(collectors_ctx_t *ctx, int depth,
+                               size_t need) {
+    if (!ctx || depth < 0 ||
+        depth >= (int)(sizeof(ctx->scan_path_buf) /
+                       sizeof(ctx->scan_path_buf[0]))) {
+        return NULL;
+    }
+    if (ctx->scan_path_buf[depth] && ctx->scan_path_cap[depth] >= need) {
+        return ctx->scan_path_buf[depth];
+    }
+    size_t cap = ctx->scan_path_cap[depth] ? ctx->scan_path_cap[depth] : 256;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) return NULL;
+        cap *= 2;
+    }
+    char *nbuf = (char *)realloc(ctx->scan_path_buf[depth], cap);
+    if (!nbuf) return NULL;
+    ctx->scan_path_buf[depth] = nbuf;
+    ctx->scan_path_cap[depth] = cap;
+    return nbuf;
+}
+
 static size_t service_index_mix(uint64_t h) {
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
@@ -2221,9 +2478,15 @@ static int service_index_rebuild(collectors_ctx_t *ctx) {
     size_t need = ctx->service_count ? ctx->service_count * 2 + 1 : 64;
     size_t cap = 64;
     while (cap < need && cap <= SIZE_MAX / 2) cap *= 2;
-    service_index_entry_t *tab =
-        (service_index_entry_t *)malloc(cap * sizeof(*tab));
-    if (!tab) return -1;
+    service_index_entry_t *tab = NULL;
+    int reused = 0;
+    if (ctx->service_index && ctx->service_index_cap == cap) {
+        tab = ctx->service_index;
+        reused = 1;
+    } else {
+        tab = (service_index_entry_t *)malloc(cap * sizeof(*tab));
+        if (!tab) return -1;
+    }
     for (size_t i = 0; i < cap; i++) {
         tab[i].path_hash = 0;
         tab[i].slot = -1;
@@ -2237,9 +2500,11 @@ static int service_index_rebuild(collectors_ctx_t *ctx) {
         tab[pos].path_hash = h;
         tab[pos].slot = (int)i;
     }
-    free(ctx->service_index);
-    ctx->service_index = tab;
-    ctx->service_index_cap = cap;
+    if (!reused) {
+        free(ctx->service_index);
+        ctx->service_index = tab;
+        ctx->service_index_cap = cap;
+    }
     return 0;
 }
 
@@ -2428,6 +2693,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
     }
     int dfd = dirfd(dir);
     struct dirent *ent;
+    size_t parent_len = parent_path ? strlen(parent_path) : 0;
     while ((ent = readdir(dir)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
@@ -2444,10 +2710,9 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
         uint64_t h = base_hash;
         if (depth > 0) h = fnv_byte(h, (unsigned char)'/');
         h = fnv_str(h, ent->d_name);
-        size_t parent_len = parent_path ? strlen(parent_path) : 0;
         size_t name_len = strlen(ent->d_name);
         size_t child_len = parent_len + (depth > 0 ? 1 : 0) + name_len;
-        char *child_path = malloc(child_len + 1);
+        char *child_path = scan_path_reserve(ctx, depth, child_len + 1);
         if (!child_path) {
             close(cfd);
             continue;
@@ -2532,7 +2797,7 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
 
                     int have_r = 0, have_w = 0;
                     double sum_r = 0.0, sum_w = 0.0;
-                    if (read_io_stat_at(cfd, &have_r, &sum_r, &have_w,
+                    if (read_io_stat_at(ctx, cfd, &have_r, &sum_r, &have_w,
                                         &sum_w) != 0) {
                         have_r = 0;
                         have_w = 0;
@@ -2574,7 +2839,6 @@ static void scan_cgroup_dir(collectors_ctx_t *ctx, int parent_dirfd, int depth,
             }
         }
         scan_cgroup_dir(ctx, cfd, depth + 1, h, child_path, now, wall_epoch);
-        free(child_path);
     }
     closedir(dir);
 }
@@ -2598,6 +2862,16 @@ static void free_service_tables(collectors_ctx_t *ctx) {
         ctx->service_top[m] = NULL;
         ctx->service_top_count[m] = 0;
     }
+    for (size_t i = 0;
+         i < sizeof(ctx->scan_path_buf) / sizeof(ctx->scan_path_buf[0]);
+         i++) {
+        free(ctx->scan_path_buf[i]);
+        ctx->scan_path_buf[i] = NULL;
+        ctx->scan_path_cap[i] = 0;
+    }
+    free(ctx->io_stat_line);
+    ctx->io_stat_line = NULL;
+    ctx->io_stat_line_cap = 0;
 }
 
 static void sample_services(collectors_ctx_t *ctx, double now,
@@ -3036,14 +3310,21 @@ static void sample_loadavg(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
     fclose(fp);
 }
 
+static int gpu_snapshot_changed(const collectors_ctx_t *ctx,
+                                const metrics_snapshot_t *snap);
+static void gpu_mark_published(collectors_ctx_t *ctx,
+                               const metrics_snapshot_t *snap);
+
 int collectors_ctx_poll_async(collectors_ctx_t *ctx) {
     if (!ctx) return 0;
     double now = collectors_monotonic_now();
     mount_probe_poll_slots(ctx, now);
     int updated = poll_nvidia_query(ctx, now, &ctx->last_snapshot);
-    if (updated) {
+    if (updated && gpu_snapshot_changed(ctx, &ctx->last_snapshot)) {
         ctx->pending_gpu_update = 1;
         ctx->pending_gpu_timestamp = now;
+    } else if (updated) {
+        updated = 0;
     }
     return updated;
 }
@@ -3090,6 +3371,8 @@ void collectors_ctx_set_paths(collectors_ctx_t *ctx, const collectors_paths_t *p
     nvidia_shutdown_query(ctx);
     ctx->pending_gpu_update = 0;
     ctx->pending_gpu_timestamp = 0.0;
+    ctx->gpu_published = 0;
+    memset(ctx->disk_cache, 0, sizeof(ctx->disk_cache));
     ctx->paths = *paths;
     ctx->gpu_detected = 0;
     ctx->gpu_kind = GPU_KIND_NONE;
@@ -3202,10 +3485,38 @@ void collectors_ctx_request_disk_usage_refresh(collectors_ctx_t *ctx) {
     ctx->has_disk_usage_time = 0;
 }
 
-int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
-                              metrics_snapshot_t *out,
-                              char *errbuf, size_t errbuf_sz) {
+static int gpu_double_same(double a, double b) {
+    return (isnan(a) && isnan(b)) || a == b;
+}
+
+static int gpu_snapshot_changed(const collectors_ctx_t *ctx,
+                                const metrics_snapshot_t *snap) {
+    if (!ctx->gpu_published) return 1;
+    if (ctx->gpu_pub_present != snap->gpu_present) return 1;
+    return !(gpu_double_same(ctx->gpu_pub_util, snap->gpu_util_pct) &&
+             gpu_double_same(ctx->gpu_pub_mem_used,
+                             snap->gpu_mem_used_mb) &&
+             gpu_double_same(ctx->gpu_pub_mem_total,
+                             snap->gpu_mem_total_mb) &&
+             gpu_double_same(ctx->gpu_pub_temp, snap->gpu_temp_c));
+}
+
+static void gpu_mark_published(collectors_ctx_t *ctx,
+                               const metrics_snapshot_t *snap) {
+    ctx->gpu_published = 1;
+    ctx->gpu_pub_present = snap->gpu_present;
+    ctx->gpu_pub_util = snap->gpu_util_pct;
+    ctx->gpu_pub_mem_used = snap->gpu_mem_used_mb;
+    ctx->gpu_pub_mem_total = snap->gpu_mem_total_mb;
+    ctx->gpu_pub_temp = snap->gpu_temp_c;
+}
+
+static int collect_at_impl(collectors_ctx_t *ctx, double now,
+                           metrics_snapshot_t *out, int *changed_out,
+                           int copy_if_changed, char *errbuf,
+                           size_t errbuf_sz) {
     clear_err(errbuf, errbuf_sz);
+    if (changed_out) *changed_out = 0;
     if (!ctx || !out || !isfinite(now)) return MTRTOOL_ERR_INVALID_ARG;
     metrics_snapshot_t *snap = &ctx->last_snapshot;
     snap->updated = 0;
@@ -3219,8 +3530,11 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
     }
     if (gpu_polled) {
         ctx->pending_gpu_update = 0;
-        snap->gpu_timestamp = gpu_ts;
-        snap->updated |= METRICS_UPDATE_GPU;
+        if (gpu_snapshot_changed(ctx, snap)) {
+            snap->gpu_timestamp = gpu_ts;
+            snap->updated |= METRICS_UPDATE_GPU;
+            gpu_mark_published(ctx, snap);
+        }
     }
 
     if (is_due(ctx->has_fast_time, ctx->fast_time, now, ctx->cfg.interval_seconds)) {
@@ -3257,16 +3571,31 @@ int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
     if (is_due(ctx->has_gpu_time, ctx->gpu_time, now, 2)) {
         int gpu_changed = sample_gpu(ctx, snap);
         if (poll_nvidia_query(ctx, now, snap)) gpu_changed = 1;
-        if (gpu_changed) {
+        if (gpu_changed && gpu_snapshot_changed(ctx, snap)) {
             snap->gpu_timestamp = now;
             snap->updated |= METRICS_UPDATE_GPU;
+            gpu_mark_published(ctx, snap);
         }
         ctx->gpu_time = now;
         ctx->has_gpu_time = 1;
     }
     snap->timestamp = now;
-    *out = *snap;
+    int changed = snap->updated != 0;
+    if (!copy_if_changed || changed) *out = *snap;
+    if (changed_out) *changed_out = changed;
     return MTRTOOL_OK;
+}
+
+int collectors_ctx_collect_at(collectors_ctx_t *ctx, double now,
+                              metrics_snapshot_t *out,
+                              char *errbuf, size_t errbuf_sz) {
+    return collect_at_impl(ctx, now, out, NULL, 0, errbuf, errbuf_sz);
+}
+
+int collectors_ctx_collect_at_changed(collectors_ctx_t *ctx, double now,
+                                      metrics_snapshot_t *out, int *changed,
+                                      char *errbuf, size_t errbuf_sz) {
+    return collect_at_impl(ctx, now, out, changed, 1, errbuf, errbuf_sz);
 }
 
 int collectors_ctx_collect(collectors_ctx_t *ctx, metrics_snapshot_t *out,

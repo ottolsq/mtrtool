@@ -20,7 +20,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   (`-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fPIE -pie -Wl,-z,relro,-z,now,-z,noexecstack`),
   `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36; `NO_DT_RELR=1` opt-out) and production stripping
   (`-Wl,-s`), and links only `-lncursesw -lcrypto -lm`. It should build with zero warnings and no new runtime
-  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B).
+  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; see the v0.5.6 batch below
+  for local performance benchmarks).
 - `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
   lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
   runs as a dependency of `make test` and returns non-zero on failure. `.github/workflows/ci.yml` runs the same
@@ -233,7 +234,7 @@ notes/PR history for every individual case):
   uses completion time (real clock).
 - Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
   uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
-  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.5`).
+  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.6`).
 
 ### Fourth review-fix batch (v0.5.5): remaining P2s, size and docs guard
 
@@ -262,10 +263,35 @@ notes/PR history for every individual case):
   record is read as unconfirmed (`pending_unconfirmed=1`, `state_corrupt=0`, no curl). Report children also attach
   `/dev/null` to fds 0/1/2 after closing inherited stdio so storage descriptors are never recycled as fd 0.
 
+### Fifth performance batch (v0.5.6): caches, incremental history and async publishing
+
+- Disk topology cache (`collectors_disk_topology_cache`): verifies steady name+major/minor cache reuse, baseline reset
+  when major/minor changes, immediate partition rejection after same-name sysfs recreation, in-place `slaves` addition
+  detected at the 5 s revalidation TTL, and hotplug remove/re-add baseline reset.
+- cgroup scratch reuse (`collectors_services_scratch_reuse`): 180 services with per-service delta, shrink to 5 verifies
+  stale slots/paths/top-K entries are removed and iterator matches, then regrow to 186 nested services including a path
+  >2047 bytes and verify the full path API.
+- UI history incremental cache (`ui_history_cache_refresh`): after every load, compares host buckets/stats/records
+  against a fresh `history_aggregate_host()` run; covers identical-window pointer reuse, window slide with first-bucket
+  trim and appended record, trailing partial bytes (tail repair) and completed append, date-file inode replacement, storage
+  root directory replacement, clock rollback, already-stored future record discovered on end extension, single-disk
+  history load/clearing, and cross-day date-list change (~303k checks).
+- Export metadata index (`storage_meta_index_behavior`): malformed/duplicate TSV rows keep first-valid-row-wins,
+  service/mount index lookups match old lookup semantics, wrong-kind/invalid-hash rejection, and empty-meta index returns
+  found=0 without error.
+- Async publishing (`collectors_gpu_publish_change`): first GPU result publishes; a second identical result does not set
+  `METRICS_UPDATE_GPU`/timestamp; a changed value publishes again at the next GPU deadline.
+- Local benchmarks (temporary harness, fixtures/fake helper/injected clocks; not committed): 256 disks+1024 invalid lines
+  5.892→1.198 ms/sample; 100/1,000/4,096 services 2.418/27.584/106.870→1.636/18.094/72.836 ms/sample with per-sample
+  allocations 102/1002/4098→0; mount steady publish 0.041→0.010 ms/call; 7d 120,961-record UI host load 22.15→0.36 ms
+  warm static (0.35 ms with one appended record/load); 2000-service export 196.97→23.81 ms and 500-mount export
+  95.90→8.80 ms; idle 20 s slow-helper PTY CPU 60–70→40–50 ms. These are local sandbox numbers, not maintainer host
+  measurements (host still runs 0.4.0).
+
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.5` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.6` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -289,7 +315,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.5` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.6` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -318,19 +344,23 @@ notes/PR history for every individual case):
   pause freeze, `r`, help scrolling/language and no-repaint boundaries, `q`/SIGINT/SIGTERM restore, and `TERM=dumb`/missing
   terminfo/non-TTY errors.
 - **Real terminal checks still useful:** a real interactive terminal (not PTY emulator) for visual polish, installing and
-  stopping the new 0.5.3 hardened systemd unit, real 7d data volume, real GPU hardware, real WARN/CRIT alert delivery and
-  PR #11 Feishu endpoint changes (host daily report delivery verified per [`known-issues.md`](known-issues.md) §3.1).
+  stopping the new 0.5.3+ hardened systemd unit, real 7d data volume and real GPU hardware; host daily report delivery
+  (including 12-26/12-28 retries) and 12-27 real CPU CRIT/recovery alert delivery are verified per
+  [`known-issues.md`](known-issues.md) §3.1.
 
 ## 5. Not verified / follow-up
 
 - Real systemd service operation (`enable/start/stop`, journal) was verified on the maintainer host since 2026-12-23 per
   [`known-issues.md`](known-issues.md) §3.1; the new 0.5.3 sandbox/hardening unit (`KillMode=mixed`, `ProtectSystem=strict`,
   `ProtectHome`, `PrivateTmp`, `ProtectControlGroups`, `MemoryDenyWriteExecute`, etc.) is only offline
-  `systemd-analyze verify`-checked here and needs maintainer reinstall/validation.
-- Daily Feishu report delivery was verified on the maintainer host since 2026-12-23 (including the 12-26 rate-limit retry);
-  PR #11 Feishu signature/HTTPS-only/curl/env/redaction changes and real WARN/CRIT alert delivery still need real-endpoint
-  validation (tests use `https://example.invalid/...` and fake curl; no real request is made).
-- A real 7-day raw retention run is still pending (retention has not reached its first elapsed boundary on the host).
+  `systemd-analyze verify`-checked here; the host still runs the 0.4.0 old unit (`KillMode=process`, `ProtectSystem=no`,
+  `UMask=0022`) and needs maintainer reinstall/validation.
+- Daily Feishu report delivery was verified on the maintainer host since 2026-12-23 (12-26 rate-limit retry; 12-28
+  `code=19006 internal error` failure and 10:05 retry success archived `report-20261228-1005.txt`); real WARN/CRIT alert
+  delivery was verified on 2026-12-27 (CPU CRIT 19:10:43 and RECOVERED 19:10:53); PTY/fixture tests still use
+  `https://example.invalid/...` and fake curl.
+- A real 7-day raw retention run is still pending (first boundary around 2026-12-30); real long 7d data volume on the
+  deployment host has not been re-measured (host still on 0.4.0).
 - Real GPU hardware charts (tests exercise the absent-GPU notice and unit-level GPU collectors; GPU history is not persisted
   by the v0.4a record format, so GPU charts are live-only).
 - Real long-running 7d history volume in a physical terminal (history tests use seeded storage fixtures; PTY performance uses
@@ -347,3 +377,7 @@ notes/PR history for every individual case):
   fd 0 regression, DT_RELR/hardening ELF inspection, PTY/CLI smoke and sanitizer `make test`) and on GitHub Actions
   ubuntu-24.04 (CI run `52213302720` exposed the report child fd 0 bug; the fixed branch re-run passed
   `build-test`); glibc 2.36 runtime compatibility for DT_RELR was not verified on an older host.
+- 0.5.6 performance changes are verified locally (new regression tests, sanitizer `make test`, `make check-docs`,
+  local temporary-harness benchmarks listed in the v0.5.6 section); remote GitHub Actions `build-test` result is
+  recorded in the PR. Real host 7d history latency, disk hotplug/recreate and long-run cache stability remain
+  maintainer-host follow-ups.

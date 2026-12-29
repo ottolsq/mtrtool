@@ -23,7 +23,7 @@
 #include "util.h"
 
 /*
- * ncursesw TUI (v0.4b / version 0.5.5).
+ * ncursesw TUI (v0.4b / version 0.5.6).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)
@@ -2118,16 +2118,14 @@ int ui_run(const config_t *cfg) {
             st->display_now = now;
             st->display_wall_now = wall_now;
             if (!st->have_samples || now >= next_sample - 1e-6) {
-                metrics_snapshot_t snap;
-                if (collectors_ctx_collect_at(st->collectors, now, &snap,
-                                              errbuf, sizeof(errbuf)) ==
-                    MTRTOOL_OK) {
-                    int changed = (snap.updated != 0) || !st->have_samples;
-                    st->snap = snap;
-                    if (changed) {
+                int changed = 0;
+                if (collectors_ctx_collect_at_changed(
+                        st->collectors, now, &st->snap, &changed, errbuf,
+                        sizeof(errbuf)) == MTRTOOL_OK) {
+                    if (changed || !st->have_samples) {
                         st->have_samples = 1;
-                        if (snap.updated != 0) {
-                            metrics_store_push(&st->store, &snap);
+                        if (changed) {
+                            metrics_store_push(&st->store, &st->snap);
                         }
                         dirty = 1;
                     }
@@ -2136,7 +2134,6 @@ int ui_run(const config_t *cfg) {
                 if (!isfinite(next_sample) || next_sample <= now) {
                     next_sample = now + 0.05;
                 }
-                dirty = 1;
             }
             if (st->show_splash && now - st->splash_start >= SPLASH_SECONDS) {
                 st->show_splash = 0;
