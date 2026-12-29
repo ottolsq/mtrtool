@@ -20,8 +20,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   (`-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fPIE -pie -Wl,-z,relro,-z,now,-z,noexecstack`),
   `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36; `NO_DT_RELR=1` opt-out) and production stripping
   (`-Wl,-s`), and links only `-lncursesw -lcrypto -lm`. It should build with zero warnings and no new runtime
-  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; see the v0.5.6 batch below
-  for local performance benchmarks).
+  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7 keeps 346,528 B; see
+  the v0.5.6 batch below for local performance benchmarks).
 - `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
   lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
   runs as a dependency of `make test` and returns non-zero on failure. `.github/workflows/ci.yml` runs the same
@@ -234,7 +234,7 @@ notes/PR history for every individual case):
   uses completion time (real clock).
 - Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
   uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
-  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.6`).
+  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.7`).
 
 ### Fourth review-fix batch (v0.5.5): remaining P2s, size and docs guard
 
@@ -288,10 +288,21 @@ notes/PR history for every individual case):
   95.90→8.80 ms; idle 20 s slow-helper PTY CPU 60–70→40–50 ms. These are local sandbox numbers, not maintainer host
   measurements (host still runs 0.4.0).
 
+### Module structure refactor batch (v0.5.7)
+
+- `report.c`, `storage.c`, `collectors.c`, `daemon.c` and `ui.c` were split by responsibility into the new module files
+  listed in [`implementation.md`](implementation.md) §1 (`report_generate/state/async`, `storage_codec/history/meta/events`,
+  `collectors_cgroup/disk`, `daemon_history`, `ui_draw` plus private `*_internal.h` headers). No test cases were removed
+  or relaxed; only the current-version assertions were bumped to `mtrtool 0.5.7`. Makefile `src/*.c` wildcard, `LIB_SRCS`,
+  `TEST_OBJS` and `.d` rules include the new translation units automatically.
+- Verification: `make clean && make` zero warnings and binary 346,528 B (<350,000 B unchanged from 0.5.6);
+  `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test` passes all 117 tests with 0 failures and no
+  sanitizer reports; `make check-docs` passes; `git diff --check` and clean tree; `docs/architecture*.md` unchanged.
+
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.6` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.7` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -315,7 +326,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.6` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.7` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4

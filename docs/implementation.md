@@ -3,7 +3,8 @@
 This document records implementation details that used to live in the READMEs, as merged in v0.4a
 (`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign),
 TUI polish and review fixes (0.5.3), daily report state-machine hardening (0.5.4), the remaining P2/size/docs/CI
-batch (0.5.5), and the performance optimization + real-validation documentation batch (0.5.6).
+batch (0.5.5), the performance optimization + real-validation documentation batch (0.5.6), and the module structure
+refactor batch (0.5.7).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -24,13 +25,30 @@ Source modules (`src/`):
 - `ui_data.c/.h` — history loading through `history.c` (host + one selected disk), incremental host-window cache with
   full-reload fallback, and history+live series merging with explicit NaN gaps, state/notice classification.
 - `metrics.h/.c` — snapshot structures, per-collector update masks, ring buffers/windows, history sizing.
-- `collectors.c/.h` — direct `/proc`, `/sys`, `statvfs`, cgroup v2 collectors, async GPU and mount helper children.
+- `collectors.c/.h`, `collectors_cgroup.c`, `collectors_disk.c`, `collectors_internal.h` — direct `/proc`, `/sys`,
+  `statvfs`, cgroup v2 collectors, async GPU and mount helper children: `collectors.c` holds context lifecycle,
+  scheduling/publication and CPU/memory/network/GPU/loadavg sampling; `collectors_cgroup.c` holds cgroup v2 service
+  scan/metrics/top-K snapshot and service/disk iterators; `collectors_disk.c` holds diskstats/topology cache, disk
+  usage and async mount probe helpers; `collectors_internal.h` keeps shared context/state types private.
 - `alerts.c/.h` — pure alert state machine plus the `watch`/daemon alert loop.
 - `feishu.c/.h` — payload construction, HMAC signing, webhook validation, `curl` execution and redaction.
-- `storage.c/.h`, `history.c/.h` — history files, meta, events, state, locks, retention, range reads, aggregation.
-- `daemon.c/.h` — v0.4a daemon (`daemon`/`watch`), event loop, history tick, report scheduling.
-- `report.c` — daily report generation, per-date state machine, archive/receipt/reconciliation, manual `report` CLI.
-- `ui.c/.h` — ncursesw five-page TUI (v0.4b).
+- `storage.c/.h`, `storage_codec.c`, `storage_history.c`, `storage_meta.c`, `storage_events.c`,
+  `storage_internal.h`, `history.c/.h` — fixed-size history storage: `storage.c` holds root identity/locks/cleanup,
+  atomic writes and public entry points; `storage_codec.c` holds binary header/record codecs, hashing and date paths;
+  `storage_history.c` holds history append/read/listing APIs; `storage_meta.c` holds mounts/services TSV upsert,
+  lookup and export metadata index; `storage_events.c` holds event JSONL and state file persistence;
+  `storage_internal.h` keeps shared storage helpers/types private; `history.c/.h` holds range aggregation and export.
+- `daemon.c/.h`, `daemon_history.c`, `daemon_internal.h` — v0.4a daemon (`daemon`/`watch`): `daemon.c` holds the
+  main loop, lock/scheduling, alert dispatch and shutdown; `daemon_history.c` holds the event queue, history
+  writing/cleanup and service-meta batches; `daemon_internal.h` keeps shared history state types private.
+- `report.c`, `report_generate.c`, `report_state.c`, `report_async.c`, `report_internal.h` — daily report:
+  `report.c` holds CLI/attempt/startup reconciliation/scheduling and public API; `report_generate.c` holds report data
+  aggregation and text rendering; `report_state.c` holds per-date records, legacy `report.pending`, receipts/backfill
+  and state transitions; `report_async.c` holds the async prep/send/finalize lifecycle and IPC/lock fd handling;
+  `report_internal.h` keeps private report-state types/helpers.
+- `ui.c/.h`, `ui_draw.c`, `ui_internal.h` — ncursesw five-page TUI (v0.4b): `ui.c` holds the main loop, input,
+  header/status/footer, splash and help; `ui_draw.c` holds chart grid/page rendering and drawing primitives;
+  `ui_internal.h` keeps shared TUI state/types private.
 
 Build: `Makefile` compiles `src/*.c` into `build/obj` and `build/test_obj` with `-MMD -MP`; the
 generated `.d` files are included so changing a shared header recompiles every affected object.
@@ -42,7 +60,8 @@ defaults to these; pinned so other toolchains cannot silently drop them): `-fsta
 `-Wl,-z,pack-relative-relocs` (DT_RELR), which saves ~28 KiB; the runtime loader must be glibc >= 2.36 (Ubuntu 24.04
 ships 2.39) and the linker binutils >= 2.38; set `NO_DT_RELR=1` to build for older glibc targets. 0.5.4's release
 binary was 354,648 B (over the 350,000 B target); 0.5.5 with the new code, hardening and DT_RELR is 334,240 B;
-0.5.6 with the performance/docs batch is 346,528 B (< 350,000 B). `make check-docs` (`scripts/check_docs.py`, also a dependency of `make test`) checks the README
+0.5.6 with the performance/docs batch is 346,528 B and 0.5.7 keeps 346,528 B after the pure module split (< 350,000 B).
+`make check-docs` (`scripts/check_docs.py`, also a dependency of `make test`) checks the README
 budgets (README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152 lines/<=12,100 B, max 160 characters per line) and
 local Markdown link targets in README/docs/CHANGELOG; a minimal GitHub Actions workflow lives in
 `.github/workflows/ci.yml` (`make clean && make`, `make check-docs`, `make test SANITIZE=1` on ubuntu-24.04).
@@ -59,7 +78,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.6`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.7`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -288,6 +307,31 @@ rely on them in production:
   `services.tsv` once into a compact hash index preserving first-valid-row-wins and error-as-fallback semantics;
   `export_mount`/`export_service` reuse it for all series while keeping the same pinned rootfd and CSV bytes.
 
+### v0.5.7 module structure refactor batch
+
+Pure code-movement refactor of the five largest modules (version 0.5.7, binary unchanged at 346,528 B). No behavior,
+CLI, configuration, storage/event format, log/i18n string, TUI output, state-machine semantics or performance
+characteristics intentionally changed; public headers `report.h`/`storage.h`/`collectors.h`/`daemon.h`/`ui.h` keep
+their APIs and structures, and shared internal declarations live in new private `*_internal.h` headers. Internal
+cross-file helpers are prefixed (`report_state_*`, `storage_*`, `collectors_*`, `daemon_*`, `ui_draw_*`) and the build
+continues to use the Makefile's `src/*.c` wildcard.
+
+- `report.c` 6,390 → `report.c` 623 (CLI/attempt/reconciliation/public API), `report_generate.c` 1,027 (report
+  generation/rendering), `report_state.c` 2,076 (date records/legacy pending/receipt/backfill/state transitions),
+  `report_async.c` 2,695 (async prep/send/finalize + IPC/lock fd), plus `report_internal.h` 144.
+- `storage.c` 4,463 → `storage.c` 1,822 (root identity/locks/cleanup/atomic writes/public entry), `storage_codec.c`
+  340 (codecs/hashing/date paths), `storage_history.c` 834 (history append/read/listing), `storage_meta.c` 835
+  (TSV meta upsert/lookup/index), `storage_events.c` 693 (events/state), plus `storage_internal.h` 80.
+- `collectors.c` 3,605 → `collectors.c` 1,264 (context/scheduling/publication/host+GPU sampling),
+  `collectors_cgroup.c` 888 (cgroup v2 services/top-K/iterators), `collectors_disk.c` 1,257 (diskstats/topology/disk
+  usage/mount probe), plus `collectors_internal.h` 296.
+- `daemon.c` 1,846 → `daemon.c` 790 (main loop/lock/scheduling/alerts/shutdown), `daemon_history.c` 998 (event queue,
+  history writing/cleanup, service-meta batches), plus `daemon_internal.h` 135.
+- `ui.c` 2,379 → `ui.c` 1,018 (main loop/input/header/status/help/splash), `ui_draw.c` 1,300 (draw helpers, chart
+  grid/panels/pages), plus `ui_internal.h` 119.
+- Not split in this batch: `feishu.c` (1,985), `history.c` (1,298), `ui_data.c` (1,086) and the remaining
+  sub-1,300-line modules keep their existing layout; `docs/architecture*.md` remains untouched.
+
 ## 3. Collectors, metrics, and TUI
 
 Formulas and design rationale are in [`architecture.md`](architecture.md) §6–7; implementation specifics:
@@ -335,11 +379,11 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (current version 0.5.6):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (current version 0.5.7):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
   green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.6` mark; help/about shows only `mtrtool 0.5.6`
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.7` mark; help/about shows only `mtrtool 0.5.7`
   (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
@@ -778,7 +822,7 @@ interval, fake curl, 38-service cgroup fixture, and one memory alert fired/sent:
 
 - RSS 8,932 kB (VmHWM 8,932 kB); CPU 4 jiffies = 0.04 s over the 18.03 s measurement window (~0.22% of one core;
   ~0.20% over the full 20 s run); release binary at the time of this run was 305,432 bytes (~298 KiB, `-Os` +
-  stripped `-Wl,-s`; 0.5.5 was 334,240 B and current 0.5.6 is 346,528 B with DT_RELR/hardening); no residual curl
+  stripped `-Wl,-s`; 0.5.5 was 334,240 B, 0.5.6 was 346,528 B and current 0.5.7 keeps 346,528 B with DT_RELR/hardening); no residual curl
   child after exit. Targets: RSS < 15 MB, CPU < 0.5% single core, binary < 350 KB.
 - The 20 s run wrote 13,813 bytes under `storage/`: history 10,316 bytes (host 740 B = 5 records at 5 s, one disk 260 B,
   one mount 196 B, 38 service files × 240 B), meta 2,696 bytes (1 mount row 36 B + 38 service rows 2,660 B), events 797
@@ -809,4 +853,4 @@ seeded fixture storage with 120,961 host records across 8 local-date files (17,4
 - No residual child processes or zombies after `q`/exit; while running, the short-lived mount-probe helpers are visible
   as transient children/zombies until reaped on the 50 ms async poll (at most one per mount, bounded slots). Release
   binary 342,360 bytes at the 0.4b measurement (0.5.4 was 354,648 B, over the 350 KB target; 0.5.5 was 334,240 B
-  with DT_RELR; 0.5.6 is 346,528 B, under target), links only libncursesw/libtinfo/libcrypto/libm/libc.
+  with DT_RELR; 0.5.6/0.5.7 is 346,528 B, under target), links only libncursesw/libtinfo/libcrypto/libm/libc.

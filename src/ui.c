@@ -24,7 +24,7 @@
 #include "ui_internal.h"
 
 /*
- * ncursesw TUI (v0.4b / version 0.5.6).
+ * ncursesw TUI (v0.4b / version 0.5.7).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)

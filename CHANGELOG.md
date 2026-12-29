@@ -4,6 +4,32 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.7 — 2026-12-29
+
+Sixth batch: pure structural refactor splitting the five largest modules by responsibility with no behavior, CLI,
+configuration, storage/event format, log/i18n string, TUI output, state-machine or performance changes.
+中文简述：纯结构重构，按职责拆分 report/storage/collectors/daemon/ui 五个大文件，仅搬迁代码与最小内部头文件/符号可见性
+调整，外部行为/格式/文案/TUI/状态机/性能不变；版本号 0.5.7，文档与已知问题同步，未做 GPT/codex 审查。
+
+- Module splits (public headers `report.h`/`storage.h`/`collectors.h`/`daemon.h`/`ui.h` unchanged; shared internal
+  declarations moved to new private `*_internal.h` headers; internal cross-file helpers keep module prefixes):
+  - `report.c` 6,390 → `report.c` 623 (CLI/attempt/startup reconcile/public API), `report_generate.c` 1,027,
+    `report_state.c` 2,076, `report_async.c` 2,695, plus `report_internal.h` 144.
+  - `storage.c` 4,463 → `storage.c` 1,822 (root/locks/cleanup/atomic writes/public entry), `storage_codec.c` 340,
+    `storage_history.c` 834, `storage_meta.c` 835, `storage_events.c` 693, plus `storage_internal.h` 80.
+  - `collectors.c` 3,605 → `collectors.c` 1,264 (context/scheduling/publication/host+GPU), `collectors_cgroup.c` 888,
+    `collectors_disk.c` 1,257, plus `collectors_internal.h` 296.
+  - `daemon.c` 1,846 → `daemon.c` 790 (main loop/lock/scheduling/alerts/shutdown), `daemon_history.c` 998
+    (event queue/history writing/cleanup/service-meta batches), plus `daemon_internal.h` 135.
+  - `ui.c` 2,379 → `ui.c` 1,018 (main loop/input/header/status/help/splash), `ui_draw.c` 1,300 (draw primitives,
+    chart grid/panels/pages), plus `ui_internal.h` 119.
+- Not split: `feishu.c` (1,985), `history.c` (1,298), `ui_data.c` (1,086) and smaller modules remain as-is.
+- Makefile `src/*.c` wildcard, `LIB_SRCS`, `TEST_OBJS` and `.d` dependency rules include the new files automatically;
+  still links only `-lncursesw -lcrypto -lm`. Version bumped to 0.5.7 (common.h/README/help/CHANGELOG/tests);
+  `docs/implementation.md`, `docs/testing.md` and `docs/known-issues.md` updated; `docs/architecture*.md` unchanged.
+  Release binary **346,528 B** (≤350,000 B, unchanged from 0.5.6); sanitizer `make test` passes all 117 tests and
+  `make check-docs` passes. Not GPT/codex reviewed.
+
 ## v0.5.6 — 2026-12-28
 
 Fifth batch: safe performance optimizations with before/after benchmarks and 2026-12-28 real validation doc updates.
