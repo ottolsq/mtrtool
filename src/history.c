@@ -909,8 +909,13 @@ static int export_mount(csv_ctx_t *csv, int sroot, int64_t start,
         return -1;
     }
     storage_meta_index_t *meta_idx = NULL;
-    int use_idx = storage_meta_index_load_at(sroot, STORAGE_KIND_MOUNT,
+    int use_idx = 0;
+    if (!name) {
+        /* Single-series export keeps the key-based on-demand lookup and
+           never materializes the whole metadata table. */
+        use_idx = storage_meta_index_load_at(sroot, STORAGE_KIND_MOUNT,
                                              &meta_idx) == STORAGE_OK;
+    }
     for (size_t i = 0; rc == STORAGE_OK && i < hashes.count; i++) {
         mount_export_ctx_t ctx;
         memset(&ctx, 0, sizeof(ctx));
@@ -989,8 +994,13 @@ static int export_service(csv_ctx_t *csv, int sroot,
         return -1;
     }
     storage_meta_index_t *meta_idx = NULL;
-    int use_idx = storage_meta_index_load_at(sroot, STORAGE_KIND_SERVICE,
+    int use_idx = 0;
+    if (!name) {
+        /* Single-series export keeps the key-based on-demand lookup and
+           never materializes the whole metadata table. */
+        use_idx = storage_meta_index_load_at(sroot, STORAGE_KIND_SERVICE,
                                              &meta_idx) == STORAGE_OK;
+    }
     for (size_t i = 0; rc == STORAGE_OK && i < hashes.count; i++) {
         service_export_ctx_t ctx;
         memset(&ctx, 0, sizeof(ctx));

@@ -68,8 +68,9 @@ extern "C" {
 /*
  * Resource limits for line-oriented text inputs (meta TSV, event JSONL, state
  * key=value). A physical line longer than the limit is rejected/skipped as a
- * whole (never silently truncated into a valid-looking prefix); it is not
- * parsed and does not grow allocations without bound beyond the getline read.
+ * whole (never silently truncated into a valid-looking prefix); readers use a
+ * stack-bounded streaming line buffer that drains overlong lines without
+ * retaining them, then the line is not parsed.
  */
 #define STORAGE_LINE_MAX 32768
 #define STORAGE_STATE_LINE_MAX 16384

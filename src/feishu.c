@@ -1281,13 +1281,15 @@ static int curl_exit_definite(int code) {
     case 64:  /* use SSL failed */
     case 66:  /* SSL engine init */
     case 77:  /* CA certificate */
-    case 80:  /* SSL shutdown */
     case 83:  /* issuer check */
     case 90:  /* pinned key */
     case 91:  /* invalid cert status */
     case 126: /* cannot execute */
     case 127: /* executable not found */
         return 1;
+    /* Exit 80 (SSL shutdown) and other transfer/recv/send errors happen
+     * after the request bytes may already have reached Feishu: never treat
+     * them as proof of non-delivery. */
     default:
         return 0;
     }
@@ -1419,7 +1421,13 @@ static void job_evaluate(int status) {
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.err.response_truncated"));
         } else if (http_status < 200 || http_status > 299) {
-            definite_failure = 1;
+            /* 4xx (except 408 Request Timeout) is an explicit rejection by
+             * the endpoint and proves the report was not accepted. 5xx
+             * gateway/upstream errors and 3xx/1xx are ambiguous: an upstream
+             * may already have accepted the message before returning the
+             * error, so they must be treated as unknown rather than retried. */
+            definite_failure = (http_status >= 400 && http_status < 500 &&
+                                 http_status != 408);
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.http_status",
                              http_status);
         } else {
@@ -1681,13 +1689,33 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
         (void)sigaction(SIGINT, &dfl, NULL);
         (void)sigaction(SIGTERM, &dfl, NULL);
         (void)sigaction(SIGHUP, &dfl, NULL);
-        if (dup2(cfgpipe[0], STDIN_FILENO) < 0) _exit(127);
-        if (dup2(outpipe[1], STDOUT_FILENO) < 0) _exit(127);
-        if (dup2(errpipe[1], STDERR_FILENO) < 0) _exit(127);
+        /* Move every source fd outside 0-3 before installing the final
+         * targets. When mtrtool is started with stdin/stdout/stderr closed,
+         * the pipe fds can themselves be 0/1/2/3; dup2(x, x) would keep their
+         * FD_CLOEXEC flag and the exec'd curl would lose its config pipe or
+         * payload fd. */
+        int src_cfg = fcntl(cfgpipe[0], F_DUPFD_CLOEXEC, 8);
+        int src_out = fcntl(outpipe[1], F_DUPFD_CLOEXEC, 8);
+        int src_err = fcntl(errpipe[1], F_DUPFD_CLOEXEC, 8);
+        int src_in = fcntl(inpipe[0], F_DUPFD_CLOEXEC, 8);
+        if (src_cfg < 0 || src_out < 0 || src_err < 0 || src_in < 0) {
+            _exit(127);
+        }
+        if (dup2(src_cfg, STDIN_FILENO) < 0) _exit(127);
+        if (dup2(src_out, STDOUT_FILENO) < 0) _exit(127);
+        if (dup2(src_err, STDERR_FILENO) < 0) _exit(127);
         /* Dedicated payload fd (3) referenced as /dev/fd/3 in argv. */
-        if (dup2(inpipe[0], 3) < 0) _exit(127);
-        int fdfl = fcntl(3, F_GETFD, 0);
-        if (fdfl >= 0) (void)fcntl(3, F_SETFD, fdfl & ~FD_CLOEXEC);
+        if (dup2(src_in, 3) < 0) _exit(127);
+        close(src_cfg);
+        close(src_out);
+        close(src_err);
+        close(src_in);
+        /* dup2 clears FD_CLOEXEC on the new target; enforce it explicitly in
+         * case a source/target pair ever coincides. */
+        for (int fd = 0; fd <= 3; fd++) {
+            int fdfl = fcntl(fd, F_GETFD, 0);
+            if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl & ~FD_CLOEXEC);
+        }
         /* Do not leak any parent descriptors (collector helper pipes, config
          * or test files) into curl: close every fd >= 4 (including above the
          * old 4096 cap) while preserving fd 3 (payload). */

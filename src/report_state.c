@@ -1093,6 +1093,16 @@ int report_record_write(const config_t *cfg,
     }
     if (rc != STORAGE_OK) (void)unlinkat(dfd, tmp, 0);
     if (rc == STORAGE_OK) {
+#ifdef MTRTOOL_TEST_HOOKS
+        const char *fdms =
+            util_test_env("MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS");
+        if (fdms && *fdms) {
+            long ms = strtol(fdms, NULL, 10);
+            if (ms < 0) ms = 0;
+            if (ms > 30000) ms = 30000;
+            if (ms > 0) usleep((useconds_t)ms * 1000u);
+        }
+#endif
         const char *fe = util_test_env("MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO");
         int ferc = 0;
         if (fe && *fe) {

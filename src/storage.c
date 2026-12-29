@@ -989,124 +989,6 @@ void storage_tsv_unescape_into(const char *src, size_t len, char *out,
     out[o] = '\0';
 }
 
-static void tsv_fields_free(storage_tsv_fields_t *f) {
-    for (size_t i = 0; i < f->count; i++) free(f->cols[i]);
-    free(f->cols);
-    memset(f, 0, sizeof(*f));
-}
-
-static int tsv_fields_push(storage_tsv_fields_t *f, const char *s, size_t len) {
-    if (f->count == f->cap) {
-        size_t ncap = f->cap ? f->cap * 2 : 8;
-        char **n = realloc(f->cols, ncap * sizeof(char *));
-        if (!n) return -1;
-        f->cols = n;
-        f->cap = ncap;
-    }
-    char *copy = malloc(len + 1);
-    if (!copy) return -1;
-    memcpy(copy, s, len);
-    copy[len] = '\0';
-    f->cols[f->count++] = copy;
-    return 0;
-}
-
-static int parse_tsv_line(const char *line, storage_tsv_fields_t *out) {
-    memset(out, 0, sizeof(*out));
-    const char *p = line;
-    for (;;) {
-        const char *tab = strchr(p, '\t');
-        size_t len = tab ? (size_t)(tab - p) : strlen(p);
-        if (tsv_fields_push(out, p, len) != 0) {
-            tsv_fields_free(out);
-            return -1;
-        }
-        if (!tab) break;
-        p = tab + 1;
-    }
-    return 0;
-}
-
-static int load_tsv_stream(FILE *fp, storage_tsv_fields_t **out_rows,
-                           size_t *out_count) {
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread;
-    storage_tsv_fields_t *rows = NULL;
-    size_t count = 0, rcap = 0;
-    int rc = STORAGE_OK;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if ((size_t)nread > STORAGE_LINE_MAX ||
-            memchr(line, '\0', (size_t)nread) != NULL) {
-            continue; /* reject overlong / embedded-NUL rows as a whole */
-        }
-        while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-            line[--nread] = '\0';
-        }
-        if (nread == 0) continue;
-        storage_tsv_fields_t fields;
-        if (parse_tsv_line(line, &fields) != 0) {
-            rc = STORAGE_ERR_NOMEM;
-            break;
-        }
-        if (count == rcap) {
-            size_t ncap = rcap ? rcap * 2 : 16;
-            storage_tsv_fields_t *nr = realloc(rows, ncap * sizeof(storage_tsv_fields_t));
-            if (!nr) {
-                tsv_fields_free(&fields);
-                rc = STORAGE_ERR_NOMEM;
-                break;
-            }
-            rows = nr;
-            rcap = ncap;
-        }
-        rows[count++] = fields;
-    }
-    if (ferror(fp) && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
-    free(line);
-    if (rc != STORAGE_OK) {
-        for (size_t i = 0; i < count; i++) tsv_fields_free(&rows[i]);
-        free(rows);
-        return rc;
-    }
-    *out_rows = rows;
-    *out_count = count;
-    return STORAGE_OK;
-}
-
-/* Read a TSV file relative to an already validated directory fd without
- * following a final symlink. A missing file yields an empty table. */
-int storage_load_tsv_at(int dirfd, const char *name, storage_tsv_fields_t **out_rows,
-                       size_t *out_count) {
-    *out_rows = NULL;
-    *out_count = 0;
-    int fd = openat(dirfd, name,
-                    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) {
-        if (errno == ENOENT) return STORAGE_OK;
-        return STORAGE_ERR_IO;
-    }
-    struct stat st;
-    if (storage_validate_regular_fd(fd) != 0 || fstat(fd, &st) != 0 ||
-        !S_ISREG(st.st_mode)) {
-        close(fd);
-        return STORAGE_ERR_IO;
-    }
-    FILE *fp = fdopen(fd, "rb");
-    if (!fp) {
-        close(fd);
-        return STORAGE_ERR_IO;
-    }
-    int rc = load_tsv_stream(fp, out_rows, out_count);
-    fclose(fp);
-    return rc;
-}
-
-void storage_free_tsv_rows(storage_tsv_fields_t *rows, size_t count) {
-    for (size_t i = 0; i < count; i++) tsv_fields_free(&rows[i]);
-    free(rows);
-}
-
 /* Atomic create/write/fsync/rename relative to an already validated
  * directory fd; never follows a final symlink in either temp or target. */
 int storage_atomic_temp_create_at(int dirfd, const char *name, char tmp[256]) {
@@ -1573,21 +1455,15 @@ static int cleanup_prune_meta_at(int meta_fd, const char *name,
         if (errors) (*errors)++;
         return STORAGE_ERR_IO;
     }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread;
+    char line[STORAGE_LINE_MAX + 1];
     int rc = STORAGE_OK;
     size_t local_removed = 0;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if ((size_t)nread > STORAGE_LINE_MAX ||
-            memchr(line, '\0', (size_t)nread) != NULL) {
-            continue;
-        }
-        while (nread > 0 &&
-               (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-            line[--nread] = '\0';
-        }
-        if (nread == 0) continue;
+    for (;;) {
+        size_t nread = 0;
+        int rr = util_read_line_clean(fp, line, sizeof(line),
+                                      STORAGE_LINE_MAX, &nread);
+        if (rr <= 0) break;
+        if (rr == 2) continue;
         const char *tab = strchr(line, '\t');
         int tabs = 0;
         for (const char *p = line; *p; p++) {
@@ -1611,7 +1487,6 @@ static int cleanup_prune_meta_at(int meta_fd, const char *name,
             local_removed++;
         }
     }
-    free(line);
     if (ferror(fp) && rc == STORAGE_OK) rc = STORAGE_ERR_IO;
     fclose(fp);
     if (rc != STORAGE_OK || local_removed == 0) {

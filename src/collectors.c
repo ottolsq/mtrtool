@@ -969,21 +969,17 @@ static void sample_loadavg(collectors_ctx_t *ctx, metrics_snapshot_t *snap) {
     fclose(fp);
 }
 
-static int gpu_snapshot_changed(const collectors_ctx_t *ctx,
-                                const metrics_snapshot_t *snap);
-static void gpu_mark_published(collectors_ctx_t *ctx,
-                               const metrics_snapshot_t *snap);
-
 int collectors_ctx_poll_async(collectors_ctx_t *ctx) {
     if (!ctx) return 0;
     double now = collectors_monotonic_now();
     collectors_disk_mount_probe_poll_slots(ctx, now);
     int updated = poll_nvidia_query(ctx, now, &ctx->last_snapshot);
-    if (updated && gpu_snapshot_changed(ctx, &ctx->last_snapshot)) {
+    if (updated) {
+        /* Every completed observation advances the GPU series, even when the
+           value is identical to the previous one, so a constant healthy GPU
+           keeps producing fresh ring samples. */
         ctx->pending_gpu_update = 1;
         ctx->pending_gpu_timestamp = now;
-    } else if (updated) {
-        updated = 0;
     }
     return updated;
 }
@@ -1030,7 +1026,6 @@ void collectors_ctx_set_paths(collectors_ctx_t *ctx, const collectors_paths_t *p
     nvidia_shutdown_query(ctx);
     ctx->pending_gpu_update = 0;
     ctx->pending_gpu_timestamp = 0.0;
-    ctx->gpu_published = 0;
     memset(ctx->disk_cache, 0, sizeof(ctx->disk_cache));
     ctx->paths = *paths;
     ctx->gpu_detected = 0;
@@ -1144,32 +1139,6 @@ void collectors_ctx_request_disk_usage_refresh(collectors_ctx_t *ctx) {
     ctx->has_disk_usage_time = 0;
 }
 
-static int gpu_double_same(double a, double b) {
-    return (isnan(a) && isnan(b)) || a == b;
-}
-
-static int gpu_snapshot_changed(const collectors_ctx_t *ctx,
-                                const metrics_snapshot_t *snap) {
-    if (!ctx->gpu_published) return 1;
-    if (ctx->gpu_pub_present != snap->gpu_present) return 1;
-    return !(gpu_double_same(ctx->gpu_pub_util, snap->gpu_util_pct) &&
-             gpu_double_same(ctx->gpu_pub_mem_used,
-                             snap->gpu_mem_used_mb) &&
-             gpu_double_same(ctx->gpu_pub_mem_total,
-                             snap->gpu_mem_total_mb) &&
-             gpu_double_same(ctx->gpu_pub_temp, snap->gpu_temp_c));
-}
-
-static void gpu_mark_published(collectors_ctx_t *ctx,
-                               const metrics_snapshot_t *snap) {
-    ctx->gpu_published = 1;
-    ctx->gpu_pub_present = snap->gpu_present;
-    ctx->gpu_pub_util = snap->gpu_util_pct;
-    ctx->gpu_pub_mem_used = snap->gpu_mem_used_mb;
-    ctx->gpu_pub_mem_total = snap->gpu_mem_total_mb;
-    ctx->gpu_pub_temp = snap->gpu_temp_c;
-}
-
 static int collect_at_impl(collectors_ctx_t *ctx, double now,
                            metrics_snapshot_t *out, int *changed_out,
                            int copy_if_changed, char *errbuf,
@@ -1189,11 +1158,8 @@ static int collect_at_impl(collectors_ctx_t *ctx, double now,
     }
     if (gpu_polled) {
         ctx->pending_gpu_update = 0;
-        if (gpu_snapshot_changed(ctx, snap)) {
-            snap->gpu_timestamp = gpu_ts;
-            snap->updated |= METRICS_UPDATE_GPU;
-            gpu_mark_published(ctx, snap);
-        }
+        snap->gpu_timestamp = gpu_ts;
+        snap->updated |= METRICS_UPDATE_GPU;
     }
 
     if (is_due(ctx->has_fast_time, ctx->fast_time, now, ctx->cfg.interval_seconds)) {
@@ -1230,10 +1196,9 @@ static int collect_at_impl(collectors_ctx_t *ctx, double now,
     if (is_due(ctx->has_gpu_time, ctx->gpu_time, now, 2)) {
         int gpu_changed = sample_gpu(ctx, snap);
         if (poll_nvidia_query(ctx, now, snap)) gpu_changed = 1;
-        if (gpu_changed && gpu_snapshot_changed(ctx, snap)) {
+        if (gpu_changed) {
             snap->gpu_timestamp = now;
             snap->updated |= METRICS_UPDATE_GPU;
-            gpu_mark_published(ctx, snap);
         }
         ctx->gpu_time = now;
         ctx->has_gpu_time = 1;

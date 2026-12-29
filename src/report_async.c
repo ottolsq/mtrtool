@@ -121,6 +121,8 @@ typedef struct {
     int status;
     int proof_ready;
     report_finalize_msg_t proof_msg;
+    int record_ready;
+    report_finalize_msg_t record_msg;
     int persist_failed;
     int persist_reported;
     char persist_detail[CONFIG_STR_MAX];
@@ -317,6 +319,29 @@ static int report_restore_cancelled_intent_locked(const config_t *cfg,
         cfg, ctx->today_date, ctx->attempt_token, errbuf, errbuf_sz);
     storage_lock_release(&lk);
     return rrc;
+}
+
+/* PREP_FAILED finalizers read/write the date record, so they must only run
+ * while the parent really owns report.lock. If the prep worker died before
+ * handing over the lock fd, either re-acquire the same report.lock or leave
+ * the on-disk record untouched (safe failure). */
+static int report_prep_ensure_lock(const config_t *cfg, report_async_t *ctx) {
+    if (!cfg || !ctx) return 0;
+    report_try_recv_lock_fd(ctx);
+    if (ctx->lock_held && ctx->lock_fd >= 0) return 1;
+    if (ctx->lock_sock >= 0) {
+        close(ctx->lock_sock);
+        ctx->lock_sock = -1;
+    }
+    storage_lock_t lk;
+    storage_lock_init(&lk);
+    int lrc = storage_report_lock_acquire(cfg->storage_dir, 0, &lk);
+    if (lrc != STORAGE_OK) return 0;
+    ctx->lock_fd = lk.fd;
+    lk.fd = -1;
+    storage_lock_release(&lk);
+    ctx->lock_held = 1;
+    return 1;
 }
 
 static void report_prep_read(report_prep_t *pr) {
@@ -718,6 +743,21 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         if (lock_sock_out >= 0) close(lock_sock_out);
         report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
     }
+    /* Test hook: terminate before delivering the lock fd to the parent so
+       the parent has no confirmed report.lock ownership. */
+#ifdef MTRTOOL_TEST_HOOKS
+    {
+        const char *ex = util_test_env("MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER");
+        if (ex && *ex) {
+            if (strcmp(ex, "1") != 0) {
+                int mfd =
+                    open(ex, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                if (mfd >= 0) close(mfd);
+            }
+            _exit(9);
+        }
+    }
+#endif
     /* Hand the locked fd (same open file description) to the daemon main
        process; then drop this child's copy so only the parent controls the
        lock lifetime. */
@@ -746,10 +786,6 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
     }
     close(lock_sock_out);
     storage_lock_release(&lock);
-    {
-        const char *ex = util_test_env("MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER");
-        if (ex && *ex) _exit(9);
-    }
     {
         const char *pms =
             util_test_env("MTRTOOL_TEST_PREP_STATE_LOAD_DELAY_MS");
@@ -1099,6 +1135,19 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
         }
         usleep(50000);
     }
+    /* Confirm only after the date record (including directory fsync) is
+       durable. The parent may release shutdown before slower legacy receipt/
+       state compatibility output finishes, but never before this ack. */
+    {
+        report_finalize_msg_t ack;
+        memset(&ack, 0, sizeof(ack));
+        ack.magic = REPORT_FINALIZE_MAGIC;
+        ack.stage = 4;
+        ack.outcome = outcome;
+        ack.success_sent = outcome == REPORT_FINALIZE_SENT ? 1 : 0;
+        ack.has_state = 0;
+        report_finalize_send_msg(out_fd, &ack);
+    }
     if (outcome == REPORT_FINALIZE_UNKNOWN) {
         memset(&msg, 0, sizeof(msg));
         msg.magic = REPORT_FINALIZE_MAGIC;
@@ -1266,7 +1315,7 @@ static void report_finalize_read(report_finalize_t *fz) {
             if (fz->got == sizeof(fz->msg)) {
                 if (fz->msg.magic != REPORT_FINALIZE_MAGIC ||
                     (fz->msg.stage != 1 && fz->msg.stage != 2 &&
-                     fz->msg.stage != 3)) {
+                     fz->msg.stage != 3 && fz->msg.stage != 4)) {
                     fz->failed = 1;
                     break;
                 }
@@ -1283,6 +1332,13 @@ static void report_finalize_read(report_finalize_t *fz) {
                              sizeof(fz->persist_detail), "%s",
                              fz->msg.detail[0] ? fz->msg.detail
                                                : fz->msg.error);
+                    memset(&fz->msg, 0, sizeof(fz->msg));
+                    fz->got = 0;
+                    continue;
+                }
+                if (fz->msg.stage == 4) {
+                    fz->record_msg = fz->msg;
+                    fz->record_ready = 1;
                     memset(&fz->msg, 0, sizeof(fz->msg));
                     fz->got = 0;
                     continue;
@@ -1678,6 +1734,37 @@ static int report_async_queue_finalize(const config_t *cfg,
     return 1;
 }
 
+static int report_async_queue_prep_failed(const config_t *cfg,
+                                          i18n_lang_t lang, int64_t now_epoch,
+                                          report_async_t *ctx,
+                                          report_attempt_result_t *res,
+                                          const char *reason) {
+    if (report_prep_ensure_lock(cfg, ctx)) {
+        return report_async_queue_finalize(
+            cfg, lang, now_epoch, ctx, res, REPORT_FINALIZE_PREP_FAILED,
+            reason);
+    }
+    /* No confirmed report.lock ownership: never launch a finalizer that
+       could overwrite another sender's intent/delivered record without the
+       lock. Record only a diagnostic and keep the on-disk evidence intact. */
+    report_fill_result_common(res, now_epoch);
+    if (ctx->today_date[0] != '\0') {
+        snprintf(res->today_date, sizeof(res->today_date), "%s",
+                 ctx->today_date);
+    }
+    res->attempted = 1;
+    res->sent = 0;
+    res->archived = 0;
+    (void)reason;
+    snprintf(res->error, sizeof(res->error),
+             "prep failed; report.lock not held");
+    ctx->next_begin_mono = report_mono_ms() + 1000.0;
+    ctx->in_flight = 0;
+    ctx->phase = REPORT_PHASE_NONE;
+    report_release_lock(ctx);
+    return 1;
+}
+
 int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                       int64_t now_epoch, report_async_t *ctx,
                       report_attempt_result_t *res) {
@@ -1687,9 +1774,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
     if (ctx->phase == REPORT_PHASE_PREP) {
         report_prep_t *pr = (report_prep_t *)ctx->prep;
         if (!pr) {
-            return report_async_queue_finalize(
-                cfg, lang, now_epoch, ctx, res, REPORT_FINALIZE_PREP_FAILED,
-                "report preparation failed");
+            return report_async_queue_prep_failed(
+                cfg, lang, now_epoch, ctx, res, "prep failed");
         }
         if (!report_prep_step(pr)) return 0;
         /* If an alert owns the single in-flight Feishu job, keep the
@@ -1704,9 +1790,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
         if (pr->failed || !pr->have_header) {
             report_prep_free(pr);
             ctx->prep = NULL;
-            return report_async_queue_finalize(
-                cfg, lang, now_epoch, ctx, res, REPORT_FINALIZE_PREP_FAILED,
-                "report preparation failed");
+            return report_async_queue_prep_failed(
+                cfg, lang, now_epoch, ctx, res, "prep failed");
         }
         report_prep_msg_t *pm = &pr->msg;
         if (pm->attempt_num > 0) ctx->attempt_num = pm->attempt_num;
@@ -1902,9 +1987,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                      pm->error[0] ? pm->error : storage_strerror(pm->rc));
             report_prep_free(pr);
             ctx->prep = NULL;
-            return report_async_queue_finalize(
-                cfg, lang, now_epoch, ctx, res, REPORT_FINALIZE_PREP_FAILED,
-                err);
+            return report_async_queue_prep_failed(cfg, lang, now_epoch, ctx,
+                                                  res, err);
         }
         if (!pm->has_data) {
             report_prep_free(pr);
@@ -1919,9 +2003,8 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             res->archived = 0;
             report_prep_free(pr);
             ctx->prep = NULL;
-            return report_async_queue_finalize(
-                cfg, lang, now_epoch, ctx, res, REPORT_FINALIZE_PREP_FAILED,
-                err);
+            return report_async_queue_prep_failed(cfg, lang, now_epoch, ctx,
+                                                  res, err);
         }
         res->archived = 1;
         snprintf(res->archive_path, sizeof(res->archive_path), "%s",
@@ -2148,99 +2231,8 @@ static int report_finalize_apply_cancel_ctx(report_async_t *ctx,
     return STORAGE_OK;
 }
 
-/* Synchronous shutdown fallback when no finalizer worker could be launched or
- * it died before publishing its durable stage. Performs the same date-record
- * transitions (delivered/failed/unknown) as the async finalizer; legacy
- * receipt/state updates are best-effort after the strict record commit. */
-static int report_cancel_sync_finalize(const config_t *cfg,
-                                       i18n_lang_t lang, int64_t now_epoch,
-                                       report_async_t *ctx,
-                                       report_finalize_t *fz) {
-    /* Preserve the failure completion timestamp captured when the send
-       outcome was known; shutdown wall time must not move retry backoff. */
-    int64_t ts = fz->now_epoch > 0 ? fz->now_epoch : now_epoch;
-    int64_t started = fz->attempt_ts > 0 ? fz->attempt_ts : ts;
-    if (ts < started) ts = started;
-    report_finalize_msg_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.magic = REPORT_FINALIZE_MAGIC;
-    msg.outcome = fz->outcome;
-    msg.has_state = 1;
-    storage_state_t st = fz->state;
-    if (fz->outcome == REPORT_FINALIZE_SKIPPED) {
-        msg.skipped = 1;
-        msg.state = st;
-        msg.state_save_failed = 0;
-        msg.state_dirty = 0;
-        return report_finalize_apply_cancel_ctx(ctx, &msg);
-    }
-    char rerr[CONFIG_STR_MAX];
-    rerr[0] = '\0';
-    int applied = 0;
-    if (report_finalize_transition_record(
-            cfg, fz->outcome, fz->today_date, ts, fz->attempt_num,
-            fz->attempt_ts, fz->attempt_token, &applied, rerr,
-            sizeof(rerr)) !=
-        STORAGE_OK) {
-        fz->persist_failed = 1;
-        snprintf(fz->persist_detail, sizeof(fz->persist_detail), "%s",
-                 rerr[0] ? rerr : "report state record not persisted");
-        return STORAGE_ERR_IO;
-    }
-    if (fz->outcome == REPORT_FINALIZE_UNKNOWN) {
-        msg.success_sent = 0;
-        msg.has_state = 0;
-        msg.proof_failed = 0;
-        return report_finalize_apply_cancel_ctx(ctx, &msg);
-    }
-    if (!applied &&
-        (fz->outcome == REPORT_FINALIZE_SEND_FAILED ||
-         fz->outcome == REPORT_FINALIZE_PREP_FAILED)) {
-        /* Stronger/newer record preserved: no legacy failure state write. */
-        msg.success_sent = 0;
-        msg.has_state = 0;
-        msg.proof_failed = 0;
-        snprintf(msg.error, sizeof(msg.error), "%s",
-                 fz->reason[0] ? fz->reason : "report failed");
-        return report_finalize_apply_cancel_ctx(ctx, &msg);
-    }
-    if (fz->outcome == REPORT_FINALIZE_SENT) {
-        int rec_rc = STORAGE_OK, sav_rc = STORAGE_OK;
-        char rec_err[CONFIG_STR_MAX], state_err[64];
-        rec_err[0] = '\0';
-        state_err[0] = '\0';
-        report_persist_delivery_proof_raw(cfg, ts, fz->today_date,
-                                          fz->archive_path, &st, &rec_rc,
-                                          rec_err, sizeof(rec_err), &sav_rc,
-                                          state_err, sizeof(state_err));
-        msg.success_sent = 1;
-        msg.state = st;
-        msg.state_save_failed = (sav_rc != STORAGE_OK) ? 1 : 0;
-        msg.state_dirty = (sav_rc != STORAGE_OK) ? 1 : 0;
-        msg.proof_failed = 0;
-        report_finalize_detail(rec_rc, rec_err, sav_rc, state_err,
-                               STORAGE_OK, NULL, msg.detail,
-                               sizeof(msg.detail));
-    } else {
-        snprintf(msg.error, sizeof(msg.error), "%s",
-                 fz->reason[0] ? fz->reason : "report failed");
-        int attempt = fz->attempt_num > 0 ? fz->attempt_num : 1;
-        report_state_set_failed_exact(&st, fz->today_date, attempt, ts);
-        int sav_rc = storage_state_save(cfg->storage_dir, &st);
-        msg.state = st;
-        msg.state_save_failed = (sav_rc != STORAGE_OK) ? 1 : 0;
-        msg.state_dirty = (sav_rc != STORAGE_OK) ? 1 : 0;
-        msg.proof_failed = 0;
-        if (sav_rc != STORAGE_OK) {
-            snprintf(msg.detail, sizeof(msg.detail), "%s",
-                     storage_strerror(sav_rc));
-        }
-    }
-    (void)lang;
-    return report_finalize_apply_cancel_ctx(ctx, &msg);
-}
-
 #define REPORT_FINALIZE_PERSIST_WAIT_MS 3000
+#define REPORT_FINALIZE_LAUNCH_RETRY_MS 100
 
 static int report_cancel_finish_finalize(const config_t *cfg,
                                          i18n_lang_t lang, int64_t now_epoch,
@@ -2248,109 +2240,99 @@ static int report_cancel_finish_finalize(const config_t *cfg,
                                          report_finalize_t *fz,
                                          int event_budget_ms) {
     if (!fz) return STORAGE_OK;
+    double start_ms = report_mono_ms();
     if (fz->launch_pending && cfg) {
-        if (report_finalize_launch(cfg, lang, fz) == 0) {
-            fz->launch_pending = 0;
-        } else {
+        for (;;) {
+            if (report_finalize_launch(cfg, lang, fz) == 0) {
+                fz->launch_pending = 0;
+                break;
+            }
             fz->launch_pending = 1;
+            if (report_mono_ms() - start_ms >=
+                (double)REPORT_FINALIZE_LAUNCH_RETRY_MS) {
+                break;
+            }
+            usleep(5000);
         }
     }
-    int waited_ms = 0;
-    if (!fz->launch_pending) {
-        double start_ms = report_mono_ms();
+    if (fz->launch_pending) {
+        snprintf(fz->persist_detail, sizeof(fz->persist_detail),
+                 "finalizer launch failed");
+        fz->persist_failed = 1;
+        report_finalize_note_persist_failure(fz, lang);
+        return STORAGE_ERR_IO;
+    }
+    double deadline = start_ms + (double)REPORT_FINALIZE_PERSIST_WAIT_MS;
+    /* Wait for the finalizer's full result within the bounded budget so
+       legacy receipt/state output can finish when it is fast, but stop
+       waiting as soon as the worker proves a durable date record (stage 4)
+       or reports failure. The stage-4 ack is only sent after the record's
+       directory fsync succeeded, so it is safe durable proof; a merely
+       visible un-fsynced record is never accepted. */
+    if (!fz->proof_ready && !fz->done && !fz->failed) {
         while (!fz->proof_ready && !fz->done && !fz->failed &&
-               waited_ms < REPORT_FINALIZE_PERSIST_WAIT_MS) {
+               report_mono_ms() < deadline) {
             report_try_recv_lock_fd(ctx);
             (void)report_finalize_step(fz);
             report_finalize_note_persist_failure(fz, lang);
             if (fz->proof_ready || fz->done || fz->failed) break;
             usleep(5000);
-            waited_ms = (int)(report_mono_ms() - start_ms);
-            if (waited_ms <= 0) waited_ms = 1;
         }
     }
-    if (fz->proof_ready || fz->done) {
+    if (fz->record_ready || fz->proof_ready || fz->done) {
         int rc = STORAGE_OK;
-        if (fz->proof_ready && !fz->done && !fz->failed &&
-            event_budget_ms > 0) {
-            (void)report_finalize_poll_budget(fz, event_budget_ms);
+        int remaining = (int)(deadline - report_mono_ms());
+        if (remaining < 0) remaining = 0;
+        int poll_budget = event_budget_ms > 0 ? event_budget_ms : 0;
+        if (poll_budget > remaining) poll_budget = remaining;
+        if ((fz->record_ready || fz->proof_ready) && !fz->done &&
+            !fz->failed && poll_budget > 0) {
+            (void)report_finalize_poll_budget(fz, poll_budget);
         }
         if (fz->done && fz->pid > 0 && !fz->exited) {
-            int budget = event_budget_ms > 0 ? event_budget_ms : 0;
             int ew = 0;
-            while (fz->pid > 0 && !fz->exited && ew < budget) {
+            double ws = report_mono_ms();
+            while (fz->pid > 0 && !fz->exited && ew < poll_budget) {
                 (void)report_finalize_step(fz);
                 if (fz->pid <= 0 || fz->exited) break;
                 usleep(5000);
-                ew += 5;
+                ew = (int)(report_mono_ms() - ws);
+                if (ew <= 0) ew = 1;
             }
         }
-        const report_finalize_msg_t *rm =
-            fz->done ? &fz->msg : &fz->proof_msg;
+        const report_finalize_msg_t *rm = NULL;
+        if (fz->done) {
+            rm = &fz->msg;
+        } else if (fz->proof_ready) {
+            rm = &fz->proof_msg;
+        } else if (fz->record_ready) {
+            rm = &fz->record_msg;
+        }
         rc = report_finalize_apply_cancel_ctx(ctx, rm);
         if (fz->pid > 0) report_finalize_reap_kill(fz);
         return rc;
     }
-    /* A live finalizer is still writing (e.g. slow fsync): keep polling it
-       up to the bounded shutdown budget, but never start a second
-       persistence writer in the parent while it is alive. */
-    if (!fz->launch_pending && !fz->failed && fz->pid > 0) {
+    /* No durable acknowledgement within the bounded budget (slow/stuck fsync
+       or worker died): never accept a merely visible record and never run a
+       synchronous parent persistence fallback. */
+    if (fz->pid > 0) {
         report_finalize_note_persist_failure(fz, lang);
         report_finalize_reap_kill(fz);
-        /* The worker was killed at the budget; check whether the durable
-           date record already captured the outcome (e.g. delivered record
-           written before a slow legacy receipt/state fsync). */
-        report_date_record_t cur;
-        int found = 0;
-        int lr = report_record_load(cfg, fz->today_date, &cur, &found);
-        int durable = 0;
-        if (fz->outcome == REPORT_FINALIZE_SKIPPED) {
-            durable = 1;
-        } else if (lr == REPORT_REC_OK && found) {
-            if (fz->outcome == REPORT_FINALIZE_SENT) {
-                durable = cur.status == REPORT_REC_STATUS_DELIVERED;
-            } else if (fz->outcome == REPORT_FINALIZE_UNKNOWN) {
-                durable = cur.status == REPORT_REC_STATUS_UNKNOWN ||
-                          cur.status == REPORT_REC_STATUS_DELIVERED ||
-                          cur.status == REPORT_REC_STATUS_FAILED;
-            } else if (fz->outcome == REPORT_FINALIZE_SEND_FAILED) {
-                durable = cur.status == REPORT_REC_STATUS_DELIVERED ||
-                          cur.status == REPORT_REC_STATUS_UNKNOWN ||
-                          cur.status == REPORT_REC_STATUS_FAILED;
-            } else {
-                /* PREP_FAILED: an existing intent/unknown/delivered or newer
-                   failed record is already the conservative durable state. */
-                durable = cur.status == REPORT_REC_STATUS_DELIVERED ||
-                          cur.status == REPORT_REC_STATUS_UNKNOWN ||
-                          cur.status == REPORT_REC_STATUS_INTENT ||
-                          cur.status == REPORT_REC_STATUS_FAILED;
-            }
-        }
-        if (durable) return STORAGE_OK;
-        return STORAGE_ERR_IO;
     }
-    /* No live worker (launch failed or worker died before durable stage):
-       parent sync fallback is the only writer. */
-    for (;;) {
-        int s_rc = report_cancel_sync_finalize(cfg, lang, now_epoch, ctx, fz);
-        report_finalize_note_persist_failure(fz, lang);
-        if (s_rc == STORAGE_OK) {
-            report_finalize_reap_kill(fz);
-            return STORAGE_OK;
-        }
-        if (waited_ms >= REPORT_FINALIZE_PERSIST_WAIT_MS) {
-            return s_rc; /* keep finalizer/lock state for explicit failure */
-        }
-        usleep(50000);
-        waited_ms += 50;
+    if (!fz->persist_failed) {
+        snprintf(fz->persist_detail, sizeof(fz->persist_detail),
+                 "finalization unconfirmed");
+        fz->persist_failed = 1;
     }
+    report_finalize_note_persist_failure(fz, lang);
+    (void)now_epoch;
+    return STORAGE_ERR_IO;
 }
 
 int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
                            int64_t now_epoch, report_async_t *ctx) {
     if (!ctx) return STORAGE_OK;
     int cancel_rc = STORAGE_OK;
-    int retain_finalize = 0;
     report_try_recv_lock_fd(ctx);
     if (ctx->phase == REPORT_PHASE_PREP) {
         report_prep_t *pr = (report_prep_t *)ctx->prep;
@@ -2480,19 +2462,17 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
                                                     fz, 300);
             if (frc != STORAGE_OK) {
                 cancel_rc = frc;
-                retain_finalize = 1;
-            } else {
-                report_finalize_free(fz);
-                ctx->finalize = NULL;
             }
+            /* Always release the finalizer allocation and fds on every exit,
+               including persistence failure (avoids LSan/fd leaks). */
+            report_finalize_free(fz);
+            ctx->finalize = NULL;
         } else if (cfg) {
             cancel_rc = STORAGE_ERR_IO;
         }
-        if (!retain_finalize) {
-            ctx->in_flight = 0;
-            ctx->phase = REPORT_PHASE_NONE;
-            report_release_lock(ctx);
-        }
+        ctx->in_flight = 0;
+        ctx->phase = REPORT_PHASE_NONE;
+        report_release_lock(ctx);
     } else if (ctx->phase == REPORT_PHASE_FINALIZE) {
         report_finalize_t *fz = (report_finalize_t *)ctx->finalize;
         if (fz) {
@@ -2500,17 +2480,13 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
                                                     fz, 250);
             if (frc != STORAGE_OK) {
                 cancel_rc = frc;
-                retain_finalize = 1;
-            } else {
-                report_finalize_free(fz);
-                ctx->finalize = NULL;
             }
+            report_finalize_free(fz);
+            ctx->finalize = NULL;
         }
-        if (!retain_finalize) {
-            ctx->in_flight = 0;
-            ctx->phase = REPORT_PHASE_NONE;
-            report_release_lock(ctx);
-        }
+        ctx->in_flight = 0;
+        ctx->phase = REPORT_PHASE_NONE;
+        report_release_lock(ctx);
     }
     report_bg_reap_kill(&ctx->reconcile_pid);
     if (ctx->bg_reconcile) {
@@ -2522,7 +2498,7 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
     }
     report_bg_reap_kill(&ctx->save_pid);
     report_reap_detached(ctx, 1);
-    if (!retain_finalize) report_release_lock(ctx);
+    report_release_lock(ctx);
     if (cancel_rc != STORAGE_OK) {
         char emsg[512];
         i18n_format_for(lang, emsg, sizeof(emsg), "report.err.cancel_state",

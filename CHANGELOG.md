@@ -4,6 +4,40 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.8 — 2026-12-29
+
+Seventh batch: fixes for the 0.5.7 read-only re-review findings (2 P1 + 3 P2 + 3 P3); no GPT/codex review in
+this batch. 中文简述：修复 0.5.7 复审确认的 2 个 P1 + 3 个 P2 + 3 个 P3（不确定投递、prep 无锁写入、关停持久化/
+预算/finalize 泄漏、恒定 GPU 曲线、关闭 stdio 的 curl 通道、有界流式行长与导出索引上限/回退、自定义 storage
+dir 的 systemd drop-in 文档、Makefile 测试 main.d），版本 0.5.8，二进制保持 346,528 B，文档同步。
+
+- **P1 uncertain delivery:** HTTP 5xx/3xx and curl exit 80/post-send transport errors are `unknown`, never retryable
+  `failed`; only explicit HTTP 4xx (except 408) and business JSON non-zero rejections (11232/19006) are definite
+  failures. Manual, daemon poll and shutdown cancel share the classification; fake-curl regressions cover 502/504,
+  exit 80, timeout/empty/partial responses, 11232 retry success, same-day suppression and CLI/daemon behavior; the
+  old HTTP 500 expectation was updated to `unknown`.
+- **P1 prep lock handoff:** `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` now exits before lock-fd handoff (test build
+  only); the parent re-acquires `report.lock` non-blockingly before any `PREP_FAILED` finalizer and otherwise only
+  records a diagnostic without touching the date record. Added a concurrent manual `report --send` race test.
+- **P2 shutdown durability/budget/leaks:** finalizer sends a stage-4 ack only after the date record's directory
+  `fsync`; cancel accepts only that ack/proof/done (never a visible renamed record). Removed the synchronous parent
+  fallback: finalizer launch failure retries ~100 ms, returns `STORAGE_ERR_IO` (daemon exit 1) and keeps the durable
+  intent/evidence; total wait is bounded (~3 s); all failure exits free the finalizer allocation/fds (LSan clean).
+- **P2 constant GPU curves:** every completed GPU observation advances timestamp/`METRICS_UPDATE_GPU`; TUI still skips
+  redraws for identical visible values; real probe failures clear fields and insert NAN gaps. Updated/added tests.
+- **P2 closed stdio curl channels:** source fds are moved to `F_DUPFD_CLOEXEC` fds >=8 before installing targets
+  0–3, clearing `FD_CLOEXEC`, so `curl -K -` and `/dev/fd/3` work when stdin/stdout/stderr start closed; added tests
+  closing fd 0/1/2 independently.
+- **P3 bounded reads and export index:** new bounded streaming line readers drain overlong config/JSONL/state/TSV
+  lines without retaining them; batch export metadata index is capped (4096 rows / 2 MiB, fallback to per-key
+  lookup); single-series export uses on-demand metadata lookup. Added 2 MiB line and index-limit/CSV-byte equality
+  tests.
+- **P3 docs/build:** systemd unit comments, README and docs document the custom storage dir `ReadWritePaths` drop-in
+  while keeping the default hardened unit; Makefile includes `build/test_obj/main.d`; version bumped to 0.5.8;
+  `docs/implementation.md`, `docs/testing.md`, `docs/known-issues.md` updated; `docs/architecture*.md` unchanged.
+  Binary **346,528 B** (≤350,000 B); sanitizer `make test` passes (0 failures, no sanitizer/LSan reports);
+  `make check-docs` passes; CI `build-test` result recorded in the PR.
+
 ## v0.5.7 — 2026-12-29
 
 Sixth batch: pure structural refactor splitting the five largest modules by responsibility with no behavior, CLI,
@@ -128,7 +162,8 @@ Third review-fix batch: daily report state-machine hardening, report-boundary fi
 旧证明回填、按日期抑制/损坏条目、storage 根 fsync、规范十进制、事件锁解耦、锁 fd 截断保护与关停预算/时间戳修复。
 
 - Classified Feishu send failures via `feishu_last_failure_definite()`: only definite non-delivery (validation/launch,
-  connection/URL/TLS setup, explicit non-2xx HTTP, or complete JSON with numeric non-zero `code`/`StatusCode`) records
+  connection/URL/TLS setup, explicit HTTP 4xx except 408 [corrected in 0.5.8; 5xx/3xx and curl exit 80 are unknown],
+  or complete JSON with numeric non-zero `code`/`StatusCode`) records
   retryable `failed`; timeouts, cancels, interrupted/empty/truncated/malformed/unparseable responses record `unknown`
   and are never auto-retried across daemon normal/shutdown polling and manual `report --send`.
 - Prep-child early exit/`PREP_FAILED` conservatively merges date records (never downgrades `delivered`/`unknown`/

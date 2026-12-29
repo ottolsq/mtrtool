@@ -184,11 +184,11 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                       report_attempt_result_t *res);
 
 /* Cancel (SIGKILL/reap) any in-flight report send and release the report
- * lock. Durable delivery/failure state is persisted (waiting for the async
- * finalizer's proof stage or using a bounded synchronous fallback) before any
- * pending diagnostic event append is abandoned; returns STORAGE_OK when no
- * durable delivery/retry record was lost, or STORAGE_ERR_IO on persistence
- * failure. */
+ * lock. Durable delivery/failure state must be confirmed by a bounded async
+ * finalizer worker within the shutdown budget; the parent never performs
+ * synchronous persistence fallback. Returns STORAGE_OK when the durable
+ * record was acknowledged, or STORAGE_ERR_IO when persistence/finalizer
+ * launch failed within the budget (on-disk intent/evidence is kept). */
 int report_async_cancel(const config_t *cfg, i18n_lang_t lang,
                         report_async_t *ctx);
 

@@ -1,18 +1,18 @@
 # mtrtool 已知问题与技术债
 
-- 记录日期：2026-12-29
-- 适用版本：0.5.7（第六批模块结构重构分支，基于 `main` `b6e58a73d13c5c0df209915ee2c06ab672287a15`，0.5.6 PR #14 已合并）
+- 记录日期：2026-12-29（0.5.8 第七批复审修复更新）
+- 适用版本：0.5.8（第七批复审修复分支，基于 `main` `02f9f3bbe00af8bd7b7c6fa4cf267ce9ce142b22`，0.5.7 PR #15 已合并）
 - 来源：v0.4a 审查遗留取自 `/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`
   （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-28 对当前维护者主机的只读核对（含 12-27 真实告警投递与 12-28 日报失败重试成功）；其余缺口来自代码/文档盘点与路线图取舍。
-- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项 / 0.5.6 性能优化与文档验证项 / 0.5.7 模块结构重构项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，0.5.6 第五批见第 10 节，0.5.7 第六批见第 11 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
-- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；0.5.6 第五批实施安全性能优化（磁盘拓扑缓存、cgroup 缓冲复用、TUI 无变化不复制/不重绘、异步结果按变化发布、7d 历史增量缓存、导出元数据索引），并按 2026-12-28 真实验证事实更新文档；0.5.7 第六批纯结构重构按职责拆分 `report.c`/`storage.c`/`collectors.c`/`daemon.c`/`ui.c`，不改变任何对外行为、格式、文案、TUI 输出或状态机语义，并更新 `docs/implementation.md`/`docs/testing.md`/本文件；`docs/architecture*.md` 保持逐字未改；版本号 0.5.7。
+- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项 / 0.5.6 性能优化与文档验证项 / 0.5.7 模块结构重构项 / 0.5.8 0.5.7 复审批次”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，0.5.6 第五批见第 10 节，0.5.7 第六批见第 11 节，0.5.8 第七批见第 12 节；第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
+- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；0.5.6 第五批实施安全性能优化（磁盘拓扑缓存、cgroup 缓冲复用、TUI 无变化不复制/不重绘、异步结果按变化发布、7d 历史增量缓存、导出元数据索引），并按 2026-12-28 真实验证事实更新文档；0.5.7 第六批纯结构重构按职责拆分 `report.c`/`storage.c`/`collectors.c`/`daemon.c`/`ui.c`，不改变任何对外行为、格式、文案、TUI 输出或状态机语义，并更新 `docs/implementation.md`/`docs/testing.md`/本文件；0.5.8 第七批修复 0.5.7 只读复审（GPT 报告）确认的 2 个 P1 + 3 个 P2 + 3 个 P3（日报不确定投递、prep 无锁写入、关停持久化/预算/finalize 泄漏、恒定 GPU 曲线、关闭 stdio 的 curl 通道、有界流式读取与导出元数据索引/回退、自定义 storage dir 文档、Makefile 测试 main.d），同步文档与版本号，不做 GPT/codex 审查；`docs/architecture*.md` 保持逐字未改；版本号 0.5.8。
 - 安全说明：文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
 ## 总览
 
 | 分类 | 条目概况 | 性质 | 建议优先级 |
 |---|---|---|---|
-| 1. v0.4a 审查遗留 | 0.5.4 修复 4 个 P1、10 个 report/测试相关 P2 与 5 个 P3；0.5.5 修复剩余 4 个旧 P2（#3/#4/#7/#8；任务条目 #3/#4/#6/#7），16 个旧 P2 全部处理完 | 已确认代码缺陷（v0.4a merge 时接受为已知限制） | 已清零：无未决 P1/P2/P3 |
+| 1. v0.4a 审查遗留 | 0.5.4 修复 4 个 P1、10 个 report/测试相关 P2 与 5 个 P3；0.5.5 修复剩余 4 个旧 P2（#3/#4/#7/#8；任务条目 #3/#4/#6/#7）；0.5.7 只读复审另发现 2 个 P1 + 3 个 P2 + 3 个 P3，已在 0.5.8 修复（见第 12 节） | 已确认代码缺陷（v0.4a merge 时接受为已知限制；0.5.7 复审项为新增） | 历史项已处理；0.5.8 修复项由 fake curl/fixtures/注入时钟验证，真实主机行为仍待维护者复核 |
 | 2. 部署与运行观察 | 7 项（2026-12-28 核对；新增真实告警投递） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
 | 3. 真实环境未验证项 | 已验证 3 类（服务/日报/真实告警）；仍未验证多项 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
 | 4. 功能与架构缺口 | OOM 快照、事件 TUI、GPU 历史等 | backlog/有意取舍，非缺陷 | 低到中：按路线图 |
@@ -41,13 +41,13 @@
 | 更早已豁免（第 7–8 轮，扣除被重构消除的 1 个 P2） | 0 | 10 | 3 |
 | **合计（merge 时已接受为已知限制）** | **4** | **16** | **5** |
 
-即：0.5.4 修复全部 4 P1 + 6 P2 + 2 P3（第 10 轮新增）与旧 P2 #1/#8/#9、旧 P3 三项；0.5.5 修复最后 4 个旧 P2（#3 导出根身份竞态、#4 事件 JSON 垃圾后缀、#7 daemon sampling gap、#8 大服务 meta 批量 RSS，即任务条目 #3/#4/#6/#7）。历史合计 4 P1 + 16 P2 + 5 P3 已全部处理；无未决审查项。
+即：0.5.4 修复全部 4 P1 + 6 P2 + 2 P3（第 10 轮新增）与旧 P2 #1/#8/#9、旧 P3 三项；0.5.5 修复最后 4 个旧 P2（#3 导出根身份竞态、#4 事件 JSON 垃圾后缀、#7 daemon sampling gap、#8 大服务 meta 批量 RSS，即任务条目 #3/#4/#6/#7）。历史合计 4 P1 + 16 P2 + 5 P3 已全部处理；**但 0.5.7 只读复审另确认 2 个 P1 + 3 个 P2 + 3 个 P3，已在 0.5.8 修复，详见第 12 节；这些项仅经 fake curl/fixtures/注入时钟与故障注入测试验证，残余风险与真实验证缺口见第 12.3 节。**
 
 ### 1.2 最终第 10 轮 P1（4 项，0.5.4 已全部修复）
 
 审查对象：第 9 轮日期键控状态机重构后的 head `bd2e0f131acde3cb386d4a234997d1a8231a3c3e`。以下 4 项未被后续提交修复：
 
-1. **（0.5.4 已修复）`src/report.c:4772-4775` — curl 超时/无可用响应被当作可重试 `failed`。** `FEISHU_ASYNC_FAILED` 在正常轮询、
+1. **（0.5.4 已修复；0.5.8 进一步收紧分类）`src/report.c:4772-4775` — curl 超时/无可用响应被当作可重试 `failed`。** `FEISHU_ASYNC_FAILED` 在正常轮询、
    关停轮询和手动路径都按可重试失败处理；飞书可能已经接收，但重试会重复发送日报。只有确认未送达时才应记为 `failed`，
    否则应记为 `unknown`。
 2. **（0.5.4 已修复）`src/report.c:4463-4468` — 准备子进程在返回可用 header 前退出会无条件覆盖当天记录。** 父进程收到 `PREP_FAILED`
@@ -247,7 +247,7 @@
 
 ## 6. 后续跟进与优先级建议
 
-- **剩余代码缺陷（无未决 P1/P2/P3）**：0.5.4 已修复日报状态机 4 个 P1、第 10 轮 6 个 P2/2 个 P3 与 report 相关旧 P2 #1/#8/#9/测试 P3；
+- **历史代码缺陷（0.5.4/0.5.5 项已修复；0.5.7 复审新增项在 0.5.8 修复但未真机复核）**：0.5.4 已修复日报状态机 4 个 P1、第 10 轮 6 个 P2/2 个 P3 与 report 相关旧 P2 #1/#8/#9/测试 P3；
   0.5.5 已修复最后 4 个旧 P2：#3（history 导出根身份竞态）、#4（事件 JSON 垃圾后缀完整校验）、#7（daemon sampling gap）、
   #8（大服务 meta 批量内存），对应任务条目 #3/#4/#6/#7；`report.c` 拆分仍为后续工程任务。
 - **运行与运维（近期可做）**：合并 0.5.6 后按需将 `/usr/local/bin/mtrtool` 与 systemd daemon 从 0.4.0 手工升级到 0.5.6，
@@ -510,3 +510,73 @@
   `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test` 全量通过（117 tests，0 failures，无 sanitizer
   报告）；`git diff --check` 通过、工作区干净、无真实密钥；测试仅用临时目录/fixtures/fake curl/注入时钟。
 - 只做本地与 GitHub Actions `build-test` 验证；远端 CI run 结果记录在 PR 中。未做 GPT/codex 审查。
+
+## 12. v0.5.8（第七批）0.5.7 只读复审发现项修复
+
+以下为分支 `ottolsq/mtrtool-rereview-fixes` 在 `main` `02f9f3bbe00af8bd7b7c6fa4cf267ce9ce142b22`（0.5.7，PR #15）基础上完成的修复；来源为 GPT 只读复审 0.5.7 报告，确认 2 个 P1 + 3 个 P2 + 3 个 P3。**未做 GPT/codex 审查**；`docs/architecture*.md` 未改；版本号 0.5.8；二进制仍为 346,528 B（≤350,000 B）。
+
+### 12.1 已修复项（逐条对应第 1 节与复审报告）
+
+- **P1 不确定投递不再被判可重试失败**：`feishu.c` 中 curl 退出码 80（SSL shutdown）从“确定失败”列表移除；
+  HTTP 状态仅明确 4xx 拒绝（408 除外）视为确定未送达，5xx 网关/上游错误与 3xx/1xx 归为不确定；200 响应仅完整
+  JSON 且数值非零 `code`/`StatusCode`（如 11232/19006）为明确业务拒绝。手动 `report --send`、daemon 正常轮询与
+  关停取消三入口共用 `feishu_last_failure_definite()`，不确定结果统一写入 `status=unknown`、不自动重发并返回
+  `pending_unconfirmed`。旧 HTTP 500 测试已改为期望 `unknown`；新增 fake curl 覆盖 502/504/curl exit 80/超时/
+  空响应/部分 JSON 与 11232 重试成功，并验证 CLI 退出码/提示、同日记再次发送被抑制与 daemon 不重试。
+  本节**更正**第 8.1 节旧描述“明确非 2xx HTTP 即 failed”：只有明确 4xx 拒绝才算确定失败。
+- **P1 prep 异常退出不绕过 `report.lock`**：测试 hook 移至锁 fd 交接之前（`MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER`，
+  仅测试构建生效）；父进程未确认持有 `report.lock` 时 `report_prep_ensure_lock()` 先尝试重新取得同一把非阻塞锁，
+  成功才启动 `PREP_FAILED` finalizer，否则只在结果/日志记录诊断并释放本地状态，不读写日期记录。新增并发测试：
+  prep 在交接前退出，同时手动 `report --send` 持锁提交 `intent`/`delivered`，验证父进程不无锁覆盖、证据保持
+  `delivered`、重启后同日不重发。
+- **P2 关停持久化确认、预算与泄漏**：finalizer 日期记录在 `renameat` 后只有目录 `fsync` 成功才发送 stage-4 持久化
+  确认；关停只接受该确认（或完整 proof/done），不再仅凭重读可见记录判成功。移除了父进程同步持久化回退：finalizer
+  启动失败在约 100 ms 有界重试后返回 `STORAGE_ERR_IO`（daemon 退出 1）并保留磁盘 intent/证据；总等待预算约 3 s
+  （含事件收尾预算）；所有失败/终止出口都释放 finalize 分配与 fd（LSan 无泄漏）。新增目录 `fsync` 失败/延迟超过
+  预算、finalizer 启动失败叠加慢 `fsync`、失败出口 LSan 与预算测试；旧“同步兜底成功”测试更新为安全失败语义。
+  本节**更正**第 8.1 节旧描述“同步关停兜底持久化”：0.5.8 起父进程不再同步写日期记录。
+- **P2 恒定 GPU 读数保留实时曲线**：每次完成的 GPU 观测（含相同数值）都推进 `gpu_timestamp` 并置
+  `METRICS_UPDATE_GPU`，ring 持续有新样本；TUI 对仅 GPU 且可见值未变的样本不单独重绘（保留性能优化）；
+  真实探测失败/超时清空字段并写入 NAN 缺口。更新 `collectors_gpu_publish_change` 旧时间戳断言，新增恒定 fake GPU
+  超过一个显示窗口仍有曲线样本及失败产生缺口的测试。
+- **P2 关闭 stdin/stdout/stderr 时 curl 通道正常**：`job_start()` 在子进程安装目标 fd 前先把配置/载荷/输出/错误
+  源 fd 以 `F_DUPFD_CLOEXEC` 移到 ≥8，再 `dup2` 到 0–3 并显式清 `FD_CLOEXEC`，关闭源 fd 与所有 ≥4 的父进程 fd。
+  新增测试分别在 fork 子进程关闭 fd 0/1/2 后发送，fake curl 均读到配置（`-K -`）与 `/dev/fd/3` 载荷并成功。
+- **P3 有界流式行长与导出元数据索引**：新增 `util_read_line_bounded()`/`util_read_line_clean()`（排空超长行、保留
+  NUL/行长上限语义），config、JSONL 事件、state、mounts/services TSV 改用它，避免 `getline` 先把畸形大行整行读入
+  RSS；mounts/services 元数据解析改为逐行流式且批量索引设行数/字节上限（默认 4096 行 / 2 MiB，超限返回错误并由
+  `history.c` 回退到按 key 查询），单 series 导出始终按需查询不加载整张元数据表。新增 2 MiB 超长行（config/
+  events/state/TSV）跳过/后续有效行测试、单/多 series 导出与索引上限回退 CSV 逐字节一致测试、索引边界测试。
+- **P3 自定义 storage dir 与 systemd `ProtectSystem=strict`**：在 `systemd/mtrtool.service` 头部与 `ReadWritePaths`
+  注释、README/README.zh-CN 和 `docs/implementation.md` 说明 `[storage] dir` 或 `MTRTOOL_STORAGE_DIR` 指向
+  `/var/lib/mtrtool` 之外时需通过 unit drop-in 增加 `ReadWritePaths=<dir>`（或调整 `StateDirectory`），目录归属
+  `User=ubuntu` 且 `0700`；**默认 unit 加固保持不变**。未安装系统 unit 实机验证（见 12.3）。
+- **P3 Makefile 测试 CLI 头文件依赖**：`-include` 纳入 `$(TEST_MAIN_OBJ:.o=.d)`（`build/test_obj/main.d`）；实测先构建
+  `build/mtrtool_test` 后 `make -n -W src/common.h build/mtrtool_test` 会重编 `build/test_obj/main.o`。
+- **文档/版本**：版本号升级 0.5.8（`common.h`/`i18n.c help.about`/README/测试断言同步）；更新 `docs/implementation.md`、
+  `docs/testing.md`、`CHANGELOG.md`、本文件；移除“无未决 P1/P2/P3”“同步关停兜底”等过度陈述；README 预算与
+  `make check-docs` 保持通过。
+
+### 12.2 本地验证（最终候选提交、干净工作区）
+
+- `make clean && make`：零警告（`-Wall -Wextra -Werror`），链接仅 `-lncursesw -lcrypto -lm`；发布二进制 **346,528 B**
+  （≤350,000 B；与 0.5.6/0.5.7 相同）。
+- `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test`：全量通过（121 tests，约 37.2 万 checks）、
+  0 failures、无 sanitizer/LSan 报告（含新增 0.5.8 回归测试）。
+- `make check-docs` 通过；`git diff --check` 通过；`docs/architecture*.md` 未改；无真实密钥；工作区干净；
+  新分支正常 push 并创建 PR；等待 GitHub Actions 新 run `build-test` SUCCESS（run id/URL 记录在 PR 正文）。
+- `make -n -W src/common.h build/mtrtool_test` 验证 `build/test_obj/main.o` 重编。
+
+### 12.3 残余风险与未验证项（如实记录）
+
+- **关停持久化仍不是无条件的“3 秒完全保证”**：其为有界等待（约 3–3.3 s，受调度/慢速存储与事件收尾预算影响）；
+  目录 `fsync` 卡住/失败时关停会返回 `STORAGE_ERR_IO` 并由 daemon 退出 1，保留最后持久化记录（可能是可见但未确认的
+  `delivered` 等），运维需按第 7 节人工规则核实；真实慢 `fsync`/掉电/文件系统故障只用测试 hook 模拟，未在维护者
+  主机做内核级故障注入。finalizer 启动失败时父进程不会同步补写，因此该次状态转换可能停留在 `intent`，恢复正常后
+  仍需人工核实（这是保守取舍，不是自动重发）。
+- **真实 Feishu/systemd/GPU/7d 未实测**：502/504/exit 80/11232 等分类仅由 fake curl 验证，真实飞书网关行为、真实
+  网络 TLS shutdown 与真实 systemd 关停时序仍待维护者实机确认；自定义 storage dir 的 unit drop-in 仅文档说明与
+  离线 `systemd-analyze verify` 检查，未实际安装运行；GPU 恒定/失败曲线仅由 fake `nvidia-smi` 验证，真实 NVIDIA/AMD
+  硬件与热插拔未测；7 天留存与 7d 长时间历史仍待真实运行。
+- **0.5.7 复审项未做独立外审**：按要求不做 GPT/codex 审查；本批修复与测试由实现者自检完成，结论仅代表本地
+  sanitizer/CI 证据，最终放行建议由维护者复核。

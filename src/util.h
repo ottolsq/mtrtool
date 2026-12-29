@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/types.h>
 
 #ifdef __cplusplus
@@ -149,6 +150,28 @@ const char *util_test_env(const char *name);
  */
 int util_child_arm_parent_death(pid_t parent_pid);
 void util_close_fds_from(int first);
+
+/*
+ * Bounded line reader for config/JSONL/state/TSV files. Reads one line from
+ * fp into buf (bufsz bytes), storing at most max_bytes bytes and draining the
+ * remainder of an overlong line without retaining it in memory. Embedded NUL
+ * bytes are preserved in buf and counted in *len. Returns 1 when a line (or
+ * an unterminated final line) was read, 0 at clean EOF with no bytes, or -1
+ * on a read error. *too_long is set when the physical line exceeded
+ * max_bytes (bytes are still drained), and *had_newline when the line ended
+ * with '\n'. buf is always NUL-terminated at buf[*len] (clamped to bufsz - 1).
+ */
+int util_read_line_bounded(FILE *fp, char *buf, size_t bufsz,
+                           size_t max_bytes, size_t *len, int *too_long,
+                           int *had_newline);
+
+/*
+ * Convenience wrapper for state/TSV readers: returns 1 with a non-empty,
+ * valid line (trailing CR/LF trimmed) in buf and *len, 2 when the line must
+ * skipped (overlong, embedded NUL or blank), 0 at clean EOF, or -1 on error.
+ */
+int util_read_line_clean(FILE *fp, char *buf, size_t bufsz,
+                         size_t max_bytes, size_t *len);
 
 /* Set FD_CLOEXEC on fd; returns 0 on success, -1 on fcntl error. */
 int util_set_cloexec(int fd);

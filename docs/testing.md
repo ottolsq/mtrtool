@@ -20,7 +20,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   (`-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fPIE -pie -Wl,-z,relro,-z,now,-z,noexecstack`),
   `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36; `NO_DT_RELR=1` opt-out) and production stripping
   (`-Wl,-s`), and links only `-lncursesw -lcrypto -lm`. It should build with zero warnings and no new runtime
-  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7 keeps 346,528 B; see
+  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7/0.5.8 keep 346,528 B; see
   the v0.5.6 batch below for local performance benchmarks).
 - `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
   lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
@@ -37,8 +37,10 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   `-fsanitize=address,undefined,float-cast-overflow`; when supported, test objects and `build/mtrtool_test` are built
   with those sanitizers (`-fno-omit-frame-pointer -g`) and the full suite should pass with no sanitizer reports.
   When unsupported, it falls back to a plain build.
-- Both object trees use `-MMD -MP` and include generated `.d` files; changing a header is verified with
-  `make -n SANITIZE=0 -W src/metrics.h all` (affected objects recompile instead of reporting nothing to be done).
+- Both object trees use `-MMD -MP` and include generated `.d` files, including `build/test_obj/main.d` for the test
+  CLI; changing a header is verified with `make -n SANITIZE=0 -W src/metrics.h all` and (0.5.8)
+  `make -n -W src/common.h build/mtrtool_test` (affected objects including `build/test_obj/main.o` recompile instead
+  of reporting nothing to be done).
 - Test fixtures come from `tests/fixtures/`; temporary test data lives under `build/test_tmp/mtrtool_XXXXXX` inside the
   workspace. The suite prints a summary (`Total: N tests, N checks, N failures` / `RESULT: PASS|FAIL`) and exits
   non-zero on any failure.
@@ -62,12 +64,16 @@ Never set these in production. They are compiled out of the production binary: o
   export, and report timing; `MTRTOOL_TEST_REPORT_PREP_DELAY_MS` — delay async report preparation.
 - Scheduling/barrier hooks: `MTRTOOL_TEST_STATE_LOAD_DELAY_MS`, `MTRTOOL_TEST_STATE_LOAD_BARRIER`,
   `MTRTOOL_TEST_RECEIPT_DELAY_MS`, `MTRTOOL_TEST_RECEIPT_BARRIER`, `MTRTOOL_TEST_FINALIZE_BARRIER`,
-  `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`, `MTRTOOL_TEST_PREP_INTENT_BARRIER`.
+  `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`, `MTRTOOL_TEST_PREP_INTENT_BARRIER`,
+  `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` (0.5.8: exits after acquiring `report.lock` but before lock-fd handoff; a
+  non-`1` value is treated as a marker path), `MTRTOOL_TEST_PREP_LOCK_FD_DELAY_MS`,
+  `MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS`.
 - Fault hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`, `MTRTOOL_TEST_APPEND_DIR_BARRIER`,
   `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`, `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`,
   `MTRTOOL_TEST_DAEMON_META_STATS` (bounded service-meta batch stats),
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
-  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`.
+  `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`,
+  `MTRTOOL_TEST_META_INDEX_MAX_ROWS` / `MTRTOOL_TEST_META_INDEX_MAX_BYTES` (0.5.8 index fallback limits).
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
@@ -234,7 +240,7 @@ notes/PR history for every individual case):
   uses completion time (real clock).
 - Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
   uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
-  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.7`).
+  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.8`).
 
 ### Fourth review-fix batch (v0.5.5): remaining P2s, size and docs guard
 
@@ -279,8 +285,10 @@ notes/PR history for every individual case):
 - Export metadata index (`storage_meta_index_behavior`): malformed/duplicate TSV rows keep first-valid-row-wins,
   service/mount index lookups match old lookup semantics, wrong-kind/invalid-hash rejection, and empty-meta index returns
   found=0 without error.
-- Async publishing (`collectors_gpu_publish_change`): first GPU result publishes; a second identical result does not set
-  `METRICS_UPDATE_GPU`/timestamp; a changed value publishes again at the next GPU deadline.
+- Async publishing (`collectors_gpu_publish_change`): first GPU result publishes; a changed value publishes again at
+  the next GPU deadline; 0.5.8 updates the old identical-result suppression expectation: every completed observation
+  advances the GPU timestamp/update mask so constant values keep fresh ring samples, while redraw remains throttled;
+  real probe failure clears fields and inserts a NAN gap.
 - Local benchmarks (temporary harness, fixtures/fake helper/injected clocks; not committed): 256 disks+1024 invalid lines
   5.892→1.198 ms/sample; 100/1,000/4,096 services 2.418/27.584/106.870→1.636/18.094/72.836 ms/sample with per-sample
   allocations 102/1002/4098→0; mount steady publish 0.041→0.010 ms/call; 7d 120,961-record UI host load 22.15→0.36 ms
@@ -302,7 +310,7 @@ notes/PR history for every individual case):
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.7` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.8` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -326,7 +334,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.7` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.8` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -392,3 +400,33 @@ notes/PR history for every individual case):
   local temporary-harness benchmarks listed in the v0.5.6 section); remote GitHub Actions `build-test` result is
   recorded in the PR. Real host 7d history latency, disk hotplug/recreate and long-run cache stability remain
   maintainer-host follow-ups.
+
+### 0.5.7 re-review fix batch (v0.5.8)
+
+- **Uncertain delivery (`report_round11_failure_classification`, `report_attempt_and_cli`):** fake-curl cases for
+  HTTP 502/504, curl exit 80 (TLS shutdown), timeout, empty/partial response and explicit business rejection
+  (`code=11232`) assert `status=unknown` vs retryable `failed`, error wording, same-day suppression, daemon async
+  refusal without another curl call, CLI exit 1/unconfirmed stderr, and shutdown-cancel classification; the old HTTP
+  500 expectation was updated from `failed`/fail-count to `unknown`/no fail count.
+- **Prep handoff lock race (`report_prep_handoff_lock_race`):** `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` terminates the
+  prep worker before lock-fd handoff while a concurrent manual `report --send` holds `report.lock` and commits
+  intent/delivered; asserts the parent records only a diagnostic (no un-locked date-record write/finalizer), keeps
+  evidence delivered, releases its state, and a restart same day does not resend. New lifecycle/leak checks assert
+  `ctx.finalize == NULL`/`in_flight == 0` on failure exits (LSan clean).
+- **Shutdown durability/budget (`report_shutdown_durability_058`, `report_round11_timestamps_and_shutdown_budget`):**
+  directory-`fsync` failure after `renameat` and stuck `fsync` delay beyond the budget return `STORAGE_ERR_IO` within
+  the bounded wait even when the renamed record is visible; finalizer launch failure with a slow-`fsync` hook does not
+  run slow parent persistence, keeps the `intent` record, exits 1 within budget; normal slow receipt within budget
+  still succeeds and recovery backfills state.
+- **GPU live series (`collectors_gpu_publish_change`):** updated timestamp/update assertions plus constant fake GPU
+  over >20 s window retaining finite `ui_series_build_live` samples and a failing probe producing a NAN ring gap.
+- **Closed stdio curl channels (`feishu_closed_stdio_channels`):** forked children close fd 0/1/2 before
+  `feishu_send_test`; fake curl logs config (`-K -`) and `/dev/fd/3` payload and the send succeeds each time.
+- **Bounded reads/index fallback (`storage_bounded_meta_index_058`):** 2 MiB overlong lines in config/events/state/
+  metadata TSV are rejected or skipped while later valid entries load; single vs multi-series mount/service export
+  CSV is byte-identical with index row/byte limits and fallback; index load limit errors/empty output and lookups
+  verified.
+- **Verification:** `make clean && make` zero warnings and binary 346,528 B; sanitizer `make test` passes all 121 tests
+  (~37.2 万 / 372k checks) with 0 failures and no sanitizer/LSan reports; `make check-docs` and `git diff --check` pass;
+  `make -n -W src/common.h build/mtrtool_test` recompiles `build/test_obj/main.o`. GitHub Actions `build-test`
+  result is recorded in the PR.

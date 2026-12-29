@@ -14,12 +14,6 @@ typedef struct {
 } storage_dbuf_t;
 
 typedef struct {
-    char **cols;
-    size_t count;
-    size_t cap;
-} storage_tsv_fields_t;
-
-typedef struct {
     char (*keys)[STORAGE_HASH_HEX_SIZE];
     unsigned char *used;
     size_t cap;
@@ -69,9 +63,6 @@ void storage_dbuf_append_double_c(storage_dbuf_t *b, const char *fmt,
 void storage_tsv_escape_into(storage_dbuf_t *b, const char *s);
 void storage_tsv_unescape_into(const char *src, size_t len, char *out,
                                size_t outsz);
-int storage_load_tsv_at(int dirfd, const char *name,
-                        storage_tsv_fields_t **out_rows, size_t *out_count);
-void storage_free_tsv_rows(storage_tsv_fields_t *rows, size_t count);
 void storage_cleanup_set_free(storage_cleanup_hash_set_t *set);
 int storage_cleanup_set_contains(const storage_cleanup_hash_set_t *set,
                                  const char *hash);

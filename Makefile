@@ -79,4 +79,4 @@ test: check-docs $(TEST_BIN) $(TEST_MTRTOOL) mtrtool
 clean:
 	rm -rf build mtrtool
 
--include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
+-include $(OBJS:.o=.d) $(TEST_OBJS:.o=.d) $(TEST_MAIN_OBJ:.o=.d)

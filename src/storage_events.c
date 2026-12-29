@@ -497,26 +497,28 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                 if (stats) stats->files_unreadable++;
             } else {
                 if (stats) stats->files_opened++;
-                char *line = NULL;
-                size_t cap = 0;
-                ssize_t nread;
-                while ((nread = getline(&line, &cap, fp)) != -1) {
+                char line[STORAGE_LINE_MAX + 1];
+                for (;;) {
+                    size_t nread = 0;
+                    int too_long = 0, had_nl = 0;
+                    int rr = util_read_line_bounded(
+                        fp, line, sizeof(line), STORAGE_LINE_MAX, &nread,
+                        &too_long, &had_nl);
+                    if (rr <= 0) break;
                     /* A trailing fragment without a newline is an
                        interrupted write, not a complete event record. */
-                    int complete =
-                        (nread > 0 && line[nread - 1] == '\n');
-                    if (!complete) break;
+                    if (!had_nl) break;
                     /* Reject overlong event lines as a whole (never parse a
                        truncated prefix) and skip embedded-NUL lines. */
-                    if ((size_t)nread > STORAGE_LINE_MAX) {
+                    if (too_long || nread > STORAGE_LINE_MAX) {
                         if (stats) stats->lines_rejected++;
                         continue;
                     }
-                    /* Validate the full getline buffer before passing a C
+                    /* Validate the full bounded line buffer before passing a C
                        string to callbacks: embedded NUL bytes could truncate
                        a binary/corrupt line into an apparently valid JSON
                        prefix (e.g. object + NUL + garbage). */
-                    if (memchr(line, '\0', (size_t)nread) != NULL) {
+                    if (memchr(line, '\0', nread) != NULL) {
                         if (stats) stats->lines_rejected++;
                         continue;
                     }
@@ -536,13 +538,11 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                     if (stats) stats->records_read++;
                     int crc = cb(line, user);
                     if (crc != 0) {
-                        free(line);
                         fclose(fp);
                         close(efd);
                         return crc;
                     }
                 }
-                free(line);
                 if (ferror(fp)) {
                     scan_incomplete = 1;
                     if (stats) stats->files_unreadable++;
@@ -568,11 +568,6 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
 void storage_state_init(storage_state_t *st) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
-}
-
-static void trim_eol(char *s) {
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = '\0';
 }
 
 /* State dates are persisted as YYYY-MM-DD; invalid/corrupt values must be
@@ -618,16 +613,14 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
         }
         if (ms > 0) usleep((useconds_t)ms * 1000u);
     }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread;
+    char line[STORAGE_STATE_LINE_MAX + 1];
     int rc = STORAGE_OK;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if ((size_t)nread > STORAGE_STATE_LINE_MAX ||
-            memchr(line, '\0', (size_t)nread) != NULL) {
-            continue;
-        }
-        trim_eol(line);
+    for (;;) {
+        size_t nread = 0;
+        int rr = util_read_line_clean(fp, line, sizeof(line),
+                                      STORAGE_STATE_LINE_MAX, &nread);
+        if (rr <= 0) break;
+        if (rr == 2) continue;
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = '\0';
@@ -661,7 +654,6 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
         }
     }
     if (ferror(fp)) rc = STORAGE_ERR_IO;
-    free(line);
     fclose(fp);
     return rc;
 }
