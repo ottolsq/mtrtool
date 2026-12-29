@@ -7,9 +7,9 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
 `/proc`, `/sys`, cgroup v2 and filesystem stats, and never kills processes or changes services.
 
 ## Current status
-- **Version 0.5.6:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
+- **Version 0.5.7:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
   merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts;
-  performance batch (disk/cgroup caches, TUI no-change redraw, incremental 7d history, export metadata index), 338 KB binary, `make check-docs` + CI.
+  performance optimizations and 0.5.7 module refactor (report/storage/collectors/daemon/ui split), 338 KB binary, `make check-docs` + CI.
 - **Validated vs pending:** tests use fake curl, injected clocks and fixtures; systemd service (2026-12-23) and daily Feishu reports (12-26/12-28 retries)
   and real alerts (12-27 CRIT+recovery) verified; pending: 7-day retention, GPU/TTY, 7d history, new unit. See [docs/known-issues.md](docs/known-issues.md).
 
@@ -30,7 +30,7 @@ make test                  # check-docs + tests (ASan+UBSan+float-cast-overflow 
 ```
 
 Notes: `make test` runs from repo root (fixtures `tests/fixtures/`, temp `build/test_tmp/`) and builds `build/mtrtool_test`
-(`-DMTRTOOL_TEST_HOOKS`) plus production `./mtrtool`; `--help`/`--version` (`mtrtool 0.5.6`) need no TTY. Default `storage.dir` needs
+(`-DMTRTOOL_TEST_HOOKS`) plus production `./mtrtool`; `--help`/`--version` (`mtrtool 0.5.7`) need no TTY. Default `storage.dir` needs
 write access (temp `[storage] dir` or `enabled=false`); exit codes: [docs/implementation.md](docs/implementation.md).
 
 TUI keys: `1`–`5` pages (System / Network & GPU / Disks / Disk IO / Services), `←/→` range 1h/24h/7d, `↑/↓` select/scroll, `l` language,
@@ -136,11 +136,11 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 ## Known limitations
 - Verified since 2026-12-23: systemd service, daily Feishu delivery (12-26/12-28 retries) and real alerts (12-27 CPU CRIT+recovery);
   pending: 7-day retention, GPU, real TTY, 7d history, clock rollback/midnight and new systemd sandbox. GPU history is live-only; no backfill;
-  known issues/tech debt (no open P2 + runtime/backlog; 0.5.2–0.5.6): [docs/known-issues.md](docs/known-issues.md).
+  known issues/tech debt (no open P2 + runtime/backlog; 0.5.2–0.5.7): [docs/known-issues.md](docs/known-issues.md).
 
 ## Roadmap and documentation
 - **Next:** event-log enhancements, Docker name mapping, nftables/cloud bandwidth, multi-host, Web UI (separate design). Past: v0.1 skeleton,
-  v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0–0.5.6); see [CHANGELOG.md](CHANGELOG.md).
+  v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0–0.5.7); see [CHANGELOG.md](CHANGELOG.md).
 
 Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (v0.4 design),
 [implementation.md](docs/implementation.md) (storage/daemon/report/export/TUI/env), [testing.md](docs/testing.md) (tests/PTY/env),

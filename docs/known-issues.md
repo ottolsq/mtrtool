@@ -1,11 +1,11 @@
 # mtrtool 已知问题与技术债
 
-- 记录日期：2026-12-28
-- 适用版本：0.5.6（第五批性能优化与文档真实验证分支，基于 `main` `92168dc4d2dace5d64b5446d26f86d50f4738862`，0.5.5 PR #13 已合并）
+- 记录日期：2026-12-29
+- 适用版本：0.5.7（第六批模块结构重构分支，基于 `main` `b6e58a73d13c5c0df209915ee2c06ab672287a15`，0.5.6 PR #14 已合并）
 - 来源：v0.4a 审查遗留取自 `/home/ubuntu/.orca/bots/bot-architect/memory/mtrtool-v0.4a-unresolved-review.md`
   （本地审查记录，未入库）；部署/运行观察与真实验证状态来自 2026-12-28 对当前维护者主机的只读核对（含 12-27 真实告警投递与 12-28 日报失败重试成功）；其余缺口来自代码/文档盘点与路线图取舍。
-- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项 / 0.5.6 性能优化与文档验证项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，0.5.6 第五批见第 10 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
-- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；0.5.6 第五批实施安全性能优化（磁盘拓扑缓存、cgroup 缓冲复用、TUI 无变化不复制/不重绘、异步结果按变化发布、7d 历史增量缓存、导出元数据索引），并按 2026-12-28 真实验证事实更新文档；`docs/architecture*.md` 保持逐字未改；版本号 0.5.6。
+- 状态说明：本文按“已确认代码缺陷 / 运行观察 / 未验证项 / 功能与架构 backlog / 工程流程债 / PR #11 已修复项 / 0.5.4 日报状态机修复项 / 0.5.5 剩余 P2 与体积/文档护栏修复项 / 0.5.6 性能优化与文档验证项 / 0.5.7 模块结构重构项”分区，并标注日期、适用版本与来源/状态；0.5.2/0.5.3（PR #11）见第 7 节，0.5.4 第三批见第 8 节，0.5.5 第四批见第 9 节，0.5.6 第五批见第 10 节，0.5.7 第六批见第 11 节，第 1/2 节对应条目已标注已修复/缓解状态，未标注条目仍未解决。
+- 变更范围：PR #10 为纯文档整理（0.5.1）；PR #11（0.5.2/0.5.3）更新代码、测试、systemd unit 与文档并合并本文件；0.5.4 第三批修复 `src/report.c` 日报状态机、相关 report 边界与测试并更新文档；0.5.5 第四批修复剩余 4 个旧 P2、二进制体积（DT_RELR/hardening）、新增 `make check-docs` 与最小 GitHub Actions CI，并在首次远端 CI 暴露 report 子进程 fd 0 问题后修复并更新文档；0.5.6 第五批实施安全性能优化（磁盘拓扑缓存、cgroup 缓冲复用、TUI 无变化不复制/不重绘、异步结果按变化发布、7d 历史增量缓存、导出元数据索引），并按 2026-12-28 真实验证事实更新文档；0.5.7 第六批纯结构重构按职责拆分 `report.c`/`storage.c`/`collectors.c`/`daemon.c`/`ui.c`，不改变任何对外行为、格式、文案、TUI 输出或状态机语义，并更新 `docs/implementation.md`/`docs/testing.md`/本文件；`docs/architecture*.md` 保持逐字未改；版本号 0.5.7。
 - 安全说明：文档中不包含任何真实 webhook 或 secret；测试仅使用 fake curl、fixture 与注入时钟。
 
 ## 总览
@@ -16,7 +16,7 @@
 | 2. 部署与运行观察 | 7 项（2026-12-28 核对；新增真实告警投递） | 运行观察/运维事项，非代码缺陷 | 中：按需升级与观察 |
 | 3. 真实环境未验证项 | 已验证 3 类（服务/日报/真实告警）；仍未验证多项 | 环境/场景覆盖缺口 | 中：维护者择机验证 |
 | 4. 功能与架构缺口 | OOM 快照、事件 TUI、GPU 历史等 | backlog/有意取舍，非缺陷 | 低到中：按路线图 |
-| 5. 工程质量与流程债 | 0.5.5 已补最小 CI、`make check-docs` README 预算/链接护栏；CI 已在 GitHub Actions 远端通过；大文件拆分仍是后续工程任务 | 工程流程债 | 低到中：按需拆分 |
+| 5. 工程质量与流程债 | 0.5.5 已补最小 CI、`make check-docs` README 预算/链接护栏；CI 已在 GitHub Actions 远端通过；0.5.7 已按职责拆分 report/storage/collectors/daemon/ui 五个最大文件，feishu/history/ui_data 等仍待后续拆分 | 工程流程债 | 低到中：按需拆分 |
 
 ## 1. v0.4a 审查遗留（代码缺陷，最高优先）
 
@@ -232,8 +232,15 @@
   已在 GitHub Actions 远端执行（首次 run `52213302720` 暴露的 report 子进程 fd 0 问题已修复，修复后 `build-test` 通过）。
 - **README 长度/格式护栏（0.5.5 已补齐）**：新增 `make check-docs`（`scripts/check_docs.py`，同时作为 `make test` 依赖），强制
   README.md ≤150 行/≤12,000 B/单行≤160 字符、README.zh-CN.md ≤152 行/≤12,100 B/单行≤160 字符，并检查 README/docs/CHANGELOG 本地链接目标存在。
-- **大文件维护成本**：`src/` 约 29.4k 行（`src/*.c` 实测 26,673 行，另有头文件约 2.7k 行），其中 `report.c` 6,375、`storage.c` 4,050、`collectors.c` 3,276、`ui.c` 2,382；
-  测试约 23.6k 行（`tests/test_unit.c` 实测 23,606 行）。状态机与存储/UI 逻辑集中，评审与修改成本高，后续可考虑按职责拆分（尤其是 `report.c`）。
+- **大文件维护成本（0.5.7 已拆分五个最大文件）**：0.5.7 按职责拆分原 `report.c` 6,390 → `report.c` 623 /
+  `report_generate.c` 1,027 / `report_state.c` 2,076 / `report_async.c` 2,695（+ `report_internal.h` 144）；
+  `storage.c` 4,463 → `storage.c` 1,822 / `storage_codec.c` 340 / `storage_history.c` 834 / `storage_meta.c` 835 /
+  `storage_events.c` 693（+ `storage_internal.h` 80）；`collectors.c` 3,605 → `collectors.c` 1,264 /
+  `collectors_cgroup.c` 888 / `collectors_disk.c` 1,257（+ `collectors_internal.h` 296）；`daemon.c` 1,846 →
+  `daemon.c` 790 / `daemon_history.c` 998（+ `daemon_internal.h` 135）；`ui.c` 2,379 → `ui.c` 1,018 /
+  `ui_draw.c` 1,300（+ `ui_internal.h` 119）。当前 `src/*.c` 最大单文件为 `report_async.c` 2,695 行（拆分前最大 6,390 行）；
+  仍待后续拆分：`feishu.c` 1,985、`history.c` 1,298、`ui_data.c` 1,086 及若干 800–1,000 行模块。测试约 23.6k 行
+  （`tests/test_unit.c` 实测 23,606 行）。
 - **架构文档未覆盖 0.5.x TUI 细节**：`docs/architecture.md` 与 `docs/architecture-v0.4.md` 按约定保持逐字不变，因此未描述 v0.4b/0.5.x 五页 TUI 细节；
   当前实现细节记录在 `docs/implementation.md`，测试说明在 `docs/testing.md`。
 - **README 旧表述历史**：旧版 README 中的“真实 systemd／飞书投递未验证”等表述已按第 3 节与本次同步更新；历史 PR 或文档片段如仍出现，以第 3 节为准。
@@ -252,7 +259,8 @@
 - **Backlog（非缺陷，按需排期）**：OOM/压力现场快照、TUI 事件页/告警标记、服务页历史、GPU 历史（含存储格式版本/迁移）、
   Docker 容器名映射、精确公网/内网带宽口径、配置热加载与 `mtrtool doctor`、多告警通道、多机/Web UI（另行设计）。
 - **工程质量**：0.5.5 已引入最小 GitHub Actions CI 与 `make check-docs`（README 预算 + 本地链接护栏），首次远端 CI 暴露的 report fd 0 问题已修复并通过；
-  0.5.6 已完成性能热点优化与 2026-12-28 真实验证文档更新（见第 10 节）；后续评估拆分 `report.c` 等大文件，并在不破坏
+  0.5.6 已完成性能热点优化与 2026-12-28 真实验证文档更新（见第 10 节）；0.5.7 已完成 report/storage/collectors/daemon/ui
+  五个大文件按职责拆分（见第 11 节），后续按需拆分 `feishu.c`/`history.c`/`ui_data.c` 等剩余较大模块，并在不破坏
   “架构文档逐字不变”约定的前提下继续把实现细节维护在 `docs/implementation.md`。
 - 0.5.4 已按优先级修复日报状态机与 report 相关边界/测试条目（见第 8 节）；0.5.5 已修复剩余旧 P2、二进制超预算与文档护栏/CI（见第 9 节）；
   0.5.6 已按 2026-12-28 核对结果把真实告警与 12-28 日报失败重试记为已验证并完成性能优化（见第 10 节）。
@@ -462,3 +470,43 @@
 - **未验证**：以上基准均为本地 fixtures/fake helper/注入时钟与 2 核沙箱实测，不构成维护者主机实机性能数据（主机仍运行
   0.4.0）；真实 7d 历史量下的 TUI 主线程延迟、真实恶意/热插拔磁盘、真实磁盘拓扑与长期缓存稳定性、真实 systemd 新 unit
   沙箱与 7 天留存清理（12-30 左右到点）均待维护者实机复核。
+
+## 11. v0.5.7（第六批）模块结构重构
+
+以下为分支 `ottolsq/mtrtool-refactor` 在 0.5.6（`main` `b6e58a73d13c5c0df209915ee2c06ab672287a15`，PR #14）基础上完成的
+纯结构重构；只做代码搬迁、模块边界整理与最小内部头文件/符号可见性调整，未改变对外行为、CLI、配置、存储/事件格式、
+日志/文案、TUI 输出、状态机语义或性能特征，未做 GPT/codex 审查。
+
+### 11.1 已完成拆分（按职责，前后行数）
+
+- `report.c` 6,390 → `report.c` 623（CLI/`report_attempt`/启动对账/对外 API 与调度）、`report_generate.c` 1,027
+  （报告数据读取/聚合/文本渲染）、`report_state.c` 2,076（日期记录/legacy `report.pending`/receipt/回填与状态转换）、
+  `report_async.c` 2,695（async prep/send/finalize 生命周期与 IPC/锁 fd），以及私有 `report_internal.h` 144。
+- `storage.c` 4,463 → `storage.c` 1,822（根目录身份/锁/清理/原子写/公共入口）、`storage_codec.c` 340（定长二进制
+  header/记录编解码/哈希/日期路径）、`storage_history.c` 834（历史记录追加/读取/列举）、`storage_meta.c` 835
+  （mounts/services TSV、meta upsert/索引）、`storage_events.c` 693（事件 JSONL 与 state 文件），以及私有
+  `storage_internal.h` 80。
+- `collectors.c` 3,605 → `collectors.c` 1,264（上下文/调度/发布/CPU/内存/网络/GPU/负载）、`collectors_cgroup.c` 888
+  （cgroup v2 服务扫描/指标/顶层快照与迭代器）、`collectors_disk.c` 1,257（diskstats/磁盘拓扑缓存/磁盘使用/mount probe），
+  以及私有 `collectors_internal.h` 296。
+- `daemon.c` 1,846 → `daemon.c` 790（主循环/锁/调度/告警分发/关停）、`daemon_history.c` 998（事件队列/历史写入与清理/
+  服务 meta 批量），以及私有 `daemon_internal.h` 135。
+- `ui.c` 2,379 → `ui.c` 1,018（主循环/输入/header/状态栏/help/启动页）、`ui_draw.c` 1,300（绘制原语/图表网格/面板/
+  页面绘制），以及私有 `ui_internal.h` 119。
+
+### 11.2 边界保持与未拆分项
+
+- 公开头文件 `report.h`/`storage.h`/`collectors.h`/`daemon.h`/`ui.h` 的对外 API、结构体与语义保持不变，共享内部声明只
+  放入新的私有 `*_internal.h`；跨文件内部非 static 符号保留并统一模块前缀（`report_state_*`、`storage_*`、
+  `collectors_*`、`daemon_*`、`ui_draw_*`），其余尽量保持 static。Makefile 仍以 `src/*.c` wildcard 自动纳入新文件，
+  依赖仍只有 `-lncursesw -lcrypto -lm`；`docs/architecture*.md` 未改。
+- **未拆分**：`feishu.c` 1,985、`history.c` 1,298、`ui_data.c` 1,086 及其他 800–1,000 行模块留待后续按需拆分；本次
+  已显著降低最大单文件规模（6,390 → 2,695 行）。
+
+### 11.3 本地验证
+
+- 版本号 0.5.7（`common.h`/README/help/CHANGELOG/测试断言同步；README 预算与 `make check-docs` 通过）。
+- `make clean && make` 零警告（`-Wall -Wextra -Werror`），发布二进制 346,528 B（≤350,000 B，与 0.5.6 相同）；
+  `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test` 全量通过（117 tests，0 failures，无 sanitizer
+  报告）；`git diff --check` 通过、工作区干净、无真实密钥；测试仅用临时目录/fixtures/fake curl/注入时钟。
+- 只做本地与 GitHub Actions `build-test` 验证；远端 CI run 结果记录在 PR 中。未做 GPT/codex 审查。
