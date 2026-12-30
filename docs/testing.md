@@ -21,7 +21,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36; `NO_DT_RELR=1` opt-out) and production stripping
   (`-Wl,-s`), plus release-only `-flto=auto` (test objects stay non-LTO), and links only `-lncursesw -lcrypto -lm`. It
   should build with zero warnings and no new runtime
-  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7/0.5.8 keep 346,528 B; 0.5.9: 330,144 B; see
+  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7/0.5.8 keep 346,528 B; 0.5.9: 330,144 B; 0.5.10: 334,240 B; see
   the v0.5.6 batch below for local performance benchmarks).
 - `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
   lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
@@ -35,7 +35,8 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   `daemon`/`watch`, `export`, `report`, and `test-feishu` against `MTRTOOL_TEST_BIN` (`build/mtrtool_test`), never
   against a hook-enabled binary named `mtrtool`.
 - The Makefile probes whether the toolchain supports
-  `-fsanitize=address,undefined,float-cast-overflow`; when supported, test objects and `build/mtrtool_test` are built
+  `-fsanitize=address,undefined,float-cast-overflow`; since 0.5.10 the probe is lazy (evaluated only for test
+  targets) so `make check-docs`/release builds/`make clean` never invoke the compiler; when supported, test objects and `build/mtrtool_test` are built
   with those sanitizers (`-fno-omit-frame-pointer -g`) and the full suite should pass with no sanitizer reports.
   When unsupported, it falls back to a plain build.
 - Both object trees use `-MMD -MP` and include generated `.d` files, including `build/test_obj/main.d` for the test
@@ -69,13 +70,15 @@ Never set these in production. They are compiled out of the production binary: o
   before writing anything to exercise bounded relaunch/durable-failure), `MTRTOOL_TEST_PREP_INTENT_BARRIER`,
   `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` (0.5.8: exits after acquiring `report.lock` but before lock-fd handoff; a
   non-`1` value is treated as a marker path), `MTRTOOL_TEST_PREP_LOCK_FD_DELAY_MS`,
-  `MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS`.
+  `MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS`, `MTRTOOL_TEST_RECORD_READ_FAIL_COUNT` (`>0`/`<0`, 0.5.10),
+  `MTRTOOL_TEST_RECORD_READ_ERRNO`.
 - Fault hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`, `MTRTOOL_TEST_APPEND_DIR_BARRIER`,
   `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`, `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`,
   `MTRTOOL_TEST_DAEMON_META_STATS` (bounded service-meta batch stats),
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
   `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`,
-  `MTRTOOL_TEST_META_INDEX_MAX_ROWS` / `MTRTOOL_TEST_META_INDEX_MAX_BYTES` (0.5.8 index fallback limits).
+  `MTRTOOL_TEST_META_INDEX_MAX_ROWS` / `MTRTOOL_TEST_META_INDEX_MAX_BYTES` (0.5.8 index fallback limits),
+  `MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS` / `MTRTOOL_TEST_EVENT_FSYNC_DELAY_FILE` (0.5.10 slow event-fsync hooks).
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
@@ -182,7 +185,8 @@ notes/PR history for every individual case):
 - Per-date state machine: `report-state/YYYY-MM-DD` creation/delivery/failure; D `unknown` survives D+1 failure and clock
   rollback; per-date attempts/backoff independent (D 3 attempts do not cap D+1; same-day rollback manual refusal); failure
   backoff uses slow-curl failure completion time; prep cancellation after intent removes matching intent or restores
-  prior failed metadata; sync shutdown fallback writes `failed`/`unknown`; strict parser rejects duplicate date/status,
+  prior failed metadata; bounded async shutdown finalization writes `failed`/`unknown` (no parent sync fallback since
+  0.5.8); strict parser rejects duplicate date/status,
   truncation, trailing garbage and embedded NUL; strict directory-fsync error (`EINVAL` hook) and `report-state` path
   conflict refuse send before curl; shutdown budget exhaustion leaves durable intent and blocks resend after recovery.
 - Storage/export safety: ancestor/path symlink swaps and real-directory replacement rejected with external trees
@@ -242,7 +246,7 @@ notes/PR history for every individual case):
   uses completion time (real clock).
 - Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
   uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
-  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.9`).
+  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.10`).
 
 ### Fourth review-fix batch (v0.5.5): remaining P2s, size and docs guard
 
@@ -312,7 +316,7 @@ notes/PR history for every individual case):
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.9` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.10` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -336,7 +340,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.9` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.10` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -460,3 +464,36 @@ notes/PR history for every individual case):
   sanitizer `make test` passes all 125 tests (377,763 checks) with 0 failures and no sanitizer/LSan reports;
   `make check-docs`, `git diff --check`, `docs/architecture*.md` unchanged, no real secrets; GitHub Actions
   `build-test` result is recorded in PR #16.
+
+### 0.5.9 re-review fix batch (v0.5.10)
+
+- **Partial `SCM_RIGHTS` receive (`report_lockfd_partial_receive_0510`):** forks a helper that sends the real
+  `report.lock` + pinned root `SCM_RIGHTS` message from a sender child and receives it in a process where
+  `RLIMIT_NOFILE=5` leaves exactly one free fd slot, so the kernel installs the first (lock) fd and sets
+  `MSG_CTRUNC`; asserts the receiver refuses (`lock_fd_failed=1`, no lock/root held), the installed fd slot is
+  closed (no `report.lock` leak), no active-root registration remains, the storage lock is re-acquirable and the
+  parent fd count is unchanged. A second mode sends three fds (one extra) and asserts all installed fds are closed.
+  `MTRTOOL_TEST_LOCK_FD_TRUNCATE`/`SKIP` hooks continue to cover full-receive refusal.
+- **Diagnostic event offload (`report_event_offload_0510`):** (1) normal-poll durable failure with
+  `MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS=5000` completes within the existing launch budget (not +5 s), detaches the
+  event helper and cancel reaps it within bounded grace (<1.5 s) with intent preserved and no parent fd leak;
+  (2) CLI `report --send` with a 5 s event fsync delay exits 1 within 3 s, emits the localized degradation warning
+  and records `status=failed`; (3) daemon with `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT=100` and a runtime
+  `MTRTOOL_TEST_EVENT_FSYNC_DELAY_FILE` changed to 30 s continues writing history samples after the delayed
+  `storage_error` event helper starts, exits 0 on SIGTERM within 1.5 s, logs the degradation warning and releases
+  `report.lock`.
+- **Date-record read errors (`report_record_read_io_0510`):** `MTRTOOL_TEST_RECORD_READ_FAIL_COUNT=1/3` after prep
+  intent on an explicit HTTP 400 rejection retries and transitions `intent` → `failed` with state/backoff and lock
+  release; `=-1` ends in bounded normal-poll `durable_failure` within ~2 s record budget while preserving
+  `status=intent` (not delivered/failed), releasing lock and no fd leak; shutdown cancel with permanent read error
+  returns `STORAGE_ERR_IO` and keeps intent, while transient read error recovers and writes `unknown`.
+- **HTTP 4xx status/body priority (`feishu_http4xx_priority_0510`):** custom scripts assert HTTP 400 with NUL body
+  and HTTP 400 with 5000-byte oversized body both record retryable `failed` (even though the body is unparseable /
+  exceeds the capture cap); HTTP 400 with truncated status suffix records `unknown`; HTTP 500 with NUL body records
+  `unknown`; HTTP 200 with oversized or NUL body records `unknown` (never false success/failed).
+- **Lazy `check-docs` probe:** verified `make check-docs` with the default invocation and with a compiler wrapper
+  that aborts (`CC=<aborting script>`) still passes without invoking the probe, and `make test` still detects
+  sanitizers by default (see validation in known-issues §14).
+- **Verification:** `make clean && make` zero warnings and release binary budget; sanitizer `make test` result,
+  `make check-docs`, `git diff --check`, `docs/architecture*.md` unchanged and GitHub Actions `build-test` result
+  are recorded in `docs/known-issues.md` §14 and PR #16.

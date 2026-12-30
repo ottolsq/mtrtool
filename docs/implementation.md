@@ -4,7 +4,8 @@ This document records implementation details that used to live in the READMEs, a
 (`main` = `1a0beb4680c67398f755f38d03487c38f9381079`, PR #5), updated for v0.4b (version 0.5.0, five-page TUI redesign),
 TUI polish and review fixes (0.5.3), daily report state-machine hardening (0.5.4), the remaining P2/size/docs/CI
 batch (0.5.5), the performance optimization + real-validation documentation batch (0.5.6), the module structure
-refactor batch (0.5.7), the 0.5.7 re-review fix batch (0.5.8), and the 0.5.8 re-review fix batch (0.5.9).
+refactor batch (0.5.7), the 0.5.7 re-review fix batch (0.5.8), the 0.5.8 re-review fix batch (0.5.9), and
+the 0.5.9 re-review fix batch (0.5.10).
 Design documents remain
 [`architecture.md`](architecture.md) (v0.2/v0.3) and [`architecture-v0.4.md`](architecture-v0.4.md) (v0.4a + v0.4b plan).
 Known review limitations accepted at merge are listed in [`known-issues.md`](known-issues.md); test procedures and the
@@ -64,11 +65,14 @@ ships 2.39) and the linker binutils >= 2.38; set `NO_DT_RELR=1` to build for old
 binary was 354,648 B (over the 350,000 B target); 0.5.5 with the new code, hardening and DT_RELR is 334,240 B;
 0.5.6 with the performance/docs batch is 346,528 B, 0.5.7 keeps 346,528 B after the pure module split and 0.5.8 also
 keeps 346,528 B after the review fixes; 0.5.9 adds release-only LTO after the re-review durability fixes (binary
-330,144 B, < 350,000 B).
+330,144 B, < 350,000 B); 0.5.10 adds the 0.5.9 re-review fixes and stays within budget at 334,240 B.
 `make check-docs` (`scripts/check_docs.py`, also a dependency of `make test`) checks the README
 budgets (README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152 lines/<=12,100 B, max 160 characters per line) and
 local Markdown link targets in README/docs/CHANGELOG; a minimal GitHub Actions workflow lives in
 `.github/workflows/ci.yml` (`make clean && make`, `make check-docs`, `make test SANITIZE=1` on ubuntu-24.04).
+Since 0.5.10 the sanitizer capability probe is lazy: it is evaluated only when a test target (`test`,
+`build/test_unit`, `build/mtrtool_test`) is requested, so `make check-docs`, release builds and `make clean` never
+spawn the compiler for probing; `make test` still auto-detects sanitizers and falls back safely when unsupported.
 
 CLI:
 
@@ -82,7 +86,7 @@ mtrtool report [--config <path>] [--lang zh|en] [--send]
 mtrtool test-feishu [--config <path>] [--lang zh|en]
 ```
 
-- `--version` prints `mtrtool 0.5.9`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
+- `--version` prints `mtrtool 0.5.10`; help/version need no TTY and exit 0. `--help` lists the five-page TUI key summary.
 - An explicit `--lang zh|en` overrides `cfg.language` at runtime for TUI, daemon/watch logs/events/payloads, report
   text, export errors, and `test-feishu` output.
 - Exit codes: TUI non-TTY/`TERM=dumb` reports a localized error and exits non-zero; `test-feishu` exits 0 on confirmed
@@ -179,7 +183,10 @@ rely on them in production:
   `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS`,
   `MTRTOOL_TEST_ROOT_FSYNC_ERRNO`, `MTRTOOL_TEST_LOCK_FD_TRUNCATE`,
   `MTRTOOL_TEST_PREP_SKIP_LOCK_FD`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`,
-  `MTRTOOL_TEST_META_INDEX_MAX_ROWS`, `MTRTOOL_TEST_META_INDEX_MAX_BYTES`.
+  `MTRTOOL_TEST_META_INDEX_MAX_ROWS`, `MTRTOOL_TEST_META_INDEX_MAX_BYTES`,
+  `MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS`, `MTRTOOL_TEST_EVENT_FSYNC_DELAY_FILE` (0.5.10 runtime event-fsync delay),
+  `MTRTOOL_TEST_RECORD_READ_FAIL_COUNT` (`>0` transient / `<0` permanent date-record read error) and
+  `MTRTOOL_TEST_RECORD_READ_ERRNO` (0.5.10).
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
@@ -425,12 +432,57 @@ non-LTO), binary 330,144 B, `docs/architecture*.md` unchanged.
   definite failures (validation/launch, URL/proxy/DNS/connect/TLS setup; e.g. curl exit 4/6/7/35/43/48/60/126/127,
   plus existing SSL setup codes) and explicit rejections (HTTP 4xx except 408; complete JSON numeric non-zero
   `code`/`StatusCode` such as 11232/19006) are retryable `failed`; post-send/timeout/empty/truncated/malformed
-  responses, TLS shutdown (curl exit 80), and HTTP 1xx/3xx/5xx are `unknown`. Comments, CHANGELOG,
+  responses, TLS shutdown (curl exit 80), and HTTP 1xx/3xx/408/5xx are `unknown` (0.5.10 clarifies status/body
+  priority: a complete valid 4xx status suffix with normal curl exit wins over a NUL/oversized/unparseable body;
+  missing/truncated status remains `unknown`). Comments, CHANGELOG,
   known-issues, implementation and test expectations now use this exact wording (removing the misleading “only
   4xx/business” absolute claim).
 - **Docs/version:** version 0.5.9 (`common.h`/`i18n.c`/README/help/tests); updated README/README.zh-CN, `CHANGELOG.md`,
   `docs/implementation.md`, `docs/testing.md`, `docs/known-issues.md` (new §13 incl. honest residual risks and
   validation); `docs/architecture*.md` unchanged.
+
+### v0.5.10 0.5.9 re-review fix batch
+
+Implements the GPT read-only 0.5.9 re-review findings (1 P1 + 2 P2 + 1 P3 plus lazy `check-docs` probe step; no
+GPT/codex review in this batch), version 0.5.10, `docs/architecture*.md` unchanged.
+
+- **Partial `SCM_RIGHTS` receive leak (`report_async.c`, `report.h`):** the lock-fd receiver collects every installed
+  descriptor from all `SCM_RIGHTS` cmsgs into a bounded array before validating the message, and on any
+  `MSG_CTRUNC`/`MSG_TRUNC`, missing/extra/invalid cmsg, non-1-byte payload or already-held lock it closes every
+  received fd (including the first, lock fd installed before kernel truncation) and refuses the handoff. The active
+  root is adopted only after the two-fd message validates; all failure paths release/rollback any registration and
+  leave `report.lock` re-acquirable. A test-only `report_test_recv_lock_fd()` wrapper drives the real receiver from a
+  forked helper: RLIMIT_NOFILE=5 leaves only one free fd slot so the kernel installs the lock fd and sets
+  `MSG_CTRUNC` (partial receive), and a separate three-fd `SCM_RIGHTS` message covers extra-fd closure; both assert
+  all received fds are closed, `report.lock` is re-acquirable, no active-root registration leaks and no LSan report.
+- **Diagnostic event disk I/O off the daemon loop (`report_state.c`, `report_async.c`, `report_internal.h`,
+  `storage_events.c`):** report diagnostic/report events are appended by a short-lived helper child that resets
+  signals, attaches `/dev/null` to stdio and closes every inherited fd (including the parent's `report.lock`) before
+  opening the event log. Synchronous/CLI paths (`report_event`, `report_state_save_error_event`,
+  `report_delivery_event`) wait at most 250 ms for the helper and otherwise kill/reap it and emit a localized
+  degradation warning while preserving durable report state; the daemon durable-failure terminal
+  (`report_async_durable_failure_terminal`) instead spawns the helper detached and tracks/reaps it in
+  `report_async_t` (bounded ~100 ms grace then kill on shutdown). `report_async_poll()`/the daemon main loop never
+  block on event-log fsync; new test hook `MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS`/`..._FILE` (30 s cap) simulates slow
+  event fsync. Tests cover in-process durable failure with a 5 s fsync delay, bounded CLI `report --send` exit with a
+  5 s delay, and a daemon whose 30 s-delayed terminal diagnostic event does not block sampling or SIGTERM.
+- **Date-record read errors are not persistence success (`report_state.c`, `report_async.c`):** date-record loads
+  now distinguish `REPORT_REC_OK`, `REPORT_REC_CORRUPT` (deterministic, preserves evidence, returns
+  `STORAGE_ERR_CORRUPT` conservative terminal), `REPORT_REC_IO` (retryable read error, returns `STORAGE_ERR_IO`) and
+  stronger existing records (`delivered`/`unknown`/protected `intent`/newer attempt stay untouched). Finalizer
+  failed/unknown transitions retry IO reads within the ~2 s record budget, send stage-4 only after the transition
+  persists, and on exhaustion send `durable_failure`; shutdown cancel therefore returns `STORAGE_ERR_IO` instead of
+  success. Test hook `MTRTOOL_TEST_RECORD_READ_FAIL_COUNT` (`>0` transient, `<0` permanent) covers transient recovery
+  (1/3 failures), permanent normal-poll durable failure preserving intent, and permanent/transient read errors on the
+  shutdown path.
+- **HTTP 4xx status/body precedence (`feishu.c`, `feishu.h`):** stdout keeps a rolling 16-byte tail independent of
+  the 4095-byte body capture cap, so a complete `\n%{http_code}` suffix is parsed even when the body overflows or the
+  first capture contains NUL. Evaluation order for curl exit 0: missing/invalid status → `unknown`; complete valid
+  HTTP 4xx (except 408) → definite retryable `failed` regardless of NUL/oversized/unparseable body; 408/1xx/3xx/5xx
+  → `unknown`; 2xx then requires no NUL, no overflow/truncation and a valid JSON object with numeric zero
+  `code`/`StatusCode` (success) or numeric non-zero rejection (`failed`). Fake-curl tests cover 400+NUL/oversized body
+  (`failed`), 400+truncated status (`unknown`), 500+NUL (`unknown`), and 200+NUL/oversized (`unknown`).
+- **Lazy sanitizer probe (`Makefile`):** see build section; `make check-docs` is independent of compiler probing.
 
 ## 3. Collectors, metrics, and TUI
 
@@ -479,11 +531,11 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   at their own update timestamps; per-mount `updated`/capture timestamps keep interleaved completions independent.
   `collectors_ctx_for_each_service`/`collectors_ctx_for_each_disk` expose all active services/disks for persistence
   independently of the bounded TUI snapshot; fast snapshots capture `/proc/loadavg` at collection time for retries.
-- **TUI v0.4b (current version 0.5.9):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
+- **TUI v0.4b (current version 0.5.10):** fixed classic terminal theme (black background; white text; green titles/normal data/selection accent;
   yellow warn; red crit; cyan info; dark gray axes/secondary labels/threshold lines; fixed after `start_color()`/`use_default_colors()`,
   monochrome fallback without colors; no theme switching). Startup splash shows only the static ANSI Shadow logo (69×6 cells, U+2588 main
   green mass + box-drawing shadow in gray) and version line, with no tagline/slogan or dismiss hint; any key or ~2 s dismisses it
-  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.9` mark; help/about shows only `mtrtool 0.5.9`
+  non-blockingly while sampling continues. Header keeps the compact `◇ mtrtool 0.5.10` mark; help/about shows only `mtrtool 0.5.10`
   (no tagline or version/redesign slogan); the help overlay includes the logo, host, terminal, storage path, history state, pages, all keys,
   windows, sources, color legend and notes. Layout uses a framed content area with panel title rules, two-column chart
   grid (single column on narrow widths), two status rows and a key hint footer; 80×24 and 120×30 are usable and `KEY_RESIZE` reallocates
@@ -578,7 +630,10 @@ Formulas and design rationale are in [`architecture.md`](architecture.md) §6–
   every poll and after exit; success uses stdout only while stderr is only for redacted failure diagnostics. Child
   fds/signals are reset before exec; default TLS certificate/hostname verification is kept (no `-k`).
 - Success requires curl exit 0 **and** a complete valid UTF-8 JSON object on stdout whose **top-level** `code` or
-  `StatusCode` member is numeric `0`, **plus HTTP status 2xx**. Rejected: strings (`"0"`), nested values (`{"data":{"code":0}}`), malformed JSON,
+  `StatusCode` member is numeric `0`, **plus HTTP status 2xx**. A complete valid HTTP 4xx status (except 408)
+  returned with curl exit 0 is a definite rejection even if the body contains NUL or exceeds the capture/parse cap;
+  a missing/truncated status suffix or transport uncertainty remains `unknown`. Rejected: strings (`"0"`), nested
+  values (`{"data":{"code":0}}`), malformed JSON,
   invalid UTF-8/unpaired `\u` surrogates, trailing garbage, empty stdout (even if stderr has JSON), stdout larger than
   the 4095-byte capture cap (truncated), stdout containing an embedded NUL, missing/malformed HTTP status, and any
   non-2xx status with a success-shaped body. Timeout sends `SIGKILL` after
@@ -780,7 +835,9 @@ created on demand with mode `0700`, files with `0600`:
   intent record and before contacting Feishu. Success finalization writes the strict delivered record first, then
   best-effort legacy `report.receipt`/state watermark (`state` fields `last_report_date`, `pending_report_date`,
   `report_fail_count`, `report_last_attempt_epoch`), publishes the durable result to the parent, and only then
-  attempts the diagnostic `report_sent` event append in the detached finalizer child; failure finalization writes
+  attempts the diagnostic `report_sent` event append in the detached finalizer child (0.5.10: all report event
+  appends run in short-lived bounded helper children, so a slow event fsync cannot block the daemon main loop, the
+  finalizer, or an independent CLI report); failure finalization writes
   the strict failed record with completion timestamp before legacy state/`report_failed` event. A held event lock
   therefore never delays `report.lock` release or the next day's report; the child is reaped by maintenance/cancel
   and may be killed on shutdown without losing durable proof (stage-4 ack is sent only after directory `fsync`).
@@ -801,7 +858,10 @@ created on demand with mode `0700`, files with `0600`:
   the full proof/done result (never a merely visible renamed record) and waits within a bounded ~3 s budget. If the
   finalizer cannot be launched (or dies), no synchronous parent persistence fallback runs: shutdown returns
   `STORAGE_ERR_IO`, exits 1 and leaves the durable intent/evidence on disk (~100 ms bounded launch retry). All
-  cancel/failure paths free the finalizer allocation and its fds.
+  cancel/failure paths free the finalizer allocation and its fds. 0.5.10: a date-record read returning
+  `REPORT_REC_IO` is retried within the finalizer's ~2 s budget (never acknowledged as stage-4 persistence); after
+  exhaustion (or deterministic `REPORT_REC_CORRUPT`) the finalizer sends `durable_failure`, preserves the on-disk
+  evidence/intent and shutdown returns `STORAGE_ERR_IO` instead of reporting success.
 - Scheduling is a cheap local cache/time check in the sampling loop: before `daily_time`/while cached state says not
   due, `report_async_begin()` performs no storage I/O (no `report.lock` open/PID write, no state load/merge, no
   receipt/event/date-record scan). Once locally due, it launches an async preparation child that opens/writes PID
@@ -926,7 +986,7 @@ interval, fake curl, 38-service cgroup fixture, and one memory alert fired/sent:
 
 - RSS 8,932 kB (VmHWM 8,932 kB); CPU 4 jiffies = 0.04 s over the 18.03 s measurement window (~0.22% of one core;
   ~0.20% over the full 20 s run); release binary at the time of this run was 305,432 bytes (~298 KiB, `-Os` +
-  stripped `-Wl,-s`; 0.5.5 was 334,240 B, 0.5.6 was 346,528 B, 0.5.7/0.5.8 keep 346,528 B with DT_RELR/hardening and 0.5.9 is 330,144 B with release-only LTO); no residual curl
+  stripped `-Wl,-s`; 0.5.5 was 334,240 B, 0.5.6 was 346,528 B, 0.5.7/0.5.8 keep 346,528 B with DT_RELR/hardening, 0.5.9 is 330,144 B with release-only LTO and 0.5.10 is 334,240 B); no residual curl
   child after exit. Targets: RSS < 15 MB, CPU < 0.5% single core, binary < 350 KB.
 - The 20 s run wrote 13,813 bytes under `storage/`: history 10,316 bytes (host 740 B = 5 records at 5 s, one disk 260 B,
   one mount 196 B, 38 service files × 240 B), meta 2,696 bytes (1 mount row 36 B + 38 service rows 2,660 B), events 797
@@ -957,4 +1017,4 @@ seeded fixture storage with 120,961 host records across 8 local-date files (17,4
 - No residual child processes or zombies after `q`/exit; while running, the short-lived mount-probe helpers are visible
   as transient children/zombies until reaped on the 50 ms async poll (at most one per mount, bounded slots). Release
   binary 342,360 bytes at the 0.4b measurement (0.5.4 was 354,648 B, over the 350 KB target; 0.5.5 was 334,240 B
-  with DT_RELR; 0.5.6/0.5.7/0.5.8 is 346,528 B and 0.5.9 is 330,144 B, under target), links only libncursesw/libtinfo/libcrypto/libm/libc.
+  with DT_RELR; 0.5.6/0.5.7/0.5.8 is 346,528 B, 0.5.9 is 330,144 B and 0.5.10 is 334,240 B, under target), links only libncursesw/libtinfo/libcrypto/libm/libc.

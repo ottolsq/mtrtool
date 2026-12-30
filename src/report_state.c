@@ -204,19 +204,123 @@ int report_archive_write(const char *storage_dir, int64_t now_epoch,
                                     path_out, path_sz, errbuf, errbuf_sz);
 }
 
+/* Diagnostic/report event appends run in a short-lived helper process so a
+ * slow event-log lock or fsync can never block the daemon main loop or an
+ * independent CLI report indefinitely. The helper closes every inherited fd
+ * (including the parent's report.lock fd) before opening the event log; the
+ * bounded submitter kills/reaps it after REPORT_EVENT_HELPER_BUDGET_MS and
+ * records a degradation warning while preserving all durable report state. */
+#define REPORT_EVENT_HELPER_BUDGET_MS 250
+
+static void report_event_degrade(i18n_lang_t lang, const char *type) {
+    char msg[512];
+    i18n_format_for(lang, msg, sizeof(msg), "report.warn.event_dropped",
+                    type && type[0] ? type : "event");
+    fputs(msg, stderr);
+    fflush(stderr);
+}
+
+void report_event_not_persisted(i18n_lang_t lang, const char *type) {
+    report_event_degrade(lang, type);
+}
+
+static void report_event_helper_child(const config_t *cfg, int64_t ts,
+                                      const char *type, const char *level,
+                                      const char *message,
+                                      const storage_event_extra_t *extra,
+                                      pid_t parent_pid) {
+#ifdef PR_SET_PDEATHSIG
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+#endif
+    if (getppid() != parent_pid) _exit(1);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    close(0);
+    close(1);
+    close(2);
+    int nfd = open("/dev/null", O_RDWR);
+    if (nfd >= 0) {
+        (void)dup2(nfd, STDIN_FILENO);
+        (void)dup2(nfd, STDOUT_FILENO);
+        (void)dup2(nfd, STDERR_FILENO);
+        if (nfd > STDERR_FILENO) close(nfd);
+    }
+    util_close_fds_from(3);
+    int rc = storage_event_append(cfg->storage_dir, ts, type, level, message,
+                                  extra);
+    _exit(rc == STORAGE_OK ? 0 : 1);
+}
+
+static pid_t report_event_fork(const config_t *cfg, int64_t ts,
+                               const char *type, const char *level,
+                               const char *message,
+                               const storage_event_extra_t *extra) {
+    if (!cfg || !cfg->storage_enabled) return -1;
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    if (pid == 0) {
+        report_event_helper_child(cfg, ts, type, level, message, extra,
+                                  parent_pid);
+        _exit(1);
+    }
+    return pid;
+}
+
+static int report_event_submit_raw(const config_t *cfg, i18n_lang_t lang,
+                                   int64_t now_epoch, const char *type,
+                                   const char *level, const char *message,
+                                   const storage_event_extra_t *extra) {
+    if (!cfg || !cfg->storage_enabled) return STORAGE_OK;
+    pid_t pid = report_event_fork(cfg, now_epoch, type, level, message, extra);
+    if (pid < 0) {
+        report_event_degrade(lang, type);
+        return STORAGE_ERR_IO;
+    }
+    double start = report_mono_ms();
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return STORAGE_OK;
+            report_event_degrade(lang, type);
+            return STORAGE_ERR_IO;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            report_event_degrade(lang, type);
+            return STORAGE_ERR_IO;
+        }
+        if (report_mono_ms() - start >=
+            (double)REPORT_EVENT_HELPER_BUDGET_MS) {
+            (void)kill(pid, SIGKILL);
+            for (int i = 0; i < 200; i++) {
+                int wst = 0;
+                pid_t wr = waitpid(pid, &wst, WNOHANG);
+                if (wr == pid || (wr < 0 && errno == ECHILD)) break;
+                usleep(1000);
+            }
+            report_event_degrade(lang, type);
+            return STORAGE_ERR_LOCKED;
+        }
+        usleep(2000);
+    }
+}
+
 static int report_event_ret(const config_t *cfg, i18n_lang_t lang,
                             int64_t now_epoch, const char *type,
                             const char *level, const char *message_key,
                             const char *reason) {
-    if (!cfg->storage_enabled) return STORAGE_OK;
+    if (!cfg || !cfg->storage_enabled) return STORAGE_OK;
     storage_event_extra_t extra;
     memset(&extra, 0, sizeof(extra));
     if (reason) {
         extra.has_reason = 1;
         extra.reason = reason;
     }
-    return storage_event_append(cfg->storage_dir, now_epoch, type, level,
-                                i18n_get_for(lang, message_key), &extra);
+    return report_event_submit_raw(cfg, lang, now_epoch, type, level,
+                                   i18n_get_for(lang, message_key), &extra);
 }
 
 void report_event(const config_t *cfg, i18n_lang_t lang,
@@ -227,19 +331,36 @@ void report_event(const config_t *cfg, i18n_lang_t lang,
                            reason);
 }
 
+static void report_state_save_error_event_extra(
+    const char *detail, storage_event_extra_t *extra) {
+    memset(extra, 0, sizeof(*extra));
+    extra->has_reason = 1;
+    extra->reason = detail ? detail : "";
+}
+
 void report_state_save_error_event(const config_t *cfg,
                                           i18n_lang_t lang,
                                           int64_t now_epoch,
                                           const char *detail) {
-    if (!cfg->storage_enabled) return;
+    if (!cfg || !cfg->storage_enabled) return;
     storage_event_extra_t extra;
-    memset(&extra, 0, sizeof(extra));
-    extra.has_reason = 1;
-    extra.reason = detail ? detail : "";
-    (void)storage_event_append(cfg->storage_dir, now_epoch, "storage_error",
-                               "error",
-                               i18n_get_for(lang, "event.storage_error"),
-                               &extra);
+    report_state_save_error_event_extra(detail, &extra);
+    (void)report_event_submit_raw(cfg, lang, now_epoch, "storage_error",
+                                  "error",
+                                  i18n_get_for(lang, "event.storage_error"),
+                                  &extra);
+}
+
+pid_t report_state_save_error_event_spawn(const config_t *cfg,
+                                          i18n_lang_t lang,
+                                          int64_t now_epoch,
+                                          const char *detail) {
+    if (!cfg || !cfg->storage_enabled) return -1;
+    storage_event_extra_t extra;
+    report_state_save_error_event_extra(detail, &extra);
+    return report_event_fork(cfg, now_epoch, "storage_error", "error",
+                             i18n_get_for(lang, "event.storage_error"),
+                             &extra);
 }
 
 #define REPORT_RECEIPT_NAME "report.receipt"
@@ -999,10 +1120,39 @@ static int report_record_decode(const char *buf, size_t len,
     return 0;
 }
 
+#ifdef MTRTOOL_TEST_HOOKS
+/* Test-only injected record read failure: COUNT > 0 fails the first COUNT
+ * reads, COUNT < 0 fails every read (transient vs permanent REPORT_REC_IO). */
+static int report_test_record_read_fail(void) {
+    const char *c = util_test_env("MTRTOOL_TEST_RECORD_READ_FAIL_COUNT");
+    static long used = 0;
+    static char last[32];
+    if (!c || *c == '\0') {
+        used = 0;
+        last[0] = '\0';
+        return 0;
+    }
+    if (strcmp(c, last) != 0) {
+        snprintf(last, sizeof(last), "%s", c);
+        used = 0;
+    }
+    long limit = strtol(c, NULL, 10);
+    if (limit == 0) return 0;
+    if (limit > 0 && used >= limit) return 0;
+    used++;
+    const char *e = util_test_env("MTRTOOL_TEST_RECORD_READ_ERRNO");
+    errno = (e && *e) ? atoi(e) : EIO;
+    return 1;
+}
+#endif
+
 static int report_record_read_at(int dirfd, const char *name,
                                  report_date_record_t *out, int *found) {
     if (found) *found = 0;
     if (dirfd < 0 || !name || !out) return REPORT_REC_IO;
+#ifdef MTRTOOL_TEST_HOOKS
+    if (report_test_record_read_fail()) return REPORT_REC_IO;
+#endif
     int fd = openat(dirfd, name,
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? REPORT_REC_NONE : REPORT_REC_IO;
@@ -1390,10 +1540,22 @@ static int report_record_transition_failed_impl(
     int found = 0;
     int lr = rootfd >= 0 ? report_record_load_at(cfg, rootfd, date, &cur, &found)
                          : report_record_load(cfg, date, &cur, &found);
-    if (lr == REPORT_REC_CORRUPT || lr == REPORT_REC_IO) {
-        /* Existing evidence is unreadable: never overwrite it with a
-           retryable failure; the corrupt record already blocks sends. */
-        return STORAGE_OK;
+    if (lr == REPORT_REC_CORRUPT) {
+        /* Existing evidence is deterministically corrupt: preserve it
+           untouched and signal a conservative non-retryable terminal so
+           callers never report persistence as complete. */
+        if (errbuf && errbuf_sz) {
+            snprintf(errbuf, errbuf_sz,
+                     "existing report state record is corrupt");
+        }
+        return STORAGE_ERR_CORRUPT;
+    }
+    if (lr == REPORT_REC_IO) {
+        /* Transient read error: retryable, never acknowledged as success. */
+        if (errbuf && errbuf_sz) {
+            snprintf(errbuf, errbuf_sz, "report state record read failed");
+        }
+        return STORAGE_ERR_IO;
     }
     if (lr == REPORT_REC_OK && found) {
         if (cur.status == REPORT_REC_STATUS_DELIVERED ||
@@ -1495,8 +1657,19 @@ static int report_record_transition_unknown_impl(const config_t *cfg,
     int found = 0;
     int r = rootfd >= 0 ? report_record_load_at(cfg, rootfd, date, &cur, &found)
                         : report_record_load(cfg, date, &cur, &found);
-    if (r == REPORT_REC_CORRUPT || r == REPORT_REC_IO)
+    if (r == REPORT_REC_CORRUPT) {
+        if (errbuf && errbuf_sz) {
+            snprintf(errbuf, errbuf_sz,
+                     "existing report state record is corrupt");
+        }
+        return STORAGE_ERR_CORRUPT;
+    }
+    if (r == REPORT_REC_IO) {
+        if (errbuf && errbuf_sz) {
+            snprintf(errbuf, errbuf_sz, "report state record read failed");
+        }
         return STORAGE_ERR_IO;
+    }
     if (r == REPORT_REC_OK && found) {
         if (cur.status == REPORT_REC_STATUS_DELIVERED ||
             cur.status == REPORT_REC_STATUS_FAILED) {
@@ -1709,10 +1882,9 @@ int report_delivery_event(const config_t *cfg, i18n_lang_t lang,
     memset(&evx, 0, sizeof(evx));
     evx.has_report_date = 1;
     evx.report_date = today_date;
-    int ev_rc = storage_event_append(cfg->storage_dir, now_epoch,
-                                     "report_sent", "info",
-                                     i18n_get_for(lang, "event.report_sent"),
-                                     &evx);
+    int ev_rc = report_event_submit_raw(
+        cfg, lang, now_epoch, "report_sent", "info",
+        i18n_get_for(lang, "event.report_sent"), &evx);
     if (ev_rc != STORAGE_OK && detail && detail_sz) {
         snprintf(detail, detail_sz, "report_sent event: %s",
                  storage_strerror(ev_rc));

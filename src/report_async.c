@@ -231,6 +231,64 @@ static int report_send_lock_fd(int sock, int fd, int rootfd) {
     return r == 1 ? 0 : -1;
 }
 
+#define REPORT_LOCK_FD_CMSG_MAX 4
+
+static void report_close_received_fds(int *fds, int count) {
+    for (int i = 0; i < count; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+}
+
+/* Extract every installed SCM_RIGHTS descriptor from a received message and
+ * report whether the ancillary layout was valid. All descriptors (including
+ * extras and partially delivered ones) are returned to the caller so every
+ * failure path can close them; a partially delivered SCM_RIGHTS message may
+ * already have installed its first fd while setting MSG_CTRUNC. */
+static void report_collect_cmsg_fds(struct msghdr *mh, int *fds, int max,
+                                    int *out_count, int *out_invalid) {
+    int count = 0;
+    int invalid = 0;
+    int saw_rights = 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(mh); c;
+         c = CMSG_NXTHDR(mh, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
+            invalid = 1;
+            continue;
+        }
+        saw_rights = 1;
+        if (c->cmsg_len < CMSG_LEN(0) ||
+            (char *)c < (char *)mh->msg_control ||
+            (size_t)((char *)c - (char *)mh->msg_control) >
+                mh->msg_controllen ||
+            c->cmsg_len >
+                mh->msg_controllen -
+                    (size_t)((char *)c - (char *)mh->msg_control)) {
+            invalid = 1;
+            continue;
+        }
+        size_t payload = (size_t)c->cmsg_len - CMSG_LEN(0);
+        if (payload % sizeof(int) != 0) invalid = 1;
+        size_t n = payload / sizeof(int);
+        const int *data = (const int *)CMSG_DATA(c);
+        for (size_t i = 0; i < n; i++) {
+            int fd = data[i];
+            if (fd < 0) {
+                invalid = 1;
+                continue;
+            }
+            if (count < max) {
+                fds[count++] = fd;
+            } else {
+                close(fd);
+                invalid = 1;
+            }
+        }
+    }
+    if (!saw_rights) invalid = 1;
+    *out_count = count;
+    *out_invalid = invalid;
+}
+
 static void report_try_recv_lock_fd(const config_t *cfg, report_async_t *ctx) {
     if (!cfg || !ctx || ctx->lock_sock < 0 || ctx->lock_fd >= 0 ||
         ctx->lock_fd_failed) {
@@ -241,7 +299,7 @@ static void report_try_recv_lock_fd(const config_t *cfg, report_async_t *ctx) {
         struct iovec iov;
         iov.iov_base = &byte;
         iov.iov_len = 1;
-        char cbuf[CMSG_SPACE(2 * sizeof(int))];
+        char cbuf[CMSG_SPACE(REPORT_LOCK_FD_CMSG_MAX * sizeof(int))];
         memset(cbuf, 0, sizeof(cbuf));
         struct msghdr mh;
         memset(&mh, 0, sizeof(mh));
@@ -260,73 +318,60 @@ static void report_try_recv_lock_fd(const config_t *cfg, report_async_t *ctx) {
             }
             break;
         }
+        int rcv_fds[REPORT_LOCK_FD_CMSG_MAX];
+        int rcv_count = 0;
+        int cmsg_invalid = 0;
+        report_collect_cmsg_fds(&mh, rcv_fds, REPORT_LOCK_FD_CMSG_MAX,
+                                &rcv_count, &cmsg_invalid);
         if (r == 0) {
+            report_close_received_fds(rcv_fds, rcv_count);
             close(ctx->lock_sock);
             ctx->lock_sock = -1;
             break;
         }
-        if (mh.msg_flags & MSG_CTRUNC) {
-            /* Lock fd was truncated/dropped by the kernel: the child already
-               dropped its copy, so report.lock is not actually held. */
+        /* Any truncation, extra/missing/invalid cmsg, or partial kernel
+           delivery is a refusal: close every installed descriptor (including
+           a previously installed lock fd) so report.lock is never leaked. */
+        if ((mh.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0 || r != 1 ||
+            cmsg_invalid || rcv_count != 2) {
+            report_close_received_fds(rcv_fds, rcv_count);
             ctx->lock_fd_failed = 1;
             close(ctx->lock_sock);
             ctx->lock_sock = -1;
             break;
         }
-        struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
-        if (c && c->cmsg_level == SOL_SOCKET &&
-            c->cmsg_type == SCM_RIGHTS &&
-            c->cmsg_len >= CMSG_LEN(2 * sizeof(int))) {
-            int fds[2] = {-1, -1};
-            memcpy(fds, CMSG_DATA(c), 2 * sizeof(int));
-            if (fds[0] >= 0 && fds[1] >= 0) {
-                const char *tr =
-                    util_test_env("MTRTOOL_TEST_LOCK_FD_TRUNCATE");
-                if (tr && *tr) {
-                    close(fds[0]);
-                    close(fds[1]);
-                    ctx->lock_fd_failed = 1;
-                    close(ctx->lock_sock);
-                    ctx->lock_sock = -1;
-                    break;
-                }
-                if (ctx->lock_fd < 0) {
-                    char root_key[STORAGE_PATH_MAX];
-                    root_key[0] = '\0';
-                    if (storage_active_root_adopt(
-                            cfg->storage_dir, fds[1], root_key,
-                            sizeof(root_key)) != 0) {
-                        close(fds[0]);
-                        close(fds[1]);
-                        ctx->lock_fd_failed = 1;
-                        close(ctx->lock_sock);
-                        ctx->lock_sock = -1;
-                        break;
-                    }
-                    ctx->lock_fd = fds[0];
-                    snprintf(ctx->lock_root_path,
-                             sizeof(ctx->lock_root_path), "%s", root_key);
-                    ctx->lock_held = 1;
-                    close(ctx->lock_sock);
-                    ctx->lock_sock = -1;
-                    break;
-                }
-                close(fds[0]);
-                close(fds[1]);
-            } else {
-                if (fds[0] >= 0) close(fds[0]);
-                if (fds[1] >= 0) close(fds[1]);
+        {
+            const char *tr =
+                util_test_env("MTRTOOL_TEST_LOCK_FD_TRUNCATE");
+            if (tr && *tr) {
+                report_close_received_fds(rcv_fds, rcv_count);
                 ctx->lock_fd_failed = 1;
                 close(ctx->lock_sock);
                 ctx->lock_sock = -1;
                 break;
             }
-        } else {
-            ctx->lock_fd_failed = 1;
+        }
+        if (ctx->lock_fd < 0) {
+            char root_key[STORAGE_PATH_MAX];
+            root_key[0] = '\0';
+            if (storage_active_root_adopt(cfg->storage_dir, rcv_fds[1],
+                                          root_key, sizeof(root_key)) != 0) {
+                report_close_received_fds(rcv_fds, rcv_count);
+                ctx->lock_fd_failed = 1;
+                close(ctx->lock_sock);
+                ctx->lock_sock = -1;
+                break;
+            }
+            ctx->lock_fd = rcv_fds[0];
+            snprintf(ctx->lock_root_path, sizeof(ctx->lock_root_path), "%s",
+                     root_key);
+            ctx->lock_held = 1;
             close(ctx->lock_sock);
             ctx->lock_sock = -1;
             break;
         }
+        report_close_received_fds(rcv_fds, rcv_count);
+        break;
     }
 }
 
@@ -1264,11 +1309,24 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
     for (;;) {
         char rerr[CONFIG_STR_MAX];
         rerr[0] = '\0';
-        if (report_finalize_transition_record(
-                cfg, pinned_root_fd, outcome, today_date, now_epoch,
-                f_attempt, f_ts, token, &rec_applied, rerr,
-                sizeof(rerr)) == STORAGE_OK) {
+        int trc = report_finalize_transition_record(
+            cfg, pinned_root_fd, outcome, today_date, now_epoch, f_attempt,
+            f_ts, token, &rec_applied, rerr, sizeof(rerr));
+        if (trc == STORAGE_OK) {
             break;
+        }
+        if (trc == STORAGE_ERR_CORRUPT) {
+            /* Deterministically corrupt existing evidence: preserve it and
+               terminate conservatively without stage-4 confirmation. */
+            snprintf(last_rec_err, sizeof(last_rec_err), "%s",
+                     rerr[0] ? rerr
+                             : "existing report state record is corrupt");
+            report_finalize_send_durable_failure(out_fd, outcome,
+                                                 last_rec_err);
+            report_state_save_error_event(cfg, lang, now_epoch,
+                                          last_rec_err);
+            close(out_fd);
+            _exit(0);
         }
         had_retry = 1;
         snprintf(last_rec_err, sizeof(last_rec_err), "%s",
@@ -1627,6 +1685,73 @@ static void report_reap_detached(report_async_t *ctx, int kill_all) {
     ctx->detached_count = kept;
 }
 
+static void report_reap_event_pids(report_async_t *ctx, int wait_ms,
+                                   int kill_remaining, int *out_killed) {
+    if (out_killed) *out_killed = 0;
+    if (!ctx) return;
+    double deadline = report_mono_ms() + (double)(wait_ms > 0 ? wait_ms : 0);
+    for (int i = 0; i < ctx->event_pid_count; i++) {
+        pid_t pid = ctx->event_pids[i];
+        if (pid <= 0) continue;
+        for (;;) {
+            int st = 0;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) {
+                ctx->event_pids[i] = 0;
+                break;
+            }
+            if (r < 0 && errno == EINTR) continue;
+            if (!kill_remaining) break;
+            if (wait_ms <= 0 || report_mono_ms() >= deadline) {
+                (void)kill(pid, SIGKILL);
+                for (int k = 0; k < 100; k++) {
+                    int wst = 0;
+                    pid_t wr = waitpid(pid, &wst, WNOHANG);
+                    if (wr == pid || (wr < 0 && errno == ECHILD)) break;
+                    usleep(1000);
+                }
+                ctx->event_pids[i] = 0;
+                if (out_killed) (*out_killed)++;
+                break;
+            }
+            usleep(5000);
+        }
+    }
+    int kept = 0;
+    for (int i = 0; i < ctx->event_pid_count; i++) {
+        if (ctx->event_pids[i] > 0) {
+            ctx->event_pids[kept++] = ctx->event_pids[i];
+        }
+    }
+    for (int i = kept; i < ctx->event_pid_count; i++) {
+        ctx->event_pids[i] = 0;
+    }
+    ctx->event_pid_count = kept;
+}
+
+static void report_track_event_pid(report_async_t *ctx, pid_t pid) {
+    if (!ctx || pid <= 0) return;
+    int st = 0;
+    pid_t r = waitpid(pid, &st, WNOHANG);
+    if (r == pid || (r < 0 && errno == ECHILD)) return;
+    for (int i = 0; i < (int)(sizeof(ctx->event_pids) /
+                              sizeof(ctx->event_pids[0]));
+         i++) {
+        if (ctx->event_pids[i] <= 0) {
+            ctx->event_pids[i] = pid;
+            if (i >= ctx->event_pid_count) ctx->event_pid_count = i + 1;
+            return;
+        }
+    }
+    /* Extremely unlikely overflow: reap quickly rather than leak. */
+    (void)kill(pid, SIGKILL);
+    for (int k = 0; k < 100; k++) {
+        r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) break;
+        usleep(1000);
+    }
+}
+
 static void report_detach_finalize_pid(report_async_t *ctx, pid_t pid) {
     if (!ctx || pid <= 0) return;
     int st = 0;
@@ -1756,6 +1881,40 @@ void report_async_init(report_async_t *ctx) {
     ctx->lock_sock = -1;
 }
 
+#ifdef MTRTOOL_TEST_HOOKS
+int report_test_recv_lock_fd(const char *storage_dir, int sock,
+                             int *out_lock_fd, int *out_failed,
+                             int *out_held, int *out_lock_sock) {
+    config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (storage_dir) {
+        snprintf(cfg.storage_dir, sizeof(cfg.storage_dir), "%s", storage_dir);
+    }
+    cfg.storage_enabled = 1;
+    report_async_t ctx;
+    report_async_init(&ctx);
+    ctx.lock_sock = sock;
+    report_try_recv_lock_fd(&cfg, &ctx);
+    if (out_lock_fd) *out_lock_fd = ctx.lock_fd;
+    if (out_failed) *out_failed = ctx.lock_fd_failed;
+    if (out_held) *out_held = ctx.lock_held;
+    if (out_lock_sock) *out_lock_sock = ctx.lock_sock;
+    if (ctx.lock_root_path[0] != '\0') {
+        storage_active_root_release(ctx.lock_root_path);
+        ctx.lock_root_path[0] = '\0';
+    }
+    if (ctx.lock_fd >= 0) {
+        close(ctx.lock_fd);
+        ctx.lock_fd = -1;
+    }
+    if (ctx.lock_sock >= 0) {
+        close(ctx.lock_sock);
+        ctx.lock_sock = -1;
+    }
+    return 0;
+}
+#endif
+
 int report_async_begin(const config_t *cfg, i18n_lang_t lang,
                        int64_t now_epoch, int daily_hour, int daily_min,
                        int retry_interval_seconds, int max_attempts,
@@ -1766,6 +1925,7 @@ int report_async_begin(const config_t *cfg, i18n_lang_t lang,
     }
     memset(res, 0, sizeof(*res));
     report_reap_detached(ctx, 0);
+    report_reap_event_pids(ctx, 0, 0, NULL);
     if (ctx->in_flight) return 0;
     double mono = report_mono_ms();
     char today[16];
@@ -1996,7 +2156,13 @@ static int report_async_durable_failure_terminal(
     report_release_lock(ctx);
     if (fdone && fpid > 0) report_detach_finalize_pid(ctx, fpid);
     if (write_event) {
-        report_state_save_error_event(cfg, lang, now_epoch, d);
+        pid_t ep = report_state_save_error_event_spawn(cfg, lang, now_epoch,
+                                                       d);
+        if (ep > 0) {
+            report_track_event_pid(ctx, ep);
+        } else if (ep < 0 && cfg && cfg->storage_enabled) {
+            report_event_not_persisted(lang, "storage_error");
+        }
     }
     return 1;
 }
@@ -2006,6 +2172,7 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                       report_attempt_result_t *res) {
     if (!cfg || !ctx || !res || !ctx->in_flight) return 0;
     report_reap_detached(ctx, 0);
+    report_reap_event_pids(ctx, 0, 0, NULL);
     report_try_recv_lock_fd(cfg, ctx);
     if (ctx->phase == REPORT_PHASE_PREP) {
         report_prep_t *pr = (report_prep_t *)ctx->prep;
@@ -2799,6 +2966,9 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
     }
     report_bg_reap_kill(&ctx->save_pid);
     report_reap_detached(ctx, 1);
+    int ev_killed = 0;
+    report_reap_event_pids(ctx, 100, 1, &ev_killed);
+    if (ev_killed > 0) report_event_not_persisted(lang, "storage_error");
     report_release_lock(ctx);
     if (cancel_rc != STORAGE_OK) {
         char emsg[512];
@@ -2893,6 +3063,7 @@ void report_async_maintenance(const config_t *cfg, i18n_lang_t lang,
                               int64_t now_epoch, report_async_t *ctx) {
     if (!cfg || !ctx || !cfg->storage_enabled) return;
     report_reap_detached(ctx, 0);
+    report_reap_event_pids(ctx, 0, 0, NULL);
     if (!ctx->reconcile_started && !ctx->in_flight) {
         ctx->reconcile_started = 1;
         if (report_bg_start_reconcile(cfg, lang, now_epoch, ctx) != 0) {

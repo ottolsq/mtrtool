@@ -45,6 +45,7 @@
 #define FEISHU_SNIPPET_MAX 160
 #define FEISHU_MAX_READS_PER_POLL 16
 #define FEISHU_GRACE_SECONDS 0.5
+#define FEISHU_OUTPUT_TAIL_MAX 16
 
 /* ---------------- small helpers ---------------- */
 
@@ -585,6 +586,8 @@ typedef struct {
     size_t output_len;
     int output_overflow; /* response exceeded the capture buffer / truncated */
     int output_has_nul;  /* response contained an embedded NUL byte */
+    char output_tail[FEISHU_OUTPUT_TAIL_MAX]; /* rolling tail of raw stdout */
+    size_t output_tail_len;
     char err_output[FEISHU_STDERR_MAX];
     size_t err_output_len;
     int killed;
@@ -1327,13 +1330,30 @@ static void job_finish(int success) {
 }
 
 static void job_drain_stream(int *fd_ptr, char *dst, size_t dstsz,
-                             size_t *dst_len, int *overflow, int *has_nul) {
+                             size_t *dst_len, int *overflow, int *has_nul,
+                             char *tail, size_t tail_sz, size_t *tail_len) {
     int reads = 0;
     while (*fd_ptr >= 0 && reads < FEISHU_MAX_READS_PER_POLL) {
         char buf[1024];
         ssize_t n = read(*fd_ptr, buf, sizeof(buf));
         if (n > 0) {
             if (has_nul && memchr(buf, '\0', (size_t)n) != NULL) *has_nul = 1;
+            if (tail && tail_sz > 0) {
+                size_t tl = tail_len ? *tail_len : 0;
+                if ((size_t)n >= tail_sz) {
+                    memcpy(tail, buf + ((size_t)n - tail_sz), tail_sz);
+                    tl = tail_sz;
+                } else {
+                    if (tl + (size_t)n > tail_sz) {
+                        size_t drop = tl + (size_t)n - tail_sz;
+                        memmove(tail, tail + drop, tl - drop);
+                        tl -= drop;
+                    }
+                    memcpy(tail + tl, buf, (size_t)n);
+                    tl += (size_t)n;
+                }
+                if (tail_len) *tail_len = tl;
+            }
             size_t space = dstsz - 1 - *dst_len;
             size_t take = (size_t)n < space ? (size_t)n : space;
             if (take > 0 && dst) {
@@ -1364,25 +1384,23 @@ static void job_drain_output(void) {
      * nonblocking on every poll so an over-long stream cannot deadlock curl. */
     job_drain_stream(&g_job.out_fd, g_job.output, sizeof(g_job.output),
                      &g_job.output_len, &g_job.output_overflow,
-                     &g_job.output_has_nul);
+                     &g_job.output_has_nul, g_job.output_tail,
+                     sizeof(g_job.output_tail), &g_job.output_tail_len);
     job_drain_stream(&g_job.err_fd, g_job.err_output, sizeof(g_job.err_output),
-                     &g_job.err_output_len, NULL, NULL);
+                     &g_job.err_output_len, NULL, NULL, NULL, 0, NULL);
 }
 
-/* curl's -w appends "\n%{http_code}" after the response body. Split that
- * suffix off g_job.output (bounded) and return the numeric HTTP status. */
-static int split_http_status(char *buf, size_t *len, int *status) {
+/* curl's -w appends "\n%{http_code}" after the response body. Parse that
+ * suffix from a bounded raw tail (independent of body capture overflow). */
+static int parse_http_status_tail(const char *buf, size_t len, int *status) {
     if (!buf || !len || !status) return 0;
-    size_t n = *len;
-    if (n < 4 || buf[n - 4] != '\n') return 0;
+    if (len < 4 || buf[len - 4] != '\n') return 0;
     int v = 0;
-    for (size_t i = n - 3; i < n; i++) {
+    for (size_t i = len - 3; i < len; i++) {
         if (buf[i] < '0' || buf[i] > '9') return 0;
         v = v * 10 + (buf[i] - '0');
     }
     if (v < 100 || v > 599) return 0;
-    buf[n - 4] = '\0';
-    *len = n - 4;
     *status = v;
     return 1;
 }
@@ -1393,12 +1411,26 @@ static void job_evaluate(int status) {
     int have_status = 0;
     int http_status = 0;
     int body_truncated = 0;
-    if (!g_job.output_overflow && g_job.output_len >= 4) {
-        size_t body_len = g_job.output_len;
-        if (split_http_status(g_job.output, &body_len, &http_status)) {
-            have_status = 1;
-            g_job.output_len = body_len;
-            if (body_len > FEISHU_RESPONSE_MAX - 1) body_truncated = 1;
+    if (parse_http_status_tail(g_job.output_tail, g_job.output_tail_len,
+                               &http_status)) {
+        have_status = 1;
+        if (!g_job.output_overflow) {
+            size_t body_len = g_job.output_len;
+            int st2 = 0;
+            if (body_len >= 4 &&
+                parse_http_status_tail(g_job.output, body_len, &st2) &&
+                st2 == http_status) {
+                body_len -= 4;
+                g_job.output[body_len] = '\0';
+                g_job.output_len = body_len;
+                if (body_len > FEISHU_RESPONSE_MAX - 1) body_truncated = 1;
+            } else {
+                /* Captured prefix and status tail disagree (or the tail was
+                   cut off): do not trust the body as a complete response. */
+                body_truncated = 1;
+            }
+        } else {
+            body_truncated = 1;
         }
     }
     char out_snippet[FEISHU_MSG_MAX];
@@ -1415,28 +1447,32 @@ static void job_evaluate(int status) {
         i18n_format_for(lang, msg, sizeof(msg), "feishu.err.timeout",
                          g_job.timeout_int);
     } else if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        if (g_job.output_has_nul) {
-            snprintf(msg, sizeof(msg), "%s",
-                     i18n_get_for(lang, "feishu.err.response_nul"));
-        } else if (g_job.output_overflow) {
-            snprintf(msg, sizeof(msg), "%s",
-                     i18n_get_for(lang, "feishu.err.response_truncated"));
-        } else if (!have_status) {
+        int definite_http =
+            have_status && http_status >= 400 && http_status < 500 &&
+            http_status != 408;
+        if (!have_status) {
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.err.http_status_missing"));
-        } else if (body_truncated) {
-            snprintf(msg, sizeof(msg), "%s",
-                     i18n_get_for(lang, "feishu.err.response_truncated"));
-        } else if (http_status < 200 || http_status > 299) {
-            /* 4xx (except 408 Request Timeout) is an explicit rejection by
-             * the endpoint and proves the report was not accepted. 5xx
-             * gateway/upstream errors and 3xx/1xx are ambiguous: an upstream
-             * may already have accepted the message before returning the
-             * error, so they must be treated as unknown rather than retried. */
-            definite_failure = (http_status >= 400 && http_status < 500 &&
-                                 http_status != 408);
+        } else if (definite_http) {
+            /* A complete, valid HTTP 4xx (except 408) status suffix is an
+               explicit endpoint rejection even when the response body is
+               unparseable, over the capture limit, or contains NUL bytes. */
+            definite_failure = 1;
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.http_status",
                              http_status);
+        } else if (http_status < 200 || http_status > 299) {
+            /* 408 Request Timeout, 5xx gateway/upstream errors and 3xx/1xx
+               are ambiguous: an upstream may already have accepted the
+               message before returning the error, so they are unknown and
+               never auto-retried. */
+            i18n_format_for(lang, msg, sizeof(msg), "feishu.err.http_status",
+                             http_status);
+        } else if (g_job.output_has_nul) {
+            snprintf(msg, sizeof(msg), "%s",
+                     i18n_get_for(lang, "feishu.err.response_nul"));
+        } else if (g_job.output_overflow || body_truncated) {
+            snprintf(msg, sizeof(msg), "%s",
+                     i18n_get_for(lang, "feishu.err.response_truncated"));
         } else {
             int cls = response_classify(g_job.output);
             if (cls == 1) {
@@ -1767,6 +1803,8 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     g_job.payload_off = 0;
     g_job.output[0] = '\0';
     g_job.output_len = 0;
+    g_job.output_tail[0] = '\0';
+    g_job.output_tail_len = 0;
     g_job.err_output[0] = '\0';
     g_job.err_output_len = 0;
     g_job.timeout_int = cfg->feishu_timeout_seconds;

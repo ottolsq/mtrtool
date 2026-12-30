@@ -25,12 +25,6 @@ RELEASE_LTO = -flto=auto
 # for unit tests when the toolchain supports compiling and linking them;
 # otherwise fall back to plain.
 SAN_FLAGS = -fsanitize=address,undefined,float-cast-overflow
-SANITIZE ?= $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c - $(SAN_FLAGS) -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
-ifeq ($(SANITIZE),1)
-TEST_SAN_FLAGS = $(SAN_FLAGS) -fno-omit-frame-pointer -g
-else
-TEST_SAN_FLAGS =
-endif
 
 SRCS := $(wildcard src/*.c)
 LIB_SRCS := $(filter-out src/main.c,$(SRCS))
@@ -44,6 +38,21 @@ TEST_MTRTOOL := build/mtrtool_test
 # Test-only environment hooks and path overrides are compiled only into the
 # instrumented test binary; the production ./mtrtool never defines this macro.
 TEST_BUILD_FLAGS := -DMTRTOOL_TEST_HOOKS -DMTRTOOL_TEST_BIN=\"build/mtrtool_test\"
+
+# Sanitizer auto-detection is lazy: only test targets evaluate the compiler
+# probe. Documentation checks, release builds and clean never invoke $(CC)
+# for probing (avoids compiler/core-dump issues in read-only or restricted
+# environments where the toolchain probe itself may abort).
+ifeq ($(SANITIZE),)
+ifneq ($(filter test $(TEST_BIN) $(TEST_MTRTOOL),$(MAKECMDGOALS)),)
+SANITIZE := $(shell printf 'int main(void){return 0;}\n' | $(CC) -x c - $(SAN_FLAGS) -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+endif
+endif
+ifeq ($(SANITIZE),1)
+TEST_SAN_FLAGS = $(SAN_FLAGS) -fno-omit-frame-pointer -g
+else
+TEST_SAN_FLAGS =
+endif
 
 .PHONY: all test clean check-docs
 

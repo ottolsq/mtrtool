@@ -81,6 +81,14 @@ void report_event(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
                   const char *reason);
 void report_state_save_error_event(const config_t *cfg, i18n_lang_t lang,
                                    int64_t now_epoch, const char *detail);
+/* Non-blocking variant for the daemon main loop: fork a short-lived helper
+ * that appends the storage_error diagnostic event and returns its pid (or -1
+ * when storage is disabled/fork failed). The caller reaps the pid. */
+pid_t report_state_save_error_event_spawn(const config_t *cfg,
+                                          i18n_lang_t lang,
+                                          int64_t now_epoch,
+                                          const char *detail);
+void report_event_not_persisted(i18n_lang_t lang, const char *type);
 uint64_t report_record_token_new(int64_t now_epoch);
 int report_record_load(const config_t *cfg, const char *date,
                        report_date_record_t *out, int *found);

@@ -205,6 +205,33 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
         storage_write_all_fd(fd, (const uint8_t *)b.buf, b.len) != 0) {
         rc = STORAGE_ERR_IO;
     }
+#ifdef MTRTOOL_TEST_HOOKS
+    if (rc == STORAGE_OK) {
+        long ms = 0;
+        const char *dms = util_test_env("MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS");
+        if (dms && *dms) {
+            ms = strtol(dms, NULL, 10);
+        } else {
+            const char *f =
+                util_test_env("MTRTOOL_TEST_EVENT_FSYNC_DELAY_FILE");
+            if (f && *f) {
+                int dfd = open(f, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+                if (dfd >= 0) {
+                    char dbuf[32];
+                    ssize_t dn = read(dfd, dbuf, sizeof(dbuf) - 1);
+                    close(dfd);
+                    if (dn > 0) {
+                        dbuf[dn] = '\0';
+                        ms = strtol(dbuf, NULL, 10);
+                    }
+                }
+            }
+        }
+        if (ms < 0) ms = 0;
+        if (ms > 30000) ms = 30000;
+        if (ms > 0) usleep((useconds_t)ms * 1000u);
+    }
+#endif
     if (rc == STORAGE_OK && fsync(fd) != 0) {
         rc = STORAGE_ERR_IO;
     }

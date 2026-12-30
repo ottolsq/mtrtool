@@ -4,6 +4,52 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.10 — 2026-12-30
+
+Ninth batch: fixes for the 0.5.9 read-only re-review findings (P1 partial `SCM_RIGHTS` receive fd leak, P2
+diagnostic-event disk I/O off the daemon main loop, P2 date-record read errors not acknowledged as persisted, P3
+HTTP 4xx vs response-body priority) plus a lazy Makefile sanitizer probe so `make check-docs` never invokes the
+compiler; no GPT/codex review in this batch. 中文简述：修复 0.5.9 终审确认的 `SCM_RIGHTS` 部分接收泄漏
+`report.lock`、终态诊断同步事件 I/O 卡主循环、日期记录 `REPORT_REC_IO` 被当作持久化完成、HTTP 4xx 与响应体
+校验优先级，并使 `make check-docs` 不依赖编译器探测；版本 0.5.10，二进制 334,240 B，`docs/architecture*.md` 未改。
+
+- **P1 partial `SCM_RIGHTS` receive leak (`report_async.c`, `report.h`):** the lock-fd receiver now collects every
+  installed `SCM_RIGHTS` descriptor before validating the message and closes all received fds (including the first
+  lock fd installed before kernel `MSG_CTRUNC`, extra fds, and invalid/missing cmsg layouts) on every refusal path;
+  active-root adoption happens only after the complete two-fd message validates, leaving no fd/registration leak
+  and keeping `report.lock` re-acquirable. Added a real-kernel regression (`report_lockfd_partial_receive_0510`)
+  using a helper process with `RLIMIT_NOFILE=5` (one free slot) plus a three-fd extra-descriptor case.
+- **P2 diagnostic-event I/O off the main loop (`report_state.c`, `report_async.c`, `report_internal.h`,
+  `storage_events.c`):** report diagnostic/report events are appended by short-lived helper children that reset
+  signals, redirect stdio to `/dev/null` and close all inherited fds (including `report.lock`). Synchronous/CLI paths
+  wait at most 250 ms and otherwise kill/reap with a localized degradation warning
+  (`report.warn.event_dropped`) while preserving durable report state; the daemon durable-failure terminal spawns
+  the helper detached and reaps it non-blockingly/boundedly on shutdown. Added event-fsync delay test hooks and
+  `report_event_offload_0510` (5 s in-process/CLI delay and 30 s daemon delay: main loop/sampling/SIGTERM stay
+  bounded, intent preserved, no fd leaks).
+- **P2 date-record read errors (`report_state.c`, `report_async.c`):** record transitions distinguish `OK`,
+  deterministic `CORRUPT` (preserved, `STORAGE_ERR_CORRUPT` conservative terminal), retryable `IO`
+  (`STORAGE_ERR_IO`) and stronger existing records (delivered/unknown/protected intent/newer attempt). Finalizer
+  retries IO within the ~2 s record budget, sends stage-4 only after the transition persists, and otherwise sends
+  `durable_failure`; shutdown returns `STORAGE_ERR_IO` instead of success. Added
+  `MTRTOOL_TEST_RECORD_READ_FAIL_COUNT` and `report_record_read_io_0510` (transient recovery, permanent normal-poll
+  terminal preserving intent, shutdown permanent/transient cases; existing corrupt/stronger semantics unchanged).
+- **P3 HTTP 4xx status/body precedence (`feishu.c`, `feishu.h`):** stdout keeps a rolling 16-byte tail so the
+  complete `\n%{http_code}` suffix is parsed even when the body exceeds the 4095-byte capture cap or contains NUL.
+  With curl exit 0, missing/truncated status stays `unknown`, complete valid HTTP 4xx (except 408) is definite
+  retryable `failed` regardless of NUL/oversized/unparseable body, 408/1xx/3xx/5xx stay `unknown`, and 2xx success
+  still requires a complete valid JSON body with numeric zero `code`/`StatusCode`. Added
+  `feishu_http4xx_priority_0510` cases and documentation updates; curl args/env/fd hygiene unchanged.
+- **Lazy sanitizer probe (`Makefile`):** `SANITIZE` auto-detection now runs only for test targets, so
+  `make check-docs`/release builds/`make clean` never invoke `$(CC)` for probing; `make test` still auto-detects
+  sanitizers. Local default `make check-docs` passed and an aborting `CC` wrapper confirmed no compiler invocation
+  (the reported core dump was not reproducible in the clean local environment; recorded in known-issues §14).
+- **Docs/version/validation:** version 0.5.10 (`common.h`/`i18n.c`/README/help/tests); updated README/README.zh-CN,
+  `CHANGELOG.md`, `docs/implementation.md`, `docs/testing.md`, `docs/known-issues.md` (new §14 with residual
+  risks/unverified items and corrected earlier absolute wording); `docs/architecture*.md` unchanged. `make clean &&
+  make` zero warnings, release binary **334,240 B** (≤350,000 B); sanitizer `make test`: all 129 tests, 382,045 checks pass with 0 failures and no sanitizer/LSan reports;
+  `make check-docs` and `git diff --check` pass; GitHub Actions `build-test` result recorded in PR #16.
+
 ## v0.5.9 — 2026-12-29
 
 Eighth batch: fixes for the 0.5.8 read-only re-review findings (P1 active-root lock handoff, P2 bounded normal

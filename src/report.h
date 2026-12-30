@@ -137,6 +137,8 @@ typedef struct {
     double pending_block_until_mono;
     pid_t detached_pids[4]; /* finalized children appending diagnostic events */
     int detached_count;
+    pid_t event_pids[4]; /* short-lived bounded diagnostic event helpers */
+    int event_pid_count;
     int attempt_num;
     int64_t attempt_ts;
     uint64_t attempt_token;
@@ -212,6 +214,16 @@ void report_async_maintenance(const config_t *cfg, i18n_lang_t lang,
 /* 1 when this report attempt currently owns the in-flight Feishu curl job
  * (send phase); 0 during preparation or idle (an alert may own curl then). */
 int report_async_sending(const report_async_t *ctx);
+
+#ifdef MTRTOOL_TEST_HOOKS
+/* Test-only: run the real lock-fd receiver once on a caller-supplied AF_UNIX
+ * socket (used by the RLIMIT_NOFILE partial-SCM_RIGHTS regression helper) and
+ * return the receiver's observable state. Any adopted lock fd / active-root
+ * registration is released before returning. */
+int report_test_recv_lock_fd(const char *storage_dir, int sock,
+                             int *out_lock_fd, int *out_failed,
+                             int *out_held, int *out_lock_sock);
+#endif
 
 /*
  * Generate + (when data exists) archive + send + persist state + write
