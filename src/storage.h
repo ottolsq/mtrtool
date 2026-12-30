@@ -237,6 +237,23 @@ int storage_open_root(const char *storage_dir);
 int storage_root_identity_matches(const char *storage_dir, int rootfd);
 
 /*
+ * Active-root handoff helpers used while a lock is transferred between
+ * processes (e.g. report.lock SCM_RIGHTS handoff):
+ *  - storage_active_root_adopt() registers an already validated root dirfd
+ *    received from another process under storage_dir's normalized path key.
+ *    It consumes rootfd on success and fails with ESTALE if the current
+ *    process already pins the same path to a different dev/ino identity.
+ *  - storage_active_root_dup_fd() duplicates this process's pinned root dirfd
+ *    for storage_dir (or fails with ESTALE when no registration exists).
+ *  - storage_active_root_release() drops one reference to a registration
+ *    previously created/adopted for the normalized path.
+ */
+int storage_active_root_adopt(const char *storage_dir, int rootfd,
+                              char *norm_out, size_t norm_sz);
+int storage_active_root_dup_fd(const char *storage_dir);
+void storage_active_root_release(const char *norm_path);
+
+/*
  * Append one record to the local-date history file selected by rec->epoch.
  * Device names must be non-empty and contain only [A-Za-z0-9._-] (max 63
  * chars); hash_hex must be 16 lowercase hex characters. Returns STORAGE_OK or
@@ -503,6 +520,9 @@ typedef struct {
 void storage_state_init(storage_state_t *st);
 int storage_state_load(const char *storage_dir, storage_state_t *st);
 int storage_state_save(const char *storage_dir, const storage_state_t *st);
+/* Same as storage_state_save() but relative to an already validated/pinned
+ * storage root dirfd (never re-resolves the storage path). */
+int storage_state_save_at(int rootfd, const storage_state_t *st);
 
 /* ---------------- single-instance lock ---------------- */
 
@@ -513,6 +533,9 @@ typedef struct {
 } storage_lock_t;
 
 void storage_lock_init(storage_lock_t *lock);
+/* Duplicate the validated root dirfd pinned by lock's active-root
+ * registration (owned by the current process). */
+int storage_lock_dup_root_fd(const storage_lock_t *lock);
 /* Acquires flock(LOCK_EX|LOCK_NB) on <dir>/lock. Returns STORAGE_OK,
  * STORAGE_ERR_LOCKED when another process holds it, or STORAGE_ERR_IO. */
 int storage_lock_acquire(const char *storage_dir, storage_lock_t *lock);

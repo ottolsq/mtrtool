@@ -17,6 +17,9 @@ CFLAGS = -std=c11 -Os -Wall -Wextra -Werror -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURC
 DEPFLAGS = -MMD -MP
 LDFLAGS = -Wl,--gc-sections $(HARDEN_LDFLAGS) $(RELOC_LDFLAGS)
 LDLIBS = -lncursesw -lcrypto -lm
+# Release-only LTO keeps the stripped binary within the 350,000 B budget after
+# the 0.5.9 durability fixes (test objects keep their plain sanitizer build).
+RELEASE_LTO = -flto=auto
 
 # Use AddressSanitizer + UndefinedBehaviorSanitizer (including float-cast-overflow)
 # for unit tests when the toolchain supports compiling and linking them;
@@ -47,10 +50,10 @@ TEST_BUILD_FLAGS := -DMTRTOOL_TEST_HOOKS -DMTRTOOL_TEST_BIN=\"build/mtrtool_test
 all: mtrtool
 
 mtrtool: $(OBJS)
-	$(CC) $(CFLAGS) $(OBJS) -o $@ $(LDFLAGS) -Wl,-s $(LDLIBS)
+	$(CC) $(CFLAGS) $(RELEASE_LTO) $(OBJS) -o $@ $(LDFLAGS) -Wl,-s $(LDLIBS)
 
 build/obj/%.o: src/%.c | build/obj
-	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(RELEASE_LTO) $(DEPFLAGS) -c $< -o $@
 
 build/obj:
 	mkdir -p $@

@@ -28,7 +28,7 @@ static int ui_same_double(double a, double b) {
 }
 
 /*
- * ncursesw TUI (v0.4b / version 0.5.8).
+ * ncursesw TUI (v0.4b / version 0.5.9).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)

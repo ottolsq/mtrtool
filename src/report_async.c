@@ -45,6 +45,19 @@
 #define REPORT_FINALIZE_SKIPPED 3
 #define REPORT_FINALIZE_UNKNOWN 4
 
+/* Bounded retry/time budgets for the normal (non-shutdown) finalizer path.
+ * Shutdown cancel keeps its own ~3 s persistence wait in
+ * report_cancel_finish_finalize(). */
+#define REPORT_FINALIZE_RECORD_RETRY_MS 50
+#define REPORT_FINALIZE_RECORD_BUDGET_MS 2000
+#define REPORT_FINALIZE_NORMAL_BUDGET_MS 5000
+#define REPORT_FINALIZE_LAUNCH_BUDGET_MS 3000
+#define REPORT_FINALIZE_NORMAL_LAUNCH_RETRY_MS 100
+#define REPORT_FINALIZE_LAUNCH_RETRY_MS 100
+#define REPORT_FINALIZE_RELAUNCH_MAX 8
+#define REPORT_FINALIZE_RELAUNCH_BUDGET_MS 3000
+#define REPORT_FINALIZE_TAIL_BUDGET_MS 1000
+
 typedef struct {
     uint32_t magic;
     int32_t rc;
@@ -105,6 +118,7 @@ typedef struct {
     int32_t state_save_failed;
     int32_t state_dirty;
     int32_t has_state;
+    int32_t durable_failure;
     storage_state_t state;
     char error[CONFIG_STR_MAX];
     char detail[CONFIG_STR_MAX];
@@ -122,6 +136,7 @@ typedef struct {
     int proof_ready;
     report_finalize_msg_t proof_msg;
     int record_ready;
+    double record_ready_mono;
     report_finalize_msg_t record_msg;
     int persist_failed;
     int persist_reported;
@@ -130,6 +145,10 @@ typedef struct {
     int64_t attempt_ts;
     uint64_t attempt_token;
     int launch_pending;
+    double started_mono_ms;
+    double next_launch_mono;
+    int launch_attempts;
+    int relaunch_count;
     int32_t outcome;
     int64_t now_epoch;
     char today_date[16];
@@ -171,21 +190,28 @@ static void report_release_lock(report_async_t *ctx) {
         close(ctx->lock_fd);
         ctx->lock_fd = -1;
     }
+    if (ctx->lock_root_path[0] != '\0') {
+        storage_active_root_release(ctx->lock_root_path);
+        ctx->lock_root_path[0] = '\0';
+    }
     if (ctx->lock_held) {
         ctx->lock_held = 0;
     }
     ctx->lock_fd_failed = 0;
 }
 
-/* Transfer a locked report.lock fd to the daemon main process so child death
- * (including SIGTERM from a control-group stop) cannot drop the lock while
- * delivery proof/failure state is still being persisted. */
-static int report_send_lock_fd(int sock, int fd) {
+/* Transfer a locked report.lock fd together with its pinned validated storage
+ * root dirfd to the daemon main process so child death (including SIGTERM
+ * from a control-group stop) cannot drop the lock while delivery proof/failure
+ * state is still being persisted, and the root identity stays bound to the
+ * lock fd across path replacement. */
+static int report_send_lock_fd(int sock, int fd, int rootfd) {
     char byte = 'L';
     struct iovec iov;
     iov.iov_base = &byte;
     iov.iov_len = 1;
-    char cbuf[CMSG_SPACE(sizeof(int))];
+    int fds[2] = {fd, rootfd};
+    char cbuf[CMSG_SPACE(2 * sizeof(int))];
     memset(cbuf, 0, sizeof(cbuf));
     struct msghdr mh;
     memset(&mh, 0, sizeof(mh));
@@ -196,8 +222,8 @@ static int report_send_lock_fd(int sock, int fd) {
     struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
     c->cmsg_level = SOL_SOCKET;
     c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    c->cmsg_len = CMSG_LEN(2 * sizeof(int));
+    memcpy(CMSG_DATA(c), fds, 2 * sizeof(int));
     ssize_t r;
     do {
         r = sendmsg(sock, &mh, MSG_NOSIGNAL);
@@ -205,8 +231,8 @@ static int report_send_lock_fd(int sock, int fd) {
     return r == 1 ? 0 : -1;
 }
 
-static void report_try_recv_lock_fd(report_async_t *ctx) {
-    if (!ctx || ctx->lock_sock < 0 || ctx->lock_fd >= 0 ||
+static void report_try_recv_lock_fd(const config_t *cfg, report_async_t *ctx) {
+    if (!cfg || !ctx || ctx->lock_sock < 0 || ctx->lock_fd >= 0 ||
         ctx->lock_fd_failed) {
         return;
     }
@@ -215,7 +241,7 @@ static void report_try_recv_lock_fd(report_async_t *ctx) {
         struct iovec iov;
         iov.iov_base = &byte;
         iov.iov_len = 1;
-        char cbuf[CMSG_SPACE(sizeof(int))];
+        char cbuf[CMSG_SPACE(2 * sizeof(int))];
         memset(cbuf, 0, sizeof(cbuf));
         struct msghdr mh;
         memset(&mh, 0, sizeof(mh));
@@ -250,27 +276,50 @@ static void report_try_recv_lock_fd(report_async_t *ctx) {
         struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
         if (c && c->cmsg_level == SOL_SOCKET &&
             c->cmsg_type == SCM_RIGHTS &&
-            c->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            int fd = -1;
-            memcpy(&fd, CMSG_DATA(c), sizeof(int));
-            if (fd >= 0) {
+            c->cmsg_len >= CMSG_LEN(2 * sizeof(int))) {
+            int fds[2] = {-1, -1};
+            memcpy(fds, CMSG_DATA(c), 2 * sizeof(int));
+            if (fds[0] >= 0 && fds[1] >= 0) {
                 const char *tr =
                     util_test_env("MTRTOOL_TEST_LOCK_FD_TRUNCATE");
                 if (tr && *tr) {
-                    close(fd);
+                    close(fds[0]);
+                    close(fds[1]);
                     ctx->lock_fd_failed = 1;
                     close(ctx->lock_sock);
                     ctx->lock_sock = -1;
                     break;
                 }
                 if (ctx->lock_fd < 0) {
-                    ctx->lock_fd = fd;
+                    char root_key[STORAGE_PATH_MAX];
+                    root_key[0] = '\0';
+                    if (storage_active_root_adopt(
+                            cfg->storage_dir, fds[1], root_key,
+                            sizeof(root_key)) != 0) {
+                        close(fds[0]);
+                        close(fds[1]);
+                        ctx->lock_fd_failed = 1;
+                        close(ctx->lock_sock);
+                        ctx->lock_sock = -1;
+                        break;
+                    }
+                    ctx->lock_fd = fds[0];
+                    snprintf(ctx->lock_root_path,
+                             sizeof(ctx->lock_root_path), "%s", root_key);
                     ctx->lock_held = 1;
                     close(ctx->lock_sock);
                     ctx->lock_sock = -1;
                     break;
                 }
-                close(fd);
+                close(fds[0]);
+                close(fds[1]);
+            } else {
+                if (fds[0] >= 0) close(fds[0]);
+                if (fds[1] >= 0) close(fds[1]);
+                ctx->lock_fd_failed = 1;
+                close(ctx->lock_sock);
+                ctx->lock_sock = -1;
+                break;
             }
         } else {
             ctx->lock_fd_failed = 1;
@@ -303,6 +352,14 @@ static int report_restore_cancelled_intent_locked(const config_t *cfg,
     }
     if (ctx->lock_fd >= 0) {
         ctx->lock_held = 1;
+        int rootfd = storage_active_root_dup_fd(cfg->storage_dir);
+        if (rootfd >= 0) {
+            int rrc = report_record_restore_cancelled_intent_at(
+                cfg, rootfd, ctx->today_date, ctx->attempt_token, errbuf,
+                errbuf_sz);
+            close(rootfd);
+            return rrc;
+        }
         return report_record_restore_cancelled_intent(
             cfg, ctx->today_date, ctx->attempt_token, errbuf, errbuf_sz);
     }
@@ -315,8 +372,15 @@ static int report_restore_cancelled_intent_locked(const config_t *cfg,
         }
         return STORAGE_ERR_IO;
     }
-    int rrc = report_record_restore_cancelled_intent(
-        cfg, ctx->today_date, ctx->attempt_token, errbuf, errbuf_sz);
+    int rootfd = storage_active_root_dup_fd(cfg->storage_dir);
+    int rrc = rootfd >= 0
+                  ? report_record_restore_cancelled_intent_at(
+                        cfg, rootfd, ctx->today_date, ctx->attempt_token,
+                        errbuf, errbuf_sz)
+                  : report_record_restore_cancelled_intent(
+                        cfg, ctx->today_date, ctx->attempt_token, errbuf,
+                        errbuf_sz);
+    if (rootfd >= 0) close(rootfd);
     storage_lock_release(&lk);
     return rrc;
 }
@@ -327,7 +391,7 @@ static int report_restore_cancelled_intent_locked(const config_t *cfg,
  * the on-disk record untouched (safe failure). */
 static int report_prep_ensure_lock(const config_t *cfg, report_async_t *ctx) {
     if (!cfg || !ctx) return 0;
-    report_try_recv_lock_fd(ctx);
+    report_try_recv_lock_fd(cfg, ctx);
     if (ctx->lock_held && ctx->lock_fd >= 0) return 1;
     if (ctx->lock_sock >= 0) {
         close(ctx->lock_sock);
@@ -338,8 +402,11 @@ static int report_prep_ensure_lock(const config_t *cfg, report_async_t *ctx) {
     int lrc = storage_report_lock_acquire(cfg->storage_dir, 0, &lk);
     if (lrc != STORAGE_OK) return 0;
     ctx->lock_fd = lk.fd;
+    snprintf(ctx->lock_root_path, sizeof(ctx->lock_root_path), "%s",
+             lk.root_path);
     lk.fd = -1;
-    storage_lock_release(&lk);
+    lk.path[0] = '\0';
+    lk.root_path[0] = '\0';
     ctx->lock_held = 1;
     return 1;
 }
@@ -542,6 +609,47 @@ static int report_child_sanitize_fds2(int keep1, int keep2, pid_t parent_pid) {
     if (maxfd < 0 || maxfd > 65536) maxfd = 65536;
     for (int fd = 5; fd < (int)maxfd; fd++) close(fd);
     return 0;
+}
+
+/* Sanitize a child keeping the result pipe -> 3 and a pinned storage root
+ * dirfd -> 4. Returns 3 on success (or -1 on failure). */
+static int report_child_sanitize_fds_root(int keep1, int keep2,
+                                         pid_t parent_pid, int *out_root_fd) {
+    if (out_root_fd) *out_root_fd = -1;
+    if (keep2 < 0) return -1;
+#ifdef PR_SET_PDEATHSIG
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+#endif
+    if (getppid() != parent_pid) _exit(1);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGPIPE, SIG_DFL);
+    int f1 = fcntl(keep1, F_DUPFD_CLOEXEC, 8);
+    int f2 = fcntl(keep2, F_DUPFD_CLOEXEC, 9);
+    if (f1 < 0 || f2 < 0) {
+        if (f1 >= 0) close(f1);
+        if (f2 >= 0) close(f2);
+        _exit(1);
+    }
+    close(0);
+    close(1);
+    close(2);
+    report_child_attach_null_stdio();
+    if (dup2(f1, 3) < 0 || dup2(f2, 4) < 0) _exit(1);
+    close(f1);
+    close(f2);
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 5u, ~0u, 0u) == 0) {
+        if (out_root_fd) *out_root_fd = 4;
+        return 3;
+    }
+#endif
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 0 || maxfd > 65536) maxfd = 65536;
+    for (int fd = 5; fd < (int)maxfd; fd++) close(fd);
+    if (out_root_fd) *out_root_fd = 4;
+    return 3;
 }
 
 /* Sanitize a child keeping three fds: result write -> 3, control read -> 4,
@@ -758,9 +866,11 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         }
     }
 #endif
-    /* Hand the locked fd (same open file description) to the daemon main
-       process; then drop this child's copy so only the parent controls the
-       lock lifetime. */
+    /* Hand the locked fd (same open file description) and the pinned
+       validated storage root dirfd to the daemon main process; then drop this
+       child's lock-fd copy so only the parent controls the lock lifetime while
+       the child keeps its active-root registration for pinned generation
+       writes until it exits. */
     int skip_lock_fd = 0;
     {
         const char *sk = util_test_env("MTRTOOL_TEST_PREP_SKIP_LOCK_FD");
@@ -775,8 +885,22 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
             if (ms > 0) usleep((useconds_t)ms * 1000u);
         }
     }
-    if (lock_sock_out < 0 ||
-        (!skip_lock_fd && report_send_lock_fd(lock_sock_out, lock.fd) != 0)) {
+    int root_fd = -1;
+    int send_failed = 0;
+    int skipped_handoff = 0;
+    if (lock_sock_out < 0) {
+        send_failed = 1;
+    } else if (skip_lock_fd) {
+        skipped_handoff = 1;
+    } else {
+        root_fd = storage_lock_dup_root_fd(&lock);
+        if (root_fd < 0 ||
+            report_send_lock_fd(lock_sock_out, lock.fd, root_fd) != 0) {
+            send_failed = 1;
+        }
+        if (root_fd >= 0) close(root_fd);
+    }
+    if (send_failed) {
         if (lock_sock_out >= 0) close(lock_sock_out);
         storage_lock_release(&lock);
         msg.lock_failed = 1;
@@ -785,7 +909,16 @@ static void report_prep_child_run(const config_t *cfg, i18n_lang_t lang,
         report_prep_child_exit_msg(out_fd, ctl_fd, NULL, &msg, 0);
     }
     close(lock_sock_out);
-    storage_lock_release(&lock);
+    if (skipped_handoff) {
+        /* Test hook: behave as if the fd was silently dropped (no lock fd
+           owned by the parent) while the prep child still reports success. */
+        storage_lock_release(&lock);
+    } else {
+        if (lock.fd >= 0) close(lock.fd);
+        lock.fd = -1;
+        lock.path[0] = '\0';
+        lock.root_path[0] = '\0';
+    }
     {
         const char *pms =
             util_test_env("MTRTOOL_TEST_PREP_STATE_LOAD_DELAY_MS");
@@ -1016,7 +1149,7 @@ static void report_finalize_send_msg(int fd, const report_finalize_msg_t *msg) {
     (void)report_state_write_all_fd(fd, (const char *)msg, sizeof(*msg));
 }
 
-static int report_finalize_transition_record(const config_t *cfg,
+static int report_finalize_transition_record(const config_t *cfg, int rootfd,
                                              int outcome,
                                              const char *today_date,
                                              int64_t now_epoch,
@@ -1029,25 +1162,43 @@ static int report_finalize_transition_record(const config_t *cfg,
     int attempt = attempt_num > 0 ? attempt_num : 1;
     int64_t started = attempt_ts > 0 ? attempt_ts : now_epoch;
     if (outcome == REPORT_FINALIZE_SENT) {
-        return report_record_transition_delivered(
-            cfg, today_date, attempt, started, now_epoch, token, errbuf,
-            errbuf_sz);
+        return report_record_transition_delivered_at(
+            cfg, rootfd, today_date, attempt, started, now_epoch, token,
+            errbuf, errbuf_sz);
     }
     if (outcome == REPORT_FINALIZE_SEND_FAILED ||
         outcome == REPORT_FINALIZE_PREP_FAILED) {
-        return report_record_transition_failed(cfg, today_date, attempt,
-                                               started, now_epoch, token,
-                                               outcome ==
-                                                   REPORT_FINALIZE_PREP_FAILED,
-                                               out_applied, errbuf,
-                                               errbuf_sz);
+        return report_record_transition_failed_at(
+            cfg, rootfd, today_date, attempt, started, now_epoch, token,
+            outcome == REPORT_FINALIZE_PREP_FAILED, out_applied, errbuf,
+            errbuf_sz);
     }
     if (outcome == REPORT_FINALIZE_UNKNOWN) {
-        return report_record_transition_unknown(cfg, today_date, attempt,
-                                                started, now_epoch, token,
-                                                errbuf, errbuf_sz);
+        return report_record_transition_unknown_at(
+            cfg, rootfd, today_date, attempt, started, now_epoch, token,
+            errbuf, errbuf_sz);
     }
     return STORAGE_OK;
+}
+
+static void report_finalize_send_durable_failure(int out_fd, int outcome,
+                                                 const char *detail) {
+    report_finalize_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.magic = REPORT_FINALIZE_MAGIC;
+    msg.stage = 2;
+    msg.outcome = outcome;
+    msg.durable_failure = 1;
+    msg.proof_failed = 1;
+    msg.success_sent = 0;
+    msg.has_state = 0;
+    msg.state_save_failed = 1;
+    msg.state_dirty = 1;
+    snprintf(msg.detail, sizeof(msg.detail), "%s",
+             detail && detail[0] ? detail : "report state record not persisted");
+    snprintf(msg.error, sizeof(msg.error),
+             "report finalization failed: %.300s", msg.detail);
+    report_finalize_send_msg(out_fd, &msg);
 }
 
 static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
@@ -1057,10 +1208,18 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
                                       const char *archive_path,
                                       const storage_state_t *state_in,
                                       int attempt_num, int64_t attempt_ts,
-                                      uint64_t token, int fd,
+                                      uint64_t token, int fd, int root_fd,
                                       pid_t parent_pid) {
-    int out_fd = report_child_sanitize_fds(fd, parent_pid);
-    if (out_fd < 0) _exit(1);
+    int pinned_root_fd = -1;
+    int out_fd = report_child_sanitize_fds_root(fd, root_fd, parent_pid,
+                                                &pinned_root_fd);
+    if (out_fd < 0 || pinned_root_fd < 0) _exit(1);
+#ifdef MTRTOOL_TEST_HOOKS
+    {
+        const char *die = util_test_env("MTRTOOL_TEST_FINALIZE_CHILD_EXIT");
+        if (die && *die) _exit(1);
+    }
+#endif
     report_finalize_msg_t msg;
     memset(&msg, 0, sizeof(msg));
     msg.magic = REPORT_FINALIZE_MAGIC;
@@ -1101,12 +1260,14 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
     last_rec_err[0] = '\0';
     int had_retry = 0;
     int rec_applied = 0;
+    double retry_start = report_mono_ms();
     for (;;) {
         char rerr[CONFIG_STR_MAX];
         rerr[0] = '\0';
         if (report_finalize_transition_record(
-                cfg, outcome, today_date, now_epoch, f_attempt, f_ts, token,
-                &rec_applied, rerr, sizeof(rerr)) == STORAGE_OK) {
+                cfg, pinned_root_fd, outcome, today_date, now_epoch,
+                f_attempt, f_ts, token, &rec_applied, rerr,
+                sizeof(rerr)) == STORAGE_OK) {
             break;
         }
         had_retry = 1;
@@ -1133,7 +1294,16 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
             report_finalize_send_msg(out_fd, &pmsg);
             persist_reported = 1;
         }
-        usleep(50000);
+        if (report_mono_ms() - retry_start >=
+            (double)REPORT_FINALIZE_RECORD_BUDGET_MS) {
+            report_finalize_send_durable_failure(out_fd, outcome,
+                                                 last_rec_err);
+            report_state_save_error_event(cfg, lang, now_epoch,
+                                          last_rec_err);
+            close(out_fd);
+            _exit(0);
+        }
+        usleep(REPORT_FINALIZE_RECORD_RETRY_MS * 1000);
     }
     /* Confirm only after the date record (including directory fsync) is
        durable. The parent may release shutdown before slower legacy receipt/
@@ -1172,8 +1342,9 @@ static void report_finalize_child_run(const config_t *cfg, i18n_lang_t lang,
         rec_err[0] = '\0';
         state_err[0] = '\0';
         report_persist_delivery_proof_raw(
-            cfg, now_epoch, today_date, archive_path, &st, &rec_rc, rec_err,
-            sizeof(rec_err), &sav_rc, state_err, sizeof(state_err));
+            cfg, pinned_root_fd, now_epoch, today_date, archive_path, &st,
+            &rec_rc, rec_err, sizeof(rec_err), &sav_rc, state_err,
+            sizeof(state_err));
         memset(&msg, 0, sizeof(msg));
         msg.magic = REPORT_FINALIZE_MAGIC;
         msg.stage = 1;
@@ -1339,6 +1510,7 @@ static void report_finalize_read(report_finalize_t *fz) {
                 if (fz->msg.stage == 4) {
                     fz->record_msg = fz->msg;
                     fz->record_ready = 1;
+                    fz->record_ready_mono = report_mono_ms();
                     memset(&fz->msg, 0, sizeof(fz->msg));
                     fz->got = 0;
                     continue;
@@ -1497,8 +1669,13 @@ static int report_finalize_launch(const config_t *cfg, i18n_lang_t lang,
                                   report_finalize_t *fz) {
     if (!cfg || !fz) return -1;
     if (report_test_fail_launch_once()) return -1;
+    int root_fd = storage_active_root_dup_fd(cfg->storage_dir);
+    if (root_fd < 0) return -1;
     int pfd[2];
-    if (pipe(pfd) != 0) return -1;
+    if (pipe(pfd) != 0) {
+        close(root_fd);
+        return -1;
+    }
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
     (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
@@ -1508,6 +1685,7 @@ static int report_finalize_launch(const config_t *cfg, i18n_lang_t lang,
     if (pid < 0) {
         close(pfd[0]);
         close(pfd[1]);
+        close(root_fd);
         return -1;
     }
     if (pid == 0) {
@@ -1515,9 +1693,11 @@ static int report_finalize_launch(const config_t *cfg, i18n_lang_t lang,
         report_finalize_child_run(cfg, lang, fz->now_epoch, fz->outcome,
                                   fz->reason, fz->today_date, fz->archive_path,
                                   &fz->state, fz->attempt_num, fz->attempt_ts,
-                                  fz->attempt_token, pfd[1], parent_pid);
+                                  fz->attempt_token, pfd[1], root_fd,
+                                  parent_pid);
         _exit(1);
     }
+    close(root_fd);
     close(pfd[1]);
     fz->pid = pid;
     fz->fd = pfd[0];
@@ -1550,6 +1730,11 @@ static int report_finalize_start_ex(const config_t *cfg, i18n_lang_t lang,
     fz->attempt_ts = ctx->attempt_ts >= 0 ? ctx->attempt_ts : now_epoch;
     fz->attempt_token = ctx->attempt_token;
     fz->state = ctx->state;
+    fz->started_mono_ms = report_mono_ms();
+    fz->next_launch_mono = 0;
+    fz->launch_attempts = 0;
+    fz->relaunch_count = 0;
+    fz->record_ready_mono = 0;
     ctx->finalize = fz;
     ctx->phase = REPORT_PHASE_FINALIZE;
     if (report_finalize_launch(cfg, lang, fz) != 0) {
@@ -1765,12 +1950,63 @@ static int report_async_queue_prep_failed(const config_t *cfg,
     return 1;
 }
 
+/* Normal-path finalizer gave up within its bounded retry/time budget: keep
+ * existing on-disk intent/evidence untouched, clear in-flight state, release
+ * report.lock, suppress automatic retries of this date in this ctx, and log
+ * a best-effort diagnostic event. */
+static int report_async_durable_failure_terminal(
+    const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
+    report_async_t *ctx, report_attempt_result_t *res, const char *detail,
+    int kill_child, int write_event) {
+    report_fill_result_common(res, now_epoch);
+    res->attempted = 1;
+    res->sent = 0;
+    res->state_save_failed = 1;
+    res->durable_failure = 1;
+    res->pending_unconfirmed = 1;
+    snprintf(res->today_date, sizeof(res->today_date), "%s",
+             ctx->today_date);
+    snprintf(res->pending_date, sizeof(res->pending_date), "%s",
+             ctx->today_date[0] ? ctx->today_date : res->today_date);
+    res->archived = ctx->archive_path[0] ? 1 : 0;
+    snprintf(res->archive_path, sizeof(res->archive_path), "%s",
+             ctx->archive_path);
+    const char *d = detail && detail[0] ? detail : "finalization failed";
+    snprintf(res->error, sizeof(res->error), "report finalization failed: %.300s",
+             d);
+    snprintf(res->state_error, sizeof(res->state_error), "%.300s", d);
+    if (res->today_date[0] != '\0') {
+        snprintf(ctx->pending_block_date, sizeof(ctx->pending_block_date),
+                 "%s", res->today_date);
+        ctx->pending_block_until_mono =
+            report_mono_ms() + 24.0 * 3600.0 * 1000.0;
+    }
+    report_finalize_t *fz = (report_finalize_t *)ctx->finalize;
+    pid_t fpid = 0;
+    int fdone = 0;
+    if (fz) {
+        fpid = fz->pid;
+        fdone = fz->done;
+        if (kill_child && fz->pid > 0) report_finalize_reap_kill(fz);
+        report_finalize_free(fz);
+        ctx->finalize = NULL;
+    }
+    ctx->in_flight = 0;
+    ctx->phase = REPORT_PHASE_NONE;
+    report_release_lock(ctx);
+    if (fdone && fpid > 0) report_detach_finalize_pid(ctx, fpid);
+    if (write_event) {
+        report_state_save_error_event(cfg, lang, now_epoch, d);
+    }
+    return 1;
+}
+
 int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                       int64_t now_epoch, report_async_t *ctx,
                       report_attempt_result_t *res) {
     if (!cfg || !ctx || !res || !ctx->in_flight) return 0;
     report_reap_detached(ctx, 0);
-    report_try_recv_lock_fd(ctx);
+    report_try_recv_lock_fd(cfg, ctx);
     if (ctx->phase == REPORT_PHASE_PREP) {
         report_prep_t *pr = (report_prep_t *)ctx->prep;
         if (!pr) {
@@ -1803,7 +2039,7 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                received (missing/truncated SCM_RIGHTS). Never start curl
                without confirming the lock; abort safely and restore this
                attempt's intent so the date remains retryable. */
-            report_try_recv_lock_fd(ctx);
+            report_try_recv_lock_fd(cfg, ctx);
             if (!(ctx->lock_held && ctx->lock_fd >= 0)) {
                 if (pr->control_fd >= 0) {
                     close(pr->control_fd);
@@ -2046,28 +2282,65 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             return 1;
         }
         if (fz->launch_pending) {
+            double now = report_mono_ms();
+            if (now < fz->next_launch_mono) return 0;
             if (report_finalize_launch(cfg, lang, fz) != 0) {
                 fz->launch_pending = 1;
+                fz->launch_attempts++;
+                fz->next_launch_mono =
+                    now + REPORT_FINALIZE_NORMAL_LAUNCH_RETRY_MS;
+                if (now - fz->started_mono_ms >=
+                        (double)REPORT_FINALIZE_LAUNCH_BUDGET_MS ||
+                    fz->launch_attempts >= 1000) {
+                    return report_async_durable_failure_terminal(
+                        cfg, lang, now_epoch, ctx, res,
+                        "finalizer launch failed", 1, 1);
+                }
                 return 0;
             }
+            fz->launch_pending = 0;
+            fz->next_launch_mono = 0;
         }
         if (!report_finalize_step(fz)) {
             report_finalize_note_persist_failure(fz, lang);
-            return 0;
+            double now = report_mono_ms();
+            if (now - fz->started_mono_ms >=
+                    (double)REPORT_FINALIZE_NORMAL_BUDGET_MS &&
+                !fz->proof_ready && !fz->record_ready && !fz->done) {
+                return report_async_durable_failure_terminal(
+                    cfg, lang, now_epoch, ctx, res, "finalizer timed out", 1,
+                    1);
+            }
+            if (now - fz->started_mono_ms >=
+                (double)REPORT_FINALIZE_NORMAL_BUDGET_MS) {
+                if (fz->pid > 0 && !fz->done) report_finalize_reap_kill(fz);
+            } else {
+                return 0;
+            }
+        } else {
+            report_finalize_note_persist_failure(fz, lang);
         }
-        report_finalize_note_persist_failure(fz, lang);
-        if (fz->failed && !fz->done && !fz->proof_ready) {
+        if (fz->failed && !fz->done && !fz->proof_ready &&
+            !fz->record_ready) {
             /* Finalizer died before a durable stage: relaunch it rather than
-               releasing report.lock without proof/retry state. */
+               releasing report.lock without proof/retry state, bounded by
+               attempt count and time budget. */
+            fz->relaunch_count++;
+            if (fz->relaunch_count > REPORT_FINALIZE_RELAUNCH_MAX ||
+                report_mono_ms() - fz->started_mono_ms >=
+                    (double)REPORT_FINALIZE_RELAUNCH_BUDGET_MS) {
+                return report_async_durable_failure_terminal(
+                    cfg, lang, now_epoch, ctx, res,
+                    "finalizer exited before persisting record", 0, 1);
+            }
             fz->failed = 0;
             fz->exited = 0;
             fz->got = 0;
             fz->fd = -1;
             fz->pid = 0;
             fz->launch_pending = 1;
-            if (report_finalize_launch(cfg, lang, fz) != 0) {
-                fz->launch_pending = 1;
-            }
+            fz->next_launch_mono =
+                report_mono_ms() + REPORT_FINALIZE_NORMAL_LAUNCH_RETRY_MS;
             return 0;
         }
         report_fill_result_common(res, now_epoch);
@@ -2076,6 +2349,15 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
             rm = &fz->msg;
         } else if (fz->proof_ready) {
             rm = &fz->proof_msg;
+        } else if (fz->record_ready) {
+            rm = &fz->record_msg;
+        }
+        if (rm && rm->durable_failure) {
+            char det[CONFIG_STR_MAX];
+            snprintf(det, sizeof(det), "%s",
+                     rm->error[0] ? rm->error : rm->detail);
+            return report_async_durable_failure_terminal(
+                cfg, lang, now_epoch, ctx, res, det, 0, 0);
         }
         int outcome = rm ? rm->outcome : REPORT_FINALIZE_SEND_FAILED;
         res->archived =
@@ -2217,7 +2499,8 @@ static int report_finalize_apply_cancel_ctx(report_async_t *ctx,
     if (!ctx || !msg) return STORAGE_ERR_IO;
     int outcome = msg->outcome;
     int rc = STORAGE_OK;
-    if (outcome == REPORT_FINALIZE_SENT && msg->proof_failed) {
+    if (msg->durable_failure ||
+        (outcome == REPORT_FINALIZE_SENT && msg->proof_failed)) {
         rc = STORAGE_ERR_IO;
     }
     if (rc != STORAGE_OK) return rc;
@@ -2232,7 +2515,6 @@ static int report_finalize_apply_cancel_ctx(report_async_t *ctx,
 }
 
 #define REPORT_FINALIZE_PERSIST_WAIT_MS 3000
-#define REPORT_FINALIZE_LAUNCH_RETRY_MS 100
 
 static int report_cancel_finish_finalize(const config_t *cfg,
                                          i18n_lang_t lang, int64_t now_epoch,
@@ -2269,13 +2551,16 @@ static int report_cancel_finish_finalize(const config_t *cfg,
        or reports failure. The stage-4 ack is only sent after the record's
        directory fsync succeeded, so it is safe durable proof; a merely
        visible un-fsynced record is never accepted. */
-    if (!fz->proof_ready && !fz->done && !fz->failed) {
-        while (!fz->proof_ready && !fz->done && !fz->failed &&
+    if (!fz->record_ready && !fz->proof_ready && !fz->done && !fz->failed) {
+        while (!fz->record_ready && !fz->proof_ready && !fz->done &&
+               !fz->failed &&
                report_mono_ms() < deadline) {
-            report_try_recv_lock_fd(ctx);
+            report_try_recv_lock_fd(cfg, ctx);
             (void)report_finalize_step(fz);
             report_finalize_note_persist_failure(fz, lang);
-            if (fz->proof_ready || fz->done || fz->failed) break;
+            if (fz->record_ready || fz->proof_ready || fz->done ||
+                fz->failed)
+                break;
             usleep(5000);
         }
     }
@@ -2285,7 +2570,23 @@ static int report_cancel_finish_finalize(const config_t *cfg,
         if (remaining < 0) remaining = 0;
         int poll_budget = event_budget_ms > 0 ? event_budget_ms : 0;
         if (poll_budget > remaining) poll_budget = remaining;
-        if ((fz->record_ready || fz->proof_ready) && !fz->done &&
+        /* Stage-4 confirms the durable date record. Legacy receipt/state
+           output is best effort from here on: allow at most a short bounded
+           grace period for it, never the whole shutdown budget. */
+        if (fz->record_ready && !fz->proof_ready && !fz->done &&
+            !fz->failed) {
+            double tail = report_mono_ms() +
+                          (double)REPORT_FINALIZE_TAIL_BUDGET_MS;
+            if (tail > deadline) tail = deadline;
+            while (!fz->proof_ready && !fz->done && !fz->failed &&
+                   report_mono_ms() < tail) {
+                (void)report_finalize_step(fz);
+                report_finalize_note_persist_failure(fz, lang);
+                if (fz->proof_ready || fz->done || fz->failed) break;
+                usleep(5000);
+            }
+        }
+        if (fz->proof_ready && !fz->record_ready && !fz->done &&
             !fz->failed && poll_budget > 0) {
             (void)report_finalize_poll_budget(fz, poll_budget);
         }
@@ -2333,7 +2634,7 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
                            int64_t now_epoch, report_async_t *ctx) {
     if (!ctx) return STORAGE_OK;
     int cancel_rc = STORAGE_OK;
-    report_try_recv_lock_fd(ctx);
+    report_try_recv_lock_fd(cfg, ctx);
     if (ctx->phase == REPORT_PHASE_PREP) {
         report_prep_t *pr = (report_prep_t *)ctx->prep;
         int child_terminated = 1;
@@ -2346,7 +2647,7 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
                 child_terminated = 0;
                 for (int i = 0; i < 2000; i++) {
                     int st = 0;
-                    report_try_recv_lock_fd(ctx);
+                    report_try_recv_lock_fd(cfg, ctx);
                     pid_t r = waitpid(pid, &st, WNOHANG);
                     if (r == pr->pid || (r < 0 && errno == ECHILD)) {
                         pr->pid = 0;
@@ -2361,7 +2662,7 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
                        prep worker is still alive. */
                     for (int i = 0; i < 1000; i++) {
                         int st = 0;
-                        report_try_recv_lock_fd(ctx);
+                        report_try_recv_lock_fd(cfg, ctx);
                         pid_t r = waitpid(pr->pid, &st, WNOHANG);
                         if (r == pr->pid || (r < 0 && errno == ECHILD)) {
                             pr->pid = 0;
@@ -2376,7 +2677,7 @@ int report_async_cancel_at(const config_t *cfg, i18n_lang_t lang,
             for (int i = 0; i < 4 && ctx->lock_sock >= 0 &&
                             ctx->lock_fd < 0;
                  i++) {
-                report_try_recv_lock_fd(ctx);
+                report_try_recv_lock_fd(cfg, ctx);
             }
             if (ctx->lock_sock >= 0 && ctx->lock_fd < 0) {
                 close(ctx->lock_sock);

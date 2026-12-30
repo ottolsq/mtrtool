@@ -4,6 +4,48 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.9 — 2026-12-29
+
+Eighth batch: fixes for the 0.5.8 read-only re-review findings (P1 active-root lock handoff, P2 bounded normal
+finalizer terminal state, P3 stage-4 shutdown wait, failure-classification contract/docs consistency); no
+GPT/codex review in this batch. 中文简述：修复 0.5.8 只读复审确认的 active-root 身份随 lock fd 交接、正常 finalizer
+持久化/启动/子进程死亡有界终态、stage-4 后关停及时退出，并统一失败分类契约与残余风险文档；版本 0.5.9，release-only
+LTO 将二进制降到 330,144 B，`docs/architecture*.md` 未改。
+
+- **P1 active-root identity follows lock fd handoff (`storage.c/.h`, `report_state.c`, `report_async.c`,
+  `storage_events.c`):** prep child sends the locked `report.lock` fd and its pinned validated storage root dirfd
+  together over `SCM_RIGHTS`; the parent adopts/refcounts that active-root identity (sharing a daemon `<dir>/lock`
+  registration when present) and `report_release_lock()` releases exactly its reference. The prep child keeps its
+  active-root registration after handoff until exit. The finalizer gets a dup of the pinned root dirfd (kept as fd 4)
+  and uses `report_record_*_at()`, `storage_state_save_at()` and pinned receipt writes for date-record/receipt/state
+  load/write/fsync/rename so replacing the storage path via rename/symlink cannot redirect writes to a new tree.
+  Added root-replacement (dir and symlink) barrier test plus daemon long-registration regression test.
+- **P2 bounded normal finalizer terminal state (`report_async.c`):** normal-path finalizer record persistence retries
+  are bounded (~2 s, 50 ms spacing); parent normal polling bounds launch retries (~3 s), child-death relaunches
+  (max 8 / ~3 s), and the whole finalize phase (~5 s). On exhaustion an explicit `durable_failure` terminal preserves
+  on-disk intent/evidence, records a best-effort diagnostic event, releases `report.lock`, clears in-flight/phase,
+  suppresses automatic retry of that date in the context, and returns conservative error flags; shutdown keeps its
+  bounded ~3 s behaviour and exit 1 semantics. Added permanent fsync failure, read-only report-state, persistent
+  launch failure and repeated child-exit normal-poll tests (with next-day/manual send checks and fd/leak checks).
+- **P3 stage-4 shutdown exit (`report_async.c`):** `record_ready` (stage-4 durable confirmation) is now part of the
+  cancel wait condition; after stage 4, shutdown grants only a short ~1 s bounded grace period to non-critical
+  receipt/state/event tail output, then safely aborts/reaps/frees the finalizer. Added a 6 s slow-receipt stage-4
+  shutdown test; existing 0.5.8 shutdown tests still pass.
+- **P3 unified failure classification contract (`feishu.c/.h`, `report*.c`, tests, docs):** pre-request definite
+  failures (validation/launch, URL/proxy/DNS/connect/TLS setup; e.g. curl exit 4/6/7/35/43/48/60/126/127 and the
+  existing SSL setup codes) and explicit rejections (HTTP 4xx except 408; complete JSON numeric non-zero
+  `code`/`StatusCode` such as 11232/19006) are retryable `failed`; post-send/timeout/empty/truncated/malformed
+  response, TLS shutdown (curl exit 80) and HTTP 1xx/3xx/5xx are `unknown`. Code comments, CHANGELOG, known-issues,
+  implementation and tests use this exact wording; removed the misleading “only 4xx/business” absolute claim.
+  Added fake-curl cases for HTTP 400 (failed), 408/302 (unknown), curl exit 6/60 (failed), exit 56 (unknown) and
+  business code 19006 (failed).
+- **Docs/build/validation:** version 0.5.9; updated README/README.zh-CN, `CHANGELOG.md`, `docs/implementation.md`,
+  `docs/testing.md`, `docs/known-issues.md` (new §13 with honest residual risks/unverified items);
+  `docs/architecture*.md` unchanged; release-only LTO (`-flto=auto`) keeps the stripped binary at **330,144 B**
+  (≤350,000 B) while test objects keep their non-LTO sanitizer build. `make clean && make` zero warnings;
+  sanitizer `make test` passes all 125 tests (377,763 checks, 0 failures, no sanitizer/LSan reports);
+  `make check-docs` and `git diff --check` pass; GitHub Actions `build-test` result recorded in PR #16.
+
 ## v0.5.8 — 2026-12-29
 
 Seventh batch: fixes for the 0.5.7 read-only re-review findings (2 P1 + 3 P2 + 3 P3); no GPT/codex review in
@@ -11,9 +53,11 @@ this batch. 中文简述：修复 0.5.7 复审确认的 2 个 P1 + 3 个 P2 + 3 
 预算/finalize 泄漏、恒定 GPU 曲线、关闭 stdio 的 curl 通道、有界流式行长与导出索引上限/回退、自定义 storage
 dir 的 systemd drop-in 文档、Makefile 测试 main.d），版本 0.5.8，二进制保持 346,528 B，文档同步。
 
-- **P1 uncertain delivery:** HTTP 5xx/3xx and curl exit 80/post-send transport errors are `unknown`, never retryable
-  `failed`; only explicit HTTP 4xx (except 408) and business JSON non-zero rejections (11232/19006) are definite
-  failures. Manual, daemon poll and shutdown cancel share the classification; fake-curl regressions cover 502/504,
+- **P1 uncertain delivery:** HTTP 5xx/3xx/1xx, curl exit 80 (TLS shutdown) and other post-send transport errors are
+  `unknown`, never retryable `failed`; pre-request definite failures (validation/launch, URL/proxy/DNS/connect/TLS
+  setup; e.g. curl exit 6/7/35/60), explicit HTTP 4xx (except 408) and business JSON non-zero rejections
+  (11232/19006) are definite retryable `failed` (wording unified in 0.5.9). Manual, daemon poll and shutdown cancel
+  share the classification; fake-curl regressions cover 502/504,
   exit 80, timeout/empty/partial responses, 11232 retry success, same-day suppression and CLI/daemon behavior; the
   old HTTP 500 expectation was updated to `unknown`.
 - **P1 prep lock handoff:** `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` now exits before lock-fd handoff (test build

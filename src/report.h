@@ -99,6 +99,7 @@ typedef struct {
     int pending_unconfirmed; /* durable unknown/intent date record blocks resend */
     int pending_backoff;  /* failed date record enforces backoff/max cap */
     int state_corrupt;    /* strict date-record store is corrupt/unreadable */
+    int durable_failure;  /* finalizer persistence/launch exhausted retry budget */
     char pending_date[16];
     char corrupt_entry[128]; /* actual corrupt/unreadable report-state entry */
     int64_t now_epoch;
@@ -122,6 +123,7 @@ typedef struct {
     int in_flight;
     int lock_held;       /* report.lock is held (main-held fd or legacy holder) */
     int lock_fd;         /* main process-owned report.lock fd (SCM_RIGHTS) */
+    char lock_root_path[STORAGE_PATH_MAX]; /* active-root key bound to lock_fd */
     int lock_sock;       /* parent end of prep-worker lock-fd transfer socket */
     int lock_fd_failed;  /* lock fd truncated/missing; refuse to send */
     int lock_holder_pid; /* prep child kept alive until parent releases lock */

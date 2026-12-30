@@ -158,12 +158,15 @@ feishu_async_state_t feishu_async_state(void);
 const char *feishu_async_message(void);
 
 /*
- * 1 when the last failed send is known not to have been accepted by Feishu
- * (validation/launch failure, connection/TLS setup failure before the
- * request, explicit non-2xx HTTP rejection, or an explicit numeric non-zero
- * Feishu business code). 0 when delivery is uncertain (timeout, cancel,
- * signal, interrupted connection, empty/truncated/malformed/unparseable
- * response). Always 0 after a successful send.
+ * 1 when the last failed send is known not to have been accepted by Feishu:
+ * pre-request failures (validation/launch, URL/proxy/DNS resolution,
+ * connection refused, TLS setup/verification; e.g. curl exit 6/7/35/60),
+ * explicit HTTP 4xx rejection (except 408 Request Timeout), or a complete
+ * JSON body with numeric non-zero code/StatusCode (business rejection such
+ * as 11232/19006). 0 when delivery is uncertain: timeout/cancel/signal,
+ * interrupted transfer, TLS shutdown (curl exit 80), empty/truncated/
+ * malformed/unparseable response, or HTTP 1xx/3xx/5xx where an upstream may
+ * already have accepted the message. Always 0 after a successful send.
  */
 int feishu_last_failure_definite(void);
 

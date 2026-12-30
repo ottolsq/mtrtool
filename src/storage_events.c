@@ -658,14 +658,8 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
     return rc;
 }
 
-int storage_state_save(const char *storage_dir, const storage_state_t *st) {
-    if (!storage_dir || !st) return STORAGE_ERR_INVALID;
-    char errbuf[256];
-    if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) != STORAGE_OK) {
-        return STORAGE_ERR_IO;
-    }
-    int rootfd = open_storage_root_dir(storage_dir);
-    if (rootfd < 0) return STORAGE_ERR_IO;
+static int storage_state_save_fd(int rootfd, const storage_state_t *st) {
+    if (rootfd < 0 || !st) return STORAGE_ERR_INVALID;
     storage_dbuf_t b;
     storage_dbuf_init(&b);
     storage_dbuf_appendf(&b, "last_report_date=%s\n", st->last_report_date);
@@ -680,6 +674,22 @@ int storage_state_save(const char *storage_dir, const storage_state_t *st) {
         rc = storage_write_atomic_text_at(rootfd, "state", b.buf ? b.buf : "", b.len);
     }
     storage_dbuf_free(&b);
+    return rc;
+}
+
+int storage_state_save_at(int rootfd, const storage_state_t *st) {
+    return storage_state_save_fd(rootfd, st);
+}
+
+int storage_state_save(const char *storage_dir, const storage_state_t *st) {
+    if (!storage_dir || !st) return STORAGE_ERR_INVALID;
+    char errbuf[256];
+    if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) != STORAGE_OK) {
+        return STORAGE_ERR_IO;
+    }
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return STORAGE_ERR_IO;
+    int rc = storage_state_save_fd(rootfd, st);
     close(rootfd);
     return rc;
 }

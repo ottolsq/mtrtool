@@ -23,6 +23,7 @@
 
 #include "feishu.h"
 #include "history.h"
+#include "storage_internal.h"
 #include "util.h"
 
 /*
@@ -710,9 +711,11 @@ static int report_receipt_read_date(const config_t *cfg, char date[16]) {
     return 0;
 }
 
-static int report_receipt_write(const config_t *cfg, const char *today_date,
-                                int64_t now_epoch, const char *archive_path,
-                                char *errbuf, size_t errbuf_sz) {
+static int report_receipt_write_impl(const config_t *cfg, int rootfd,
+                                     const char *today_date,
+                                     int64_t now_epoch,
+                                     const char *archive_path, char *errbuf,
+                                     size_t errbuf_sz) {
     char content[STORAGE_PATH_MAX + 128];
     int n = snprintf(content, sizeof(content),
                      "date=%s\nts=%lld\narchive=%s\n", today_date,
@@ -739,9 +742,27 @@ static int report_receipt_write(const config_t *cfg, const char *today_date,
         if (ms > 30000) ms = 30000;
         if (ms > 0) usleep((useconds_t)ms * 1000u);
     }
+    if (rootfd >= 0) {
+        int rc = storage_write_atomic_text_at(rootfd, REPORT_RECEIPT_NAME,
+                                              content, (size_t)n);
+        if (rc != STORAGE_OK && errbuf && errbuf_sz) {
+            int saved = errno ? errno : EIO;
+            snprintf(errbuf, errbuf_sz, "%.200s/%s: %.200s",
+                     cfg->storage_dir, REPORT_RECEIPT_NAME,
+                     strerror(saved));
+        }
+        return rc;
+    }
     return storage_write_atomic_in(cfg->storage_dir, NULL,
                                    REPORT_RECEIPT_NAME, content, (size_t)n,
                                    NULL, 0, errbuf, errbuf_sz);
+}
+
+static int report_receipt_write(const config_t *cfg, const char *today_date,
+                                int64_t now_epoch, const char *archive_path,
+                                char *errbuf, size_t errbuf_sz) {
+    return report_receipt_write_impl(cfg, -1, today_date, now_epoch,
+                                     archive_path, errbuf, errbuf_sz);
 }
 
 
@@ -779,34 +800,41 @@ uint64_t report_record_token_new(int64_t now_epoch) {
     return v;
 }
 
-/* Open <storage>/report-state with validated-root + no-follow semantics. When
- * create=0 a missing directory returns STORAGE_OK with *out_fd=-1. Directory
- * creation requires a successful strict fsync of the storage root. */
-static int report_records_dir_open(const config_t *cfg, int create,
-                                   int *out_fd) {
+/* Open <root>/report-state relative to an already validated/pinned root dirfd
+ * with no-follow semantics. When create=0 a missing directory returns
+ * STORAGE_OK with *out_fd=-1. Directory creation requires a successful strict
+ * fsync of the pinned storage root. */
+static int report_records_dir_open_at(int rootfd, int create, int *out_fd) {
     if (out_fd) *out_fd = -1;
-    if (!cfg || !cfg->storage_enabled || !out_fd) return STORAGE_ERR_INVALID;
-    int rootfd = storage_open_root(cfg->storage_dir);
-    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    if (rootfd < 0 || !out_fd) return STORAGE_ERR_INVALID;
     int dfd = openat(rootfd, REPORT_RECORDS_DIR,
                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (dfd < 0 && errno == ENOENT && create) {
         if (mkdirat(rootfd, REPORT_RECORDS_DIR, 0700) != 0 && errno != EEXIST) {
-            close(rootfd);
             return STORAGE_ERR_IO;
         }
         if (fsync(rootfd) != 0) {
-            close(rootfd);
             return STORAGE_ERR_IO;
         }
         dfd = openat(rootfd, REPORT_RECORDS_DIR,
                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     }
     int saved = errno;
-    close(rootfd);
     if (dfd < 0) return saved == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     *out_fd = dfd;
     return STORAGE_OK;
+}
+
+/* Open <storage>/report-state with validated-root + no-follow semantics. */
+static int report_records_dir_open(const config_t *cfg, int create,
+                                   int *out_fd) {
+    if (out_fd) *out_fd = -1;
+    if (!cfg || !cfg->storage_enabled || !out_fd) return STORAGE_ERR_INVALID;
+    int rootfd = storage_open_root(cfg->storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int rc = report_records_dir_open_at(rootfd, create, out_fd);
+    close(rootfd);
+    return rc;
 }
 
 static int report_record_parse_u64(const char *s, uint64_t *out) {
@@ -1009,12 +1037,14 @@ static int report_record_read_at(int dirfd, const char *name,
     return REPORT_REC_OK;
 }
 
-int report_record_load(const config_t *cfg, const char *date,
-                              report_date_record_t *out, int *found) {
+int report_record_load_at(const config_t *cfg, int rootfd, const char *date,
+                          report_date_record_t *out, int *found) {
     if (found) *found = 0;
-    if (!cfg || !date || !report_valid_dash_date(date)) return REPORT_REC_CORRUPT;
+    if (!cfg || !date || !report_valid_dash_date(date))
+        return REPORT_REC_CORRUPT;
+    if (!cfg->storage_enabled || rootfd < 0) return REPORT_REC_IO;
     int dfd = -1;
-    int rc = report_records_dir_open(cfg, 0, &dfd);
+    int rc = report_records_dir_open_at(rootfd, 0, &dfd);
     if (rc != STORAGE_OK) return REPORT_REC_IO;
     if (dfd < 0) return REPORT_REC_NONE;
     int r = report_record_read_at(dfd, date, out, found);
@@ -1022,11 +1052,27 @@ int report_record_load(const config_t *cfg, const char *date,
     return r;
 }
 
+int report_record_load(const config_t *cfg, const char *date,
+                       report_date_record_t *out, int *found) {
+    if (found) *found = 0;
+    if (!cfg || !date || !report_valid_dash_date(date))
+        return REPORT_REC_CORRUPT;
+    if (!cfg->storage_enabled) return REPORT_REC_IO;
+    int rootfd = storage_open_root(cfg->storage_dir);
+    if (rootfd < 0)
+        return errno == ENOENT ? REPORT_REC_NONE : REPORT_REC_IO;
+    int r = report_record_load_at(cfg, rootfd, date, out, found);
+    close(rootfd);
+    return r;
+}
+
 /* Strict date-record write: full-byte write + fsync(file) + close + renameat
- * + fsync(directory), with no ignored fsync error codes. */
-int report_record_write(const config_t *cfg,
-                               const report_date_record_t *rec, char *errbuf,
-                               size_t errbuf_sz) {
+ * + fsync(directory), with no ignored fsync error codes. rootfd >= 0 pins
+ * every lookup/fsync/rename to that validated storage root; rootfd < 0
+ * resolves the path through storage_open_root(). */
+static int report_record_write_impl(const config_t *cfg, int rootfd,
+                                    const report_date_record_t *rec,
+                                    char *errbuf, size_t errbuf_sz) {
     if (errbuf && errbuf_sz) errbuf[0] = '\0';
     if (!cfg || !rec) return STORAGE_ERR_INVALID;
     char content[REPORT_RECORD_MAX_BYTES];
@@ -1036,10 +1082,18 @@ int report_record_write(const config_t *cfg,
         return STORAGE_ERR_INVALID;
     }
     int dfd = -1;
-    if (report_records_dir_open(cfg, 1, &dfd) != STORAGE_OK || dfd < 0) {
+    int open_rc;
+    if (rootfd >= 0) {
+        open_rc = report_records_dir_open_at(rootfd, 1, &dfd);
+    } else {
+        open_rc = report_records_dir_open(cfg, 1, &dfd);
+    }
+    if (open_rc != STORAGE_OK || dfd < 0) {
+        int saved = errno;
+        if (saved == 0) saved = EIO;
         if (errbuf && errbuf_sz) {
             snprintf(errbuf, errbuf_sz, "state directory open failed: %s",
-                     strerror(errno));
+                     strerror(saved));
         }
         return STORAGE_ERR_IO;
     }
@@ -1124,13 +1178,29 @@ int report_record_write(const config_t *cfg,
     return rc;
 }
 
-static int report_record_remove(const config_t *cfg, const char *date,
-                                char *errbuf, size_t errbuf_sz) {
+int report_record_write(const config_t *cfg,
+                        const report_date_record_t *rec, char *errbuf,
+                        size_t errbuf_sz) {
+    return report_record_write_impl(cfg, -1, rec, errbuf, errbuf_sz);
+}
+
+int report_record_write_at(const config_t *cfg, int rootfd,
+                           const report_date_record_t *rec, char *errbuf,
+                           size_t errbuf_sz) {
+    return report_record_write_impl(cfg, rootfd, rec, errbuf, errbuf_sz);
+}
+
+static int report_record_remove_impl(const config_t *cfg, int rootfd,
+                                     const char *date, char *errbuf,
+                                     size_t errbuf_sz) {
     if (errbuf && errbuf_sz) errbuf[0] = '\0';
     if (!cfg || !date || !report_valid_dash_date(date))
         return STORAGE_ERR_INVALID;
     int dfd = -1;
-    if (report_records_dir_open(cfg, 0, &dfd) != STORAGE_OK)
+    int open_rc = rootfd >= 0
+                      ? report_records_dir_open_at(rootfd, 0, &dfd)
+                      : report_records_dir_open(cfg, 0, &dfd);
+    if (open_rc != STORAGE_OK)
         return STORAGE_ERR_IO;
     if (dfd < 0) return STORAGE_OK;
     int rc = STORAGE_OK;
@@ -1150,6 +1220,11 @@ static int report_record_remove(const config_t *cfg, const char *date,
     }
     close(dfd);
     return rc;
+}
+
+static int report_record_remove(const config_t *cfg, const char *date,
+                                char *errbuf, size_t errbuf_sz) {
+    return report_record_remove_impl(cfg, -1, date, errbuf, errbuf_sz);
 }
 
 static void report_corrupt_append(char *dst, size_t dstsz, const char *name) {
@@ -1247,15 +1322,17 @@ static int report_record_scan(const config_t *cfg, const char *today,
     return STORAGE_OK;
 }
 
-int report_record_restore_cancelled_intent(const config_t *cfg,
-                                                  const char *date,
-                                                  uint64_t token,
-                                                  char *errbuf,
-                                                  size_t errbuf_sz) {
+static int report_record_restore_cancelled_intent_impl(const config_t *cfg,
+                                                       int rootfd,
+                                                       const char *date,
+                                                       uint64_t token,
+                                                       char *errbuf,
+                                                       size_t errbuf_sz) {
     if (errbuf && errbuf_sz) errbuf[0] = '\0';
     report_date_record_t rec;
     int found = 0;
-    int r = report_record_load(cfg, date, &rec, &found);
+    int r = rootfd >= 0 ? report_record_load_at(cfg, rootfd, date, &rec, &found)
+                        : report_record_load(cfg, date, &rec, &found);
     if (r == REPORT_REC_NONE || (r == REPORT_REC_OK && !found)) {
         return STORAGE_OK;
     }
@@ -1272,9 +1349,29 @@ int report_record_restore_cancelled_intent(const config_t *cfg,
         prev.started_ts = rec.prev_started_ts;
         prev.updated_ts = rec.prev_updated_ts;
         prev.token = rec.token;
-        return report_record_write(cfg, &prev, errbuf, errbuf_sz);
+        return rootfd >= 0
+                   ? report_record_write_at(cfg, rootfd, &prev, errbuf,
+                                            errbuf_sz)
+                   : report_record_write(cfg, &prev, errbuf, errbuf_sz);
     }
-    return report_record_remove(cfg, date, errbuf, errbuf_sz);
+    return rootfd >= 0
+               ? report_record_remove_impl(cfg, rootfd, date, errbuf,
+                                           errbuf_sz)
+               : report_record_remove(cfg, date, errbuf, errbuf_sz);
+}
+
+int report_record_restore_cancelled_intent(const config_t *cfg,
+                                           const char *date, uint64_t token,
+                                           char *errbuf, size_t errbuf_sz) {
+    return report_record_restore_cancelled_intent_impl(cfg, -1, date, token,
+                                                       errbuf, errbuf_sz);
+}
+
+int report_record_restore_cancelled_intent_at(const config_t *cfg, int rootfd,
+                                              const char *date, uint64_t token,
+                                              char *errbuf, size_t errbuf_sz) {
+    return report_record_restore_cancelled_intent_impl(
+        cfg, rootfd, date, token, errbuf, errbuf_sz);
 }
 
 /* Transition a date to failed, conservatively merging with any existing
@@ -1283,17 +1380,16 @@ int report_record_restore_cancelled_intent(const config_t *cfg,
  * record is preserved too (a prep worker may have persisted it before dying
  * without returning a usable header). *out_applied is set to 1 only when a
  * failed record was actually written. */
-int report_record_transition_failed(const config_t *cfg,
-                                           const char *date, int attempt,
-                                           int64_t started_ts,
-                                           int64_t updated_ts, uint64_t token,
-                                           int protect_intent, int *out_applied,
-                                           char *errbuf, size_t errbuf_sz) {
+static int report_record_transition_failed_impl(
+    const config_t *cfg, int rootfd, const char *date, int attempt,
+    int64_t started_ts, int64_t updated_ts, uint64_t token,
+    int protect_intent, int *out_applied, char *errbuf, size_t errbuf_sz) {
     if (out_applied) *out_applied = 0;
     if (updated_ts < started_ts) updated_ts = started_ts;
     report_date_record_t cur;
     int found = 0;
-    int lr = report_record_load(cfg, date, &cur, &found);
+    int lr = rootfd >= 0 ? report_record_load_at(cfg, rootfd, date, &cur, &found)
+                         : report_record_load(cfg, date, &cur, &found);
     if (lr == REPORT_REC_CORRUPT || lr == REPORT_REC_IO) {
         /* Existing evidence is unreadable: never overwrite it with a
            retryable failure; the corrupt record already blocks sends. */
@@ -1318,17 +1414,39 @@ int report_record_transition_failed(const config_t *cfg,
     rec.started_ts = started_ts >= 0 ? started_ts : updated_ts;
     rec.updated_ts = updated_ts;
     rec.token = token;
-    int wrc = report_record_write(cfg, &rec, errbuf, errbuf_sz);
+    int wrc = rootfd >= 0
+                  ? report_record_write_at(cfg, rootfd, &rec, errbuf,
+                                           errbuf_sz)
+                  : report_record_write(cfg, &rec, errbuf, errbuf_sz);
     if (wrc == STORAGE_OK && out_applied) *out_applied = 1;
     return wrc;
 }
 
-int report_record_transition_delivered(const config_t *cfg,
-                                              const char *date, int attempt,
-                                              int64_t started_ts,
-                                              int64_t updated_ts,
-                                              uint64_t token, char *errbuf,
-                                              size_t errbuf_sz) {
+int report_record_transition_failed(const config_t *cfg, const char *date,
+                                    int attempt, int64_t started_ts,
+                                    int64_t updated_ts, uint64_t token,
+                                    int protect_intent, int *out_applied,
+                                    char *errbuf, size_t errbuf_sz) {
+    return report_record_transition_failed_impl(
+        cfg, -1, date, attempt, started_ts, updated_ts, token, protect_intent,
+        out_applied, errbuf, errbuf_sz);
+}
+
+int report_record_transition_failed_at(const config_t *cfg, int rootfd,
+                                       const char *date, int attempt,
+                                       int64_t started_ts,
+                                       int64_t updated_ts, uint64_t token,
+                                       int protect_intent, int *out_applied,
+                                       char *errbuf, size_t errbuf_sz) {
+    return report_record_transition_failed_impl(
+        cfg, rootfd, date, attempt, started_ts, updated_ts, token,
+        protect_intent, out_applied, errbuf, errbuf_sz);
+}
+
+static int report_record_transition_delivered_impl(
+    const config_t *cfg, int rootfd, const char *date, int attempt,
+    int64_t started_ts, int64_t updated_ts, uint64_t token, char *errbuf,
+    size_t errbuf_sz) {
     if (updated_ts < started_ts) updated_ts = started_ts;
     report_date_record_t rec;
     memset(&rec, 0, sizeof(rec));
@@ -1338,20 +1456,45 @@ int report_record_transition_delivered(const config_t *cfg,
     rec.started_ts = started_ts >= 0 ? started_ts : updated_ts;
     rec.updated_ts = updated_ts;
     rec.token = token;
-    return report_record_write(cfg, &rec, errbuf, errbuf_sz);
+    return rootfd >= 0
+               ? report_record_write_at(cfg, rootfd, &rec, errbuf, errbuf_sz)
+               : report_record_write(cfg, &rec, errbuf, errbuf_sz);
+}
+
+int report_record_transition_delivered(const config_t *cfg,
+                                       const char *date, int attempt,
+                                       int64_t started_ts,
+                                       int64_t updated_ts, uint64_t token,
+                                       char *errbuf, size_t errbuf_sz) {
+    return report_record_transition_delivered_impl(
+        cfg, -1, date, attempt, started_ts, updated_ts, token, errbuf,
+        errbuf_sz);
+}
+
+int report_record_transition_delivered_at(const config_t *cfg, int rootfd,
+                                          const char *date, int attempt,
+                                          int64_t started_ts,
+                                          int64_t updated_ts, uint64_t token,
+                                          char *errbuf, size_t errbuf_sz) {
+    return report_record_transition_delivered_impl(
+        cfg, rootfd, date, attempt, started_ts, updated_ts, token, errbuf,
+        errbuf_sz);
 }
 
 /* Ambiguous/cancelled in-flight send: preserve durable intent/unknown, never
  * downgrade to failed or delete. */
-int report_record_transition_unknown(const config_t *cfg,
-                                            const char *date, int attempt,
-                                            int64_t started_ts,
-                                            int64_t updated_ts, uint64_t token,
-                                            char *errbuf, size_t errbuf_sz) {
+static int report_record_transition_unknown_impl(const config_t *cfg,
+                                                 int rootfd, const char *date,
+                                                 int attempt,
+                                                 int64_t started_ts,
+                                                 int64_t updated_ts,
+                                                 uint64_t token, char *errbuf,
+                                                 size_t errbuf_sz) {
     if (updated_ts < started_ts) updated_ts = started_ts;
     report_date_record_t cur;
     int found = 0;
-    int r = report_record_load(cfg, date, &cur, &found);
+    int r = rootfd >= 0 ? report_record_load_at(cfg, rootfd, date, &cur, &found)
+                        : report_record_load(cfg, date, &cur, &found);
     if (r == REPORT_REC_CORRUPT || r == REPORT_REC_IO)
         return STORAGE_ERR_IO;
     if (r == REPORT_REC_OK && found) {
@@ -1361,7 +1504,10 @@ int report_record_transition_unknown(const config_t *cfg,
         }
         cur.status = REPORT_REC_STATUS_UNKNOWN;
         if (updated_ts > cur.updated_ts) cur.updated_ts = updated_ts;
-        return report_record_write(cfg, &cur, errbuf, errbuf_sz);
+        return rootfd >= 0
+                   ? report_record_write_at(cfg, rootfd, &cur, errbuf,
+                                            errbuf_sz)
+                   : report_record_write(cfg, &cur, errbuf, errbuf_sz);
     }
     report_date_record_t rec;
     memset(&rec, 0, sizeof(rec));
@@ -1371,7 +1517,28 @@ int report_record_transition_unknown(const config_t *cfg,
     rec.started_ts = started_ts >= 0 ? started_ts : updated_ts;
     rec.updated_ts = updated_ts;
     rec.token = token;
-    return report_record_write(cfg, &rec, errbuf, errbuf_sz);
+    return rootfd >= 0
+               ? report_record_write_at(cfg, rootfd, &rec, errbuf, errbuf_sz)
+               : report_record_write(cfg, &rec, errbuf, errbuf_sz);
+}
+
+int report_record_transition_unknown(const config_t *cfg, const char *date,
+                                     int attempt, int64_t started_ts,
+                                     int64_t updated_ts, uint64_t token,
+                                     char *errbuf, size_t errbuf_sz) {
+    return report_record_transition_unknown_impl(
+        cfg, -1, date, attempt, started_ts, updated_ts, token, errbuf,
+        errbuf_sz);
+}
+
+int report_record_transition_unknown_at(const config_t *cfg, int rootfd,
+                                        const char *date, int attempt,
+                                        int64_t started_ts,
+                                        int64_t updated_ts, uint64_t token,
+                                        char *errbuf, size_t errbuf_sz) {
+    return report_record_transition_unknown_impl(
+        cfg, rootfd, date, attempt, started_ts, updated_ts, token, errbuf,
+        errbuf_sz);
 }
 
 typedef struct {
@@ -1992,16 +2159,23 @@ void report_record_decide(const config_t *cfg, int64_t now_epoch,
 }
 
 void report_persist_delivery_proof_raw(
-    const config_t *cfg, int64_t now_epoch, const char *today_date,
-    const char *archive_path, storage_state_t *state, int *out_rec_rc,
-    char *rec_detail, size_t rec_detail_sz, int *out_sav_rc,
-    char *state_detail, size_t state_detail_sz) {
+    const config_t *cfg, int rootfd, int64_t now_epoch,
+    const char *today_date, const char *archive_path,
+    storage_state_t *state, int *out_rec_rc, char *rec_detail,
+    size_t rec_detail_sz, int *out_sav_rc, char *state_detail,
+    size_t state_detail_sz) {
     if (rec_detail && rec_detail_sz) rec_detail[0] = '\0';
     if (state_detail && state_detail_sz) state_detail[0] = '\0';
-    int rec_rc = report_receipt_write(cfg, today_date, now_epoch, archive_path,
-                                      rec_detail, rec_detail_sz);
+    int rec_rc = rootfd >= 0
+                     ? report_receipt_write_impl(cfg, rootfd, today_date,
+                                                 now_epoch, archive_path,
+                                                 rec_detail, rec_detail_sz)
+                     : report_receipt_write(cfg, today_date, now_epoch,
+                                            archive_path, rec_detail,
+                                            rec_detail_sz);
     report_state_mark_sent(state, today_date);
-    int sav_rc = storage_state_save(cfg->storage_dir, state);
+    int sav_rc = rootfd >= 0 ? storage_state_save_at(rootfd, state)
+                             : storage_state_save(cfg->storage_dir, state);
     if (sav_rc != STORAGE_OK && state_detail && state_detail_sz) {
         snprintf(state_detail, state_detail_sz, "%s",
                  storage_strerror(sav_rc));
@@ -2046,7 +2220,7 @@ int report_deliver_and_persist(const config_t *cfg, i18n_lang_t lang,
     if (out_proof_persisted) *out_proof_persisted = 0;
     char rec_err[CONFIG_STR_MAX], state_err[64];
     int rec_rc = STORAGE_OK, sav_rc = STORAGE_OK;
-    report_persist_delivery_proof_raw(cfg, now_epoch, today_date,
+    report_persist_delivery_proof_raw(cfg, -1, now_epoch, today_date,
                                       archive_path, state, &rec_rc, rec_err,
                                       sizeof(rec_err), &sav_rc, state_err,
                                       sizeof(state_err));

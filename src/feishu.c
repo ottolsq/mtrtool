@@ -1254,9 +1254,13 @@ static int response_classify(const char *body) {
 }
 
 /* 1 when the last send failed in a way that proves the request was not
- * accepted (validation/launch/connect/TLS failure, explicit HTTP or Feishu
- * rejection); 0 when delivery is uncertain (timeout, truncated/malformed
- * response, connection interrupted after sending, signal/cancel). */
+ * accepted: pre-request validation/launch/URL/proxy/DNS/connection/TLS setup
+ * failures, explicit HTTP 4xx rejection (408 Request Timeout excluded), or
+ * a complete JSON body with numeric non-zero code/StatusCode (explicit
+ * Feishu business rejection such as 11232/19006). 0 when delivery is
+ * uncertain: timeout/cancel/signal, interrupted transfer, empty/truncated/
+ * malformed response, HTTP 1xx/3xx/5xx, TLS shutdown (curl exit 80) and
+ * other post-send transport errors. */
 static int g_last_failure_definite = 0;
 
 int feishu_last_failure_definite(void) {
@@ -1268,10 +1272,13 @@ static int curl_exit_definite(int code) {
     case 1:   /* unsupported protocol */
     case 2:   /* failed initialization */
     case 3:   /* URL malformed */
+    case 4:   /* required feature not built in (pre-send) */
     case 5:   /* proxy resolve failure */
     case 6:   /* host resolve failure */
     case 7:   /* connection failed */
     case 35:  /* SSL connect error */
+    case 43:  /* bad function argument (local setup error) */
+    case 48:  /* unknown option (local setup error) */
     case 51:  /* peer certificate/transfer */
     case 53:  /* SSL engine not found */
     case 54:  /* SSL engine set failure */

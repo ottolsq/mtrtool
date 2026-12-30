@@ -19,8 +19,9 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
 - `make` compiles with `gcc -std=c11 -Os -Wall -Wextra -Werror` plus explicit hardening flags
   (`-fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fPIE -pie -Wl,-z,relro,-z,now,-z,noexecstack`),
   `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36; `NO_DT_RELR=1` opt-out) and production stripping
-  (`-Wl,-s`), and links only `-lncursesw -lcrypto -lm`. It should build with zero warnings and no new runtime
-  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7/0.5.8 keep 346,528 B; see
+  (`-Wl,-s`), plus release-only `-flto=auto` (test objects stay non-LTO), and links only `-lncursesw -lcrypto -lm`. It
+  should build with zero warnings and no new runtime
+  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7/0.5.8 keep 346,528 B; 0.5.9: 330,144 B; see
   the v0.5.6 batch below for local performance benchmarks).
 - `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
   lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
@@ -38,7 +39,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   with those sanitizers (`-fno-omit-frame-pointer -g`) and the full suite should pass with no sanitizer reports.
   When unsupported, it falls back to a plain build.
 - Both object trees use `-MMD -MP` and include generated `.d` files, including `build/test_obj/main.d` for the test
-  CLI; changing a header is verified with `make -n SANITIZE=0 -W src/metrics.h all` and (0.5.8)
+  CLI; changing a header is verified with `make -n SANITIZE=0 -W src/metrics.h all` and (0.5.8/0.5.9)
   `make -n -W src/common.h build/mtrtool_test` (affected objects including `build/test_obj/main.o` recompile instead
   of reporting nothing to be done).
 - Test fixtures come from `tests/fixtures/`; temporary test data lives under `build/test_tmp/mtrtool_XXXXXX` inside the
@@ -64,7 +65,8 @@ Never set these in production. They are compiled out of the production binary: o
   export, and report timing; `MTRTOOL_TEST_REPORT_PREP_DELAY_MS` — delay async report preparation.
 - Scheduling/barrier hooks: `MTRTOOL_TEST_STATE_LOAD_DELAY_MS`, `MTRTOOL_TEST_STATE_LOAD_BARRIER`,
   `MTRTOOL_TEST_RECEIPT_DELAY_MS`, `MTRTOOL_TEST_RECEIPT_BARRIER`, `MTRTOOL_TEST_FINALIZE_BARRIER`,
-  `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`, `MTRTOOL_TEST_PREP_INTENT_BARRIER`,
+  `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`, `MTRTOOL_TEST_FINALIZE_CHILD_EXIT` (0.5.9: finalizer child exits 1
+  before writing anything to exercise bounded relaunch/durable-failure), `MTRTOOL_TEST_PREP_INTENT_BARRIER`,
   `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` (0.5.8: exits after acquiring `report.lock` but before lock-fd handoff; a
   non-`1` value is treated as a marker path), `MTRTOOL_TEST_PREP_LOCK_FD_DELAY_MS`,
   `MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS`.
@@ -240,7 +242,7 @@ notes/PR history for every individual case):
   uses completion time (real clock).
 - Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
   uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
-  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.8`).
+  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.9`).
 
 ### Fourth review-fix batch (v0.5.5): remaining P2s, size and docs guard
 
@@ -310,7 +312,7 @@ notes/PR history for every individual case):
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.8` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.9` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -334,7 +336,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.8` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.9` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -430,3 +432,31 @@ notes/PR history for every individual case):
   (~37.2 万 / 372k checks) with 0 failures and no sanitizer/LSan reports; `make check-docs` and `git diff --check` pass;
   `make -n -W src/common.h build/mtrtool_test` recompiles `build/test_obj/main.o`. GitHub Actions `build-test`
   result is recorded in the PR.
+
+### 0.5.8 re-review fix batch (v0.5.9)
+
+- **Active-root lock handoff (`report_active_root_handoff_059`):** after prep intent handoff, replaces the storage
+  root (via `MTRTOOL_TEST_PREP_INTENT_BARRIER`) with either rename+new-directory or rename+symlink; asserts the
+  delivered date record/receipt are written in the original renamed root (pinned root dirfd), the new tree has no
+  report-state/receipt pollution, `report.lock` and active-root registration are released (`storage_active_root_dup_fd`
+  fails, old lock file re-lockable), and a daemon-style long-lived `<dir>/lock` registration survives the report
+  adopt/release cycle (refcount/pinned fd).
+- **Bounded normal finalizer terminal (`report_bounded_finalize_failure_059`):** (1) permanent date-record directory
+  `fsync` failure injected after intent barrier (normal polling) ends in a bounded `durable_failure` result/released
+  lock with evidence kept, fd count not leaking, and a later manual next-day send succeeds; (2) read-only
+  `report-state` directory after prep intent preserves `status=intent` untouched, releases lock within budget and
+  clears finalizer state; (3) persistent finalizer launch failure (`MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT=100`,
+  normal polling) ends in bounded durable failure, keeps intent, releases lock and lets the next-day async report
+  send; (4) finalizer child repeatedly exiting (`MTRTOOL_TEST_FINALIZE_CHILD_EXIT`) is relaunch-bounded, ends in
+  durable failure with intent kept, lock released and next-day async send working.
+- **Stage-4 shutdown fast exit (`report_stage4_shutdown_fast_059`):** `MTRTOOL_TEST_RECEIPT_DELAY_MS=6000` after
+  stage 4; cancel returns success in bounded time (<2 s) after only the short non-critical tail grace period, kills/
+  reaps/frees the finalizer, keeps the delivered date record, releases `report.lock` and leaks no parent fds;
+  existing `report_round11_timestamps_and_shutdown_budget` (slow 800 ms receipt and budget/exit-1 cases) still pass.
+- **Failure classification contract (`feishu_classification_contract_059`):** fake curl covers HTTP 400 (retryable
+  `failed`), HTTP 408/302 (`unknown`), curl exit 6/60 (`failed`), exit 56 (`unknown`) and business code 19006
+  (`failed`), alongside the existing exit 7/11232/502/504/exit 80/timeout/empty/partial cases.
+- **Verification:** `make clean && make` zero warnings and release binary 330,144 B (release-only `-flto=auto`);
+  sanitizer `make test` passes all 125 tests (377,763 checks) with 0 failures and no sanitizer/LSan reports;
+  `make check-docs`, `git diff --check`, `docs/architecture*.md` unchanged, no real secrets; GitHub Actions
+  `build-test` result is recorded in PR #16.
