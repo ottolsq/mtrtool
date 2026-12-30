@@ -4,6 +4,73 @@ Release history for `mtrtool` (only merged milestones are listed; future work is
 Entries summarize merged facts; review limitations accepted at merge are recorded in
 [docs/known-issues.md](docs/known-issues.md).
 
+## v0.5.11 — 2026-12-30
+
+Tenth batch: maintainer option ② design for the report async state machine (parent-owned `report.lock` + pinned
+storage root for the whole attempt, removal of the SCM_RIGHTS lock/root fd handoff, bounded attempt/prep/finalize
+terminals, bounded async diagnostic-event queue, bounded record read-error semantics) plus the 0.5.10 final-report
+findings (decoupled HTTP status/body on separate curl fds, pinned-root failure-branch compat state, exact failure
+classification docs/tests); no GPT/codex review in this batch. 中文简述：按方案 ② 将日报异步状态机改为父进程全程持有
+`report.lock` 与 pinned root（删除 SCM_RIGHTS 交接与相关 hook）、补齐 prep/finalize/关停/诊断事件队列有界终态、
+把 `fstat`/read 等系统调用错误按可重试 `REPORT_REC_IO` 分类、用 curl 独立 fd 解耦 HTTP 状态与响应体、失败分支
+兼容 `state` 走 `storage_state_save_at()` 并统一分类文档/测试；版本 0.5.11，`docs/architecture*.md` 未改。
+
+- **Parent-owned lock + pinned root (A):** `report_async_begin()` acquires `report.lock` itself before forking prep
+  (bounded non-blocking try for the daemon; manual `report --send` waits up to 5 s) and holds the lock fd plus its
+  validated pinned root dirfd until the date record reaches a definite terminal state, releasing on every failure/
+  timeout/cancel/shutdown path; parent death closes the lock fd and the kernel releases the lock. All SCM_RIGHTS
+  lock/root fd handoff code, receiver/adopt path, prep control pipe/lock-holder and the old
+  `MTRTOOL_TEST_LOCK_FD_TRUNCATE`/`PREP_SKIP_LOCK_FD`/`PREP_LOCK_FD_DELAY_MS` hooks were removed. Prep/finalize
+  children inherit only a dup of the pinned root dirfd (fd 4), close every other inherited fd, and use `*_at()`
+  record/state/archive/receipt/event-scan operations (`storage_state_load_at`, `storage_state_save_at`,
+  `storage_read_event_lines_at`, `report_archive_write_at`, `report_reconcile_locked_at`,
+  `report_record_decide_at`, `report_legacy_backfill_proofs_at`); the failure finalize branch now saves compat
+  `state` via `storage_state_save_at()`. Prep writes its bounded result pipe and exits (no control wait); manual
+  `report --send` also uses the pinned root dirfd.
+- **Bounded terminals (B):** prep has a 5 s runtime budget (test override `MTRTOOL_TEST_PREP_BUDGET_MS`): timeout
+  SIGKILLs/reaps the worker and launches the bounded finalizer with `REPORT_FINALIZE_PREP_CANCELLED`, which restores
+  the matching-token intent in the child (no parent sync record I/O); finalizer record retries (~2 s), launch (~3 s),
+  relaunch (max 8/~3 s), full finalize (~5 s) and shutdown (~3 s, stage-4 ~1 s tail grace) remain bounded and
+  persistent failures enter `durable_failure` preserving intent/evidence without false delivered/success.
+- **Bounded async diagnostic event queue (`report_async.c`, `report.h`, `report_internal.h`, `storage_events.c`):**
+  8-slot queue checked before fork; a full queue drops the new diagnostic event, increments `ctx->event_dropped` and
+  emits the localized degradation warning (never silent). Helpers share the 250 ms runtime deadline (CLI reap grace
+  200 ms, shutdown grace 100 ms); overdue/cancelled helpers are SIGKILLed, warned once and their PIDs retained until
+  `waitpid` actually reaps them; non-zero exits are counted/reported. New hooks `MTRTOOL_TEST_EVENT_APPEND_FAIL`,
+  `report_test_event_submit/reap` and test `report_event_queue_0511` cover full-load rejection, slow fsync kill/reap/
+  PID retention, failure exit, cancel grace and fd/LSan cleanliness.
+- **Record read error semantics (`report_state.c`, `report_async.c`, `report.c`):** `fstat`/`read`/`close` system-call
+  failures are retryable `REPORT_REC_IO`; only type/nlink/owner/mode/size/format/decode failures are
+  `REPORT_REC_CORRUPT` (non-directory/no-follow `report-state` entry is deterministic CORRUPT). `report_record_scan_at`
+  separates `io_error`/`corrupt`; prep/CLI decide retry IO for ~2 s then conservatively fail without sending or
+  migrating intent; finalize retries IO within ~2 s and never confirms stage-4 on exhaustion/corrupt. New
+  `MTRTOOL_TEST_RECORD_FSTAT_FAIL_COUNT/ERRNO` and `report_fstat_io_0511` cover transient/permanent fstat EIO on prep
+  and finalize paths; existing read-error tests still pass.
+- **HTTP status/body decoupling (`feishu.c`, `feishu.h`):** curl now writes the response body to a dedicated
+  inherited fd/pipe (`-o /dev/fd/4`) and the HTTP status alone to stdout (`-w %{http_code}`); body/status/stderr are
+  drained across polls to EOF (4095-byte body capture cap, excess discarded safely, 2 s bounded post-exit drain)
+  before classification, and status stdout must be a complete 3-digit 1xx–5xx code. With curl exit 0: missing/
+  incomplete/malformed status → `unknown`; complete valid HTTP 4xx except 408 → definite `failed` regardless of body
+  NUL/oversized/backlog/pseudo-`\n400`/format; 1xx/3xx/408/5xx → `unknown`; 2xx requires no NUL/overflow/truncation
+  and a complete valid bounded JSON body with numeric zero `code`/`StatusCode` (success) or numeric non-zero
+  rejection (`failed`); empty 200 body → `unknown`; pre-connection exits 6/7/60 etc remain `failed`, exit 56/80/
+  timeout remain `unknown`. Fake-curl scripts were updated to the fd-4 body/stdout-status protocol; new
+  `feishu_http_priority_0511` (>64 KiB ASCII/NUL backlog, pseudo tails, truncated status, 400/500/200 combinations) and
+  added classification cases cover the contract; curl argv/env/fd hygiene preserved.
+- **Regression/lock-ownership tests:** `report_prep_handoff_lock_race` rewritten so a concurrent manual
+  `report --send` waits behind the parent-owned async lock and then refuses duplicate send (curl once);
+  `report_pinned_root_and_http400_0511` covers root rename/symlink replacement after prep generation (success) and
+  after prep intent (HTTP 400 failed record + pinned compat state); `report_lock_ownership_low_fd_0511` covers
+  RLIMIT_NOFILE=5 clean failure/no lock leak and normal success; the old missing-lockfd hook block was replaced by a
+  bounded prep-timeout test (`PREP_BUDGET_MS=250` + 3 s delay) asserting no curl/record, restored intent, released
+  lock and successful retry.
+- **Docs/version/validation:** version 0.5.11 (`common.h`/`i18n.c`/README/help/tests); updated README/README.zh-CN,
+  `CHANGELOG.md`, `docs/implementation.md`, `docs/testing.md`, `docs/known-issues.md` (new §15 incl. superseded
+  0.5.8–0.5.10 internal descriptions and honest residual risks); `docs/architecture*.md` unchanged. `make clean &&
+  make` zero warnings, release binary **334,240 B** (≤350,000 B); sanitizer `make test`: 133 tests,
+  387,238 checks, 0 failures, no sanitizer/LSan reports; `make check-docs` and `git diff --check` pass;
+  GitHub Actions `build-test` SUCCESS (run id/URL recorded in PR #16).
+
 ## v0.5.10 — 2026-12-30
 
 Ninth batch: fixes for the 0.5.9 read-only re-review findings (P1 partial `SCM_RIGHTS` receive fd leak, P2

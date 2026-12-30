@@ -381,54 +381,6 @@ int storage_open_root(const char *storage_dir) {
     return open_storage_root_dir(storage_dir);
 }
 
-int storage_active_root_adopt(const char *storage_dir, int rootfd,
-                              char *norm_out, size_t norm_sz) {
-    if (!storage_dir || rootfd < 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    char abs_path[STORAGE_PATH_MAX];
-    if (storage_norm_path(storage_dir, abs_path, sizeof(abs_path)) != 0) {
-        errno = EINVAL;
-        return -1;
-    }
-    struct stat st;
-    if (fstat(rootfd, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        errno = ENOTDIR;
-        return -1;
-    }
-    storage_active_root_t *e = storage_active_find(abs_path);
-    if (!e) {
-        e = calloc(1, sizeof(*e));
-        if (!e) {
-            errno = ENOMEM;
-            return -1;
-        }
-        snprintf(e->path, sizeof(e->path), "%s", abs_path);
-        e->dev = st.st_dev;
-        e->ino = st.st_ino;
-        e->rootfd = rootfd;
-        e->owner_pid = getpid();
-        e->refs = 1;
-        e->next = g_active_roots;
-        g_active_roots = e;
-    } else if (e->dev != st.st_dev || e->ino != st.st_ino) {
-        errno = ESTALE;
-        return -1;
-    } else if (e->owner_pid != getpid()) {
-        e->rootfd = rootfd;
-        e->owner_pid = getpid();
-        e->refs++;
-    } else {
-        close(rootfd);
-        e->refs++;
-    }
-    if (norm_out && norm_sz > 0) {
-        snprintf(norm_out, norm_sz, "%s", abs_path);
-    }
-    return 0;
-}
-
 int storage_active_root_dup_fd(const char *storage_dir) {
     if (!storage_dir) {
         errno = EINVAL;

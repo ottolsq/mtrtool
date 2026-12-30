@@ -48,6 +48,11 @@ typedef struct {
 #define REPORT_REC_CORRUPT 2
 #define REPORT_REC_IO 3
 
+/* Shared diagnostic-event helper budgets (daemon poll / CLI / shutdown). */
+#define REPORT_EVENT_HELPER_BUDGET_MS 250
+#define REPORT_EVENT_REAP_GRACE_MS 200
+#define REPORT_EVENT_SHUTDOWN_GRACE_MS 100
+
 /* Durable delivery proof step: receipt -> state watermark, without any
  * potentially blocking event append. Returns codes/errors for diagnostics. */
 typedef struct {
@@ -76,6 +81,10 @@ int report_state_write_all_fd(int fd, const char *buf, size_t len);
 int report_archive_write(const char *storage_dir, int64_t now_epoch,
                          const char *text, char *path_out, size_t path_sz,
                          char *errbuf, size_t errbuf_sz);
+int report_archive_write_at(const config_t *cfg, int rootfd,
+                            int64_t now_epoch, const char *text,
+                            char *path_out, size_t path_sz, char *errbuf,
+                            size_t errbuf_sz);
 void report_event(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
                   const char *type, const char *level, const char *message_key,
                   const char *reason);
@@ -137,12 +146,23 @@ int report_record_transition_unknown_at(const config_t *cfg, int rootfd,
 int report_save_state_checked(const config_t *cfg, i18n_lang_t lang,
                               int64_t now_epoch, const storage_state_t *state,
                               char *detail, size_t detail_sz);
+int report_save_state_checked_at(const config_t *cfg, int rootfd,
+                                 i18n_lang_t lang, int64_t now_epoch,
+                                 const storage_state_t *state, char *detail,
+                                 size_t detail_sz);
 void report_reconcile_locked(const config_t *cfg, i18n_lang_t lang,
                              storage_state_t *state, int64_t now_epoch,
                              int *out_save_failed, char *detail,
                              size_t detail_sz, int *out_incomplete,
                              char out_receipt_date[16],
                              char out_event_best[16]);
+void report_reconcile_locked_at(const config_t *cfg, int rootfd,
+                                i18n_lang_t lang, storage_state_t *state,
+                                int64_t now_epoch, int *out_save_failed,
+                                char *detail, size_t detail_sz,
+                                int *out_incomplete,
+                                char out_receipt_date[16],
+                                char out_event_best[16]);
 void report_state_set_failed_exact(storage_state_t *state, const char *date,
                                    int attempt, int64_t failed_ts);
 void report_finalize_test_barrier(void);
@@ -154,10 +174,20 @@ void report_legacy_backfill_proofs(const config_t *cfg,
                                    const char *receipt_date,
                                    const char *event_best_date,
                                    int64_t now_epoch);
+void report_legacy_backfill_proofs_at(const config_t *cfg, int rootfd,
+                                      const storage_state_t *state,
+                                      const char *receipt_date,
+                                      const char *event_best_date,
+                                      int64_t now_epoch);
 void report_record_decide(const config_t *cfg, int64_t now_epoch,
                           storage_state_t *state, int manual, int daily_hour,
                           int daily_min, int retry_interval_seconds,
                           int max_attempts, report_record_decision_t *d);
+void report_record_decide_at(const config_t *cfg, int rootfd,
+                             int64_t now_epoch, storage_state_t *state,
+                             int manual, int daily_hour, int daily_min,
+                             int retry_interval_seconds, int max_attempts,
+                             report_record_decision_t *d);
 void report_persist_delivery_proof_raw(const config_t *cfg, int rootfd,
                                        int64_t now_epoch,
                                        const char *today_date,
@@ -170,7 +200,8 @@ void report_finalize_detail(int rec_rc, const char *rec_err, int sav_rc,
                             const char *state_err, int ev_rc,
                             const char *ev_detail, char *detail,
                             size_t detail_sz);
-int report_deliver_and_persist(const config_t *cfg, i18n_lang_t lang,
+int report_deliver_and_persist(const config_t *cfg, int rootfd,
+                               i18n_lang_t lang,
                                int64_t now_epoch, const char *today_date,
                                const char *archive_path, storage_state_t *state,
                                int barrier, char *detail, size_t detail_sz,

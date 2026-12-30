@@ -32,6 +32,11 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
     if (!storage_dir || !type || type[0] == '\0' || ts < 0) {
         return STORAGE_ERR_INVALID;
     }
+#ifdef MTRTOOL_TEST_HOOKS
+    if (util_test_env("MTRTOOL_TEST_EVENT_APPEND_FAIL")) {
+        return STORAGE_ERR_IO;
+    }
+#endif
     const char *use_level = valid_event_level(level) ? level : "info";
     char iso[64];
     util_format_local_iso8601(ts, iso, sizeof(iso));
@@ -486,13 +491,26 @@ static int event_json_object_valid(const char *line) {
     return *p == '\0';
 }
 
-int storage_read_event_lines(const char *storage_dir, int64_t start,
-                             int64_t end, storage_event_line_cb_t cb,
-                             void *user, storage_read_stats_t *stats) {
-    if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
-    int efd = storage_open_subdir_checked(storage_dir, "events", 0);
-    if (efd < 0) {
-        return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+static int storage_read_event_lines_root(int rootfd_in,
+                                         const char *storage_dir,
+                                         int64_t start, int64_t end,
+                                         storage_event_line_cb_t cb,
+                                         void *user,
+                                         storage_read_stats_t *stats) {
+    if (!cb) return STORAGE_ERR_INVALID;
+    int efd = -1;
+    if (rootfd_in >= 0) {
+        efd = openat(rootfd_in, "events",
+                     O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (efd < 0) {
+            return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+        }
+    } else {
+        if (!storage_dir) return STORAGE_ERR_INVALID;
+        efd = storage_open_subdir_checked(storage_dir, "events", 0);
+        if (efd < 0) {
+            return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+        }
     }
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
     int64_t days = storage_date_range_for(start, end, start_date, end_date);
@@ -590,6 +608,23 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
     return scan_incomplete ? STORAGE_ERR_IO : STORAGE_OK;
 }
 
+int storage_read_event_lines_at(int rootfd, const char *storage_dir,
+                                int64_t start, int64_t end,
+                                storage_event_line_cb_t cb, void *user,
+                                storage_read_stats_t *stats) {
+    if (rootfd < 0) return STORAGE_ERR_INVALID;
+    return storage_read_event_lines_root(rootfd, storage_dir, start, end, cb,
+                                         user, stats);
+}
+
+int storage_read_event_lines(const char *storage_dir, int64_t start,
+                             int64_t end, storage_event_line_cb_t cb,
+                             void *user, storage_read_stats_t *stats) {
+    if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
+    return storage_read_event_lines_root(-1, storage_dir, start, end, cb,
+                                         user, stats);
+}
+
 /* ---------------- state file ---------------- */
 
 void storage_state_init(storage_state_t *st) {
@@ -608,14 +643,11 @@ static int state_dash_date_valid(const char *s) {
     return util_date_valid(d8);
 }
 
-int storage_state_load(const char *storage_dir, storage_state_t *st) {
-    if (!storage_dir || !st) return STORAGE_ERR_INVALID;
+static int storage_state_load_fd(int rootfd, storage_state_t *st) {
+    if (rootfd < 0 || !st) return STORAGE_ERR_INVALID;
     storage_state_init(st);
-    int rootfd = open_storage_root_dir(storage_dir);
-    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     int fd = storage_open_regular_at(rootfd, "state", O_RDONLY);
     int saved = errno;
-    close(rootfd);
     if (fd < 0) return saved == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     FILE *fp = fdopen(fd, "rb");
     if (!fp) {
@@ -683,6 +715,20 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
     if (ferror(fp)) rc = STORAGE_ERR_IO;
     fclose(fp);
     return rc;
+}
+
+int storage_state_load(const char *storage_dir, storage_state_t *st) {
+    if (!storage_dir || !st) return STORAGE_ERR_INVALID;
+    storage_state_init(st);
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int rc = storage_state_load_fd(rootfd, st);
+    close(rootfd);
+    return rc;
+}
+
+int storage_state_load_at(int rootfd, storage_state_t *st) {
+    return storage_state_load_fd(rootfd, st);
 }
 
 static int storage_state_save_fd(int rootfd, const storage_state_t *st) {

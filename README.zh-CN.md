@@ -6,9 +6,9 @@ Ubuntu 24.04 轻量终端运维工具（C11 + ncursesw）：中英双语五页�
 定长历史存储、JSONL 事件、每日报告与飞书告警；仅只读采集 `/proc`、`/sys`、cgroup v2 与文件系统，不改服务/不杀进程。
 
 ## 当前状态
-- **版本 0.5.10：** 五页 TUI（ANSI Shadow 启动页/logo、黑白绿主题、坐标轴/刻度/阈值、1h/24h/7d 历史/实时拼接、挂载 donut、
+- **版本 0.5.11：** 五页 TUI（ANSI Shadow 启动页/logo、黑白绿主题、坐标轴/刻度/阈值、1h/24h/7d 历史/实时拼接、挂载 donut、
   服务列排序），以及 `daemon`、定长历史存储、`export`/`report`、每日飞书报告与 webhook 告警；
-  0.5.6 性能优化、0.5.7 拆分与 0.5.8–0.5.10 修复，二进制 326 KB，含 `make check-docs` 与 CI。
+  0.5.6 性能优化、0.5.7 拆分与 0.5.8–0.5.11 修复，二进制 326 KB，含 `make check-docs` 与 CI。
 - **已验证与待验证：** 测试用 fake curl/注入时钟/fixtures；systemd 服务（2026-12-23 起）、每日飞书（12-26/12-28 重试）与
   真实告警（12-27 CRIT+恢复）已验证；7 天留存、GPU/TTY、7d 历史与新 unit 待验证。详见 [docs/known-issues.md](docs/known-issues.md)。
 
@@ -30,7 +30,7 @@ make test                  # check-docs + 单元/集成/PTY 测试（支持时�
 
 说明：`make test` 需在仓库根目录运行（fixtures `tests/fixtures/`，临时 `build/test_tmp/`），构建 `build/mtrtool_test`
 （`-DMTRTOOL_TEST_HOOKS`）与 `./mtrtool`；`make check-docs` 校验 README 预算/本地链接（CI 见
-`.github/workflows/ci.yml`）；`--help`/`--version`（`mtrtool 0.5.10`）无需 TTY。默认 `storage.dir` 须可写（临时 `[storage] dir` 或
+`.github/workflows/ci.yml`）；`--help`/`--version`（`mtrtool 0.5.11`）无需 TTY。默认 `storage.dir` 须可写（临时 `[storage] dir` 或
 `enabled=false`）；退出码见 [docs/implementation.md](docs/implementation.md)。
 
 TUI 按键：`1`–`5` 切页（系统 / 网络与 GPU / 磁盘 / 磁盘 IO / 服务）、`←/→` 切换 1h/24h/7d 范围、`↑/↓` 选择/滚动、`l` 中英切换、
@@ -137,7 +137,7 @@ daemon 在 `daily_time`（默认本地 10:00，每个本地日期一次，当天
 
 ## 路线图与文档
 - **后续：** 事件日志增强、Docker 容器名映射、nftables/云监控带宽口径、多机支持、Web UI（另行设计）。已发布版本：v0.1 骨架、
-  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0–0.5.10）；详见 [CHANGELOG.md](CHANGELOG.md)。
+  v0.2 采集器 + 三页 TUI、v0.3 告警/飞书/watch、v0.4a 数据底座、v0.4b TUI（0.5.0–0.5.11）；详见 [CHANGELOG.md](CHANGELOG.md)。
 
 文档索引：[architecture.md](docs/architecture.md)、[architecture-v0.4.md](docs/architecture-v0.4.md)、
 [implementation.md](docs/implementation.md)（存储/daemon/日报/export/TUI/env）、[testing.md](docs/testing.md)（测试/PTY/env）、

@@ -31,21 +31,25 @@
  * timestamp + "\n" + secret over an empty message, per the Feishu custom-bot
  * protocol). Delivery uses fork/execve of curl: the webhook URL is supplied
  * through stdin as a curl config file (-K -), the JSON payload through a
- * dedicated inherited fd, and the child receives a minimal allow-listed
- * environment. Only HTTPS is accepted. At most one child is in flight. Error
- * diagnostics are localized and scrubbed of the webhook/secret.
+ * dedicated inherited fd (3), the response body through a dedicated output
+ * fd/pipe (-o /dev/fd/4) and the HTTP status through -w %{http_code} on
+ * stdout, and the child receives a minimal allow-listed environment. Only
+ * HTTPS is accepted. At most one child is in flight. Error diagnostics are
+ * localized and scrubbed of the webhook/secret.
  */
 
 #define FEISHU_PAYLOAD_MAX 32768
 #define FEISHU_RESPONSE_MAX 4096
-/* Room for the body plus the "\n%{http_code}" write-out suffix. */
-#define FEISHU_RESPONSE_CAPTURE (FEISHU_RESPONSE_MAX + 16)
+#define FEISHU_RESPONSE_CAPTURE (FEISHU_RESPONSE_MAX)
+#define FEISHU_STATUS_CAPTURE 32
 #define FEISHU_STDERR_MAX 2048
 #define FEISHU_MSG_MAX 512
 #define FEISHU_SNIPPET_MAX 160
 #define FEISHU_MAX_READS_PER_POLL 16
 #define FEISHU_GRACE_SECONDS 0.5
-#define FEISHU_OUTPUT_TAIL_MAX 16
+/* Bounded post-exit drain window for bytes still buffered in the response
+ * pipes after curl exits (only reachable if a grandchild keeps a pipe open). */
+#define FEISHU_POST_EXIT_DRAIN_MS 2000
 
 /* ---------------- small helpers ---------------- */
 
@@ -577,7 +581,8 @@ typedef struct {
     int active;
     pid_t pid;
     int in_fd;
-    int out_fd;
+    int body_fd;
+    int status_fd;
     int err_fd;
     char payload[FEISHU_PAYLOAD_MAX];
     size_t payload_len;
@@ -586,13 +591,18 @@ typedef struct {
     size_t output_len;
     int output_overflow; /* response exceeded the capture buffer / truncated */
     int output_has_nul;  /* response contained an embedded NUL byte */
-    char output_tail[FEISHU_OUTPUT_TAIL_MAX]; /* rolling tail of raw stdout */
-    size_t output_tail_len;
+    char status_output[FEISHU_STATUS_CAPTURE];
+    size_t status_len;
+    int status_overflow;
     char err_output[FEISHU_STDERR_MAX];
     size_t err_output_len;
     int killed;
+    int reaped;
+    int reaped_status;
+    int drain_incomplete;
     double start_time;
     double kill_deadline;
+    double post_exit_drain_deadline;
     int timeout_int;
     i18n_lang_t lang;
     char secret[CONFIG_STR_MAX];
@@ -1310,9 +1320,13 @@ static void job_close_fds(void) {
         close(g_job.in_fd);
         g_job.in_fd = -1;
     }
-    if (g_job.out_fd >= 0) {
-        close(g_job.out_fd);
-        g_job.out_fd = -1;
+    if (g_job.body_fd >= 0) {
+        close(g_job.body_fd);
+        g_job.body_fd = -1;
+    }
+    if (g_job.status_fd >= 0) {
+        close(g_job.status_fd);
+        g_job.status_fd = -1;
     }
     if (g_job.err_fd >= 0) {
         close(g_job.err_fd);
@@ -1330,38 +1344,25 @@ static void job_finish(int success) {
 }
 
 static void job_drain_stream(int *fd_ptr, char *dst, size_t dstsz,
-                             size_t *dst_len, int *overflow, int *has_nul,
-                             char *tail, size_t tail_sz, size_t *tail_len) {
+                             size_t *dst_len, int *overflow, int *has_nul) {
     int reads = 0;
     while (*fd_ptr >= 0 && reads < FEISHU_MAX_READS_PER_POLL) {
         char buf[1024];
         ssize_t n = read(*fd_ptr, buf, sizeof(buf));
         if (n > 0) {
             if (has_nul && memchr(buf, '\0', (size_t)n) != NULL) *has_nul = 1;
-            if (tail && tail_sz > 0) {
-                size_t tl = tail_len ? *tail_len : 0;
-                if ((size_t)n >= tail_sz) {
-                    memcpy(tail, buf + ((size_t)n - tail_sz), tail_sz);
-                    tl = tail_sz;
-                } else {
-                    if (tl + (size_t)n > tail_sz) {
-                        size_t drop = tl + (size_t)n - tail_sz;
-                        memmove(tail, tail + drop, tl - drop);
-                        tl -= drop;
-                    }
-                    memcpy(tail + tl, buf, (size_t)n);
-                    tl += (size_t)n;
+            if (dst && dstsz > 0 && dst_len) {
+                size_t space = dstsz - 1 - *dst_len;
+                size_t take = (size_t)n < space ? (size_t)n : space;
+                if (take > 0) {
+                    memcpy(dst + *dst_len, buf, take);
+                    *dst_len += take;
+                    dst[*dst_len] = '\0';
                 }
-                if (tail_len) *tail_len = tl;
+                if (overflow && take < (size_t)n) *overflow = 1;
+            } else if (overflow) {
+                *overflow = 1;
             }
-            size_t space = dstsz - 1 - *dst_len;
-            size_t take = (size_t)n < space ? (size_t)n : space;
-            if (take > 0 && dst) {
-                memcpy(dst + *dst_len, buf, take);
-                *dst_len += take;
-                dst[*dst_len] = '\0';
-            }
-            if (overflow && take < (size_t)n) *overflow = 1;
             reads++;
             continue;
         }
@@ -1379,24 +1380,38 @@ static void job_drain_stream(int *fd_ptr, char *dst, size_t dstsz,
 }
 
 static void job_drain_output(void) {
-    /* stdout is the response body used for success judgment; stderr is only
-     * captured (bounded) for redacted diagnostics. Both pipes are drained
-     * nonblocking on every poll so an over-long stream cannot deadlock curl. */
-    job_drain_stream(&g_job.out_fd, g_job.output, sizeof(g_job.output),
+    /* Body output goes to its own dedicated fd/pipe (-o /dev/fd/4) and the
+       HTTP status to stdout (-w %{http_code}), so an arbitrarily large or
+       malformed body can never displace/truncate the status. Both pipes plus
+       stderr are drained nonblocking every poll; excess bytes are discarded
+       after the bounded capture limit so curl can never deadlock. */
+    job_drain_stream(&g_job.body_fd, g_job.output, sizeof(g_job.output),
                      &g_job.output_len, &g_job.output_overflow,
-                     &g_job.output_has_nul, g_job.output_tail,
-                     sizeof(g_job.output_tail), &g_job.output_tail_len);
+                     &g_job.output_has_nul);
+    job_drain_stream(&g_job.status_fd, g_job.status_output,
+                     sizeof(g_job.status_output), &g_job.status_len,
+                     &g_job.status_overflow, NULL);
     job_drain_stream(&g_job.err_fd, g_job.err_output, sizeof(g_job.err_output),
-                     &g_job.err_output_len, NULL, NULL, NULL, 0, NULL);
+                     &g_job.err_output_len, NULL, NULL);
 }
 
-/* curl's -w appends "\n%{http_code}" after the response body. Parse that
- * suffix from a bounded raw tail (independent of body capture overflow). */
-static int parse_http_status_tail(const char *buf, size_t len, int *status) {
-    if (!buf || !len || !status) return 0;
-    if (len < 4 || buf[len - 4] != '\n') return 0;
+/* Status stdout is exactly curl's %{http_code}: trim surrounding whitespace
+ * and require a complete 3-digit 1xx-5xx status. */
+static int parse_http_status(const char *buf, size_t len, int overflow,
+                             int *status) {
+    if (!buf || !len || !status || overflow) return 0;
+    size_t b = 0, e = len;
+    while (b < e && (buf[b] == ' ' || buf[b] == '\t' || buf[b] == '\r' ||
+                     buf[b] == '\n')) {
+        b++;
+    }
+    while (e > b && (buf[e - 1] == ' ' || buf[e - 1] == '\t' ||
+                     buf[e - 1] == '\r' || buf[e - 1] == '\n')) {
+        e--;
+    }
+    if (e - b != 3) return 0;
     int v = 0;
-    for (size_t i = len - 3; i < len; i++) {
+    for (size_t i = b; i < e; i++) {
         if (buf[i] < '0' || buf[i] > '9') return 0;
         v = v * 10 + (buf[i] - '0');
     }
@@ -1410,29 +1425,11 @@ static void job_evaluate(int status) {
     const char *redacted = i18n_get_for(lang, "feishu.err.redacted");
     int have_status = 0;
     int http_status = 0;
-    int body_truncated = 0;
-    if (parse_http_status_tail(g_job.output_tail, g_job.output_tail_len,
-                               &http_status)) {
+    if (parse_http_status(g_job.status_output, g_job.status_len,
+                          g_job.status_overflow, &http_status)) {
         have_status = 1;
-        if (!g_job.output_overflow) {
-            size_t body_len = g_job.output_len;
-            int st2 = 0;
-            if (body_len >= 4 &&
-                parse_http_status_tail(g_job.output, body_len, &st2) &&
-                st2 == http_status) {
-                body_len -= 4;
-                g_job.output[body_len] = '\0';
-                g_job.output_len = body_len;
-                if (body_len > FEISHU_RESPONSE_MAX - 1) body_truncated = 1;
-            } else {
-                /* Captured prefix and status tail disagree (or the tail was
-                   cut off): do not trust the body as a complete response. */
-                body_truncated = 1;
-            }
-        } else {
-            body_truncated = 1;
-        }
     }
+    int body_truncated = g_job.output_overflow || g_job.drain_incomplete;
     char out_snippet[FEISHU_MSG_MAX];
     char err_snippet[FEISHU_MSG_MAX];
     make_snippet(g_job.output, g_job.secret, g_job.webhook, redacted,
@@ -1454,9 +1451,10 @@ static void job_evaluate(int status) {
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.err.http_status_missing"));
         } else if (definite_http) {
-            /* A complete, valid HTTP 4xx (except 408) status suffix is an
-               explicit endpoint rejection even when the response body is
-               unparseable, over the capture limit, or contains NUL bytes. */
+            /* A complete, valid HTTP 4xx (except 408) status is an explicit
+               endpoint rejection even when the response body is unparseable,
+               over the capture limit, truncated/backlogged, or contains NUL
+               bytes. */
             definite_failure = 1;
             i18n_format_for(lang, msg, sizeof(msg), "feishu.err.http_status",
                              http_status);
@@ -1470,7 +1468,7 @@ static void job_evaluate(int status) {
         } else if (g_job.output_has_nul) {
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.err.response_nul"));
-        } else if (g_job.output_overflow || body_truncated) {
+        } else if (body_truncated) {
             snprintf(msg, sizeof(msg), "%s",
                      i18n_get_for(lang, "feishu.err.response_truncated"));
         } else {
@@ -1659,7 +1657,8 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
 
     int cfgpipe[2] = {-1, -1};
     int inpipe[2] = {-1, -1};
-    int outpipe[2] = {-1, -1};
+    int statuspipe[2] = {-1, -1};
+    int bodypipe[2] = {-1, -1};
     int errpipe[2] = {-1, -1};
     char **envp = NULL;
     int saved_errno = 0;
@@ -1686,12 +1685,18 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     }
     set_cloexec_fd(inpipe[0]);
     set_cloexec_fd(inpipe[1]);
-    if (pipe(outpipe) != 0) {
+    if (pipe(statuspipe) != 0) {
         saved_errno = errno;
         goto launch_failed;
     }
-    set_cloexec_fd(outpipe[0]);
-    set_cloexec_fd(outpipe[1]);
+    set_cloexec_fd(statuspipe[0]);
+    set_cloexec_fd(statuspipe[1]);
+    if (pipe(bodypipe) != 0) {
+        saved_errno = errno;
+        goto launch_failed;
+    }
+    set_cloexec_fd(bodypipe[0]);
+    set_cloexec_fd(bodypipe[1]);
     if (pipe(errpipe) != 0) {
         saved_errno = errno;
         goto launch_failed;
@@ -1708,7 +1713,7 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
         "--max-redirs", "0", "--max-time", timeout_str,
         "-X", "POST", "-H", "Content-Type: application/json",
         "-K", "-", "--data-binary", "@/dev/fd/3",
-        "-w", "\n%{http_code}", NULL
+        "-o", "/dev/fd/4", "-w", "%{http_code}", NULL
     };
 
     envp = build_curl_env(curl_overridden);
@@ -1738,31 +1743,36 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
          * FD_CLOEXEC flag and the exec'd curl would lose its config pipe or
          * payload fd. */
         int src_cfg = fcntl(cfgpipe[0], F_DUPFD_CLOEXEC, 8);
-        int src_out = fcntl(outpipe[1], F_DUPFD_CLOEXEC, 8);
+        int src_status = fcntl(statuspipe[1], F_DUPFD_CLOEXEC, 8);
+        int src_body = fcntl(bodypipe[1], F_DUPFD_CLOEXEC, 8);
         int src_err = fcntl(errpipe[1], F_DUPFD_CLOEXEC, 8);
         int src_in = fcntl(inpipe[0], F_DUPFD_CLOEXEC, 8);
-        if (src_cfg < 0 || src_out < 0 || src_err < 0 || src_in < 0) {
+        if (src_cfg < 0 || src_status < 0 || src_body < 0 || src_err < 0 ||
+            src_in < 0) {
             _exit(127);
         }
         if (dup2(src_cfg, STDIN_FILENO) < 0) _exit(127);
-        if (dup2(src_out, STDOUT_FILENO) < 0) _exit(127);
+        if (dup2(src_status, STDOUT_FILENO) < 0) _exit(127);
         if (dup2(src_err, STDERR_FILENO) < 0) _exit(127);
         /* Dedicated payload fd (3) referenced as /dev/fd/3 in argv. */
         if (dup2(src_in, 3) < 0) _exit(127);
+        /* Dedicated body output fd (4) referenced as /dev/fd/4 by -o. */
+        if (dup2(src_body, 4) < 0) _exit(127);
         close(src_cfg);
-        close(src_out);
+        close(src_status);
+        close(src_body);
         close(src_err);
         close(src_in);
         /* dup2 clears FD_CLOEXEC on the new target; enforce it explicitly in
          * case a source/target pair ever coincides. */
-        for (int fd = 0; fd <= 3; fd++) {
+        for (int fd = 0; fd <= 4; fd++) {
             int fdfl = fcntl(fd, F_GETFD, 0);
             if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl & ~FD_CLOEXEC);
         }
         /* Do not leak any parent descriptors (collector helper pipes, config
-         * or test files) into curl: close every fd >= 4 (including above the
-         * old 4096 cap) while preserving fd 3 (payload). */
-        util_close_fds_from(4);
+         * or test files) into curl: close every fd >= 5 (including above the
+         * old 4096 cap) while preserving fd 3 (payload) and fd 4 (body). */
+        util_close_fds_from(5);
         execve(curl_path, argv, envp);
         _exit(127);
     }
@@ -1774,16 +1784,20 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     cfgpipe[0] = -1;
     close(inpipe[0]);
     inpipe[0] = -1;
-    close(outpipe[1]);
-    outpipe[1] = -1;
+    close(statuspipe[1]);
+    statuspipe[1] = -1;
+    close(bodypipe[1]);
+    bodypipe[1] = -1;
     close(errpipe[1]);
     errpipe[1] = -1;
     if (set_nonblock_fd(inpipe[1]) != 0 ||
-        set_nonblock_fd(outpipe[0]) != 0 ||
+        set_nonblock_fd(statuspipe[0]) != 0 ||
+        set_nonblock_fd(bodypipe[0]) != 0 ||
         set_nonblock_fd(errpipe[0]) != 0) {
         int saved = errno;
         close(inpipe[1]);
-        close(outpipe[0]);
+        close(statuspipe[0]);
+        close(bodypipe[0]);
         close(errpipe[0]);
         job_kill_and_reap_bounded(pid);
         set_err_lang(lang, errbuf, errbuf_sz, "feishu.err.launch_failed",
@@ -1795,7 +1809,8 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     g_job.active = 1;
     g_job.pid = pid;
     g_job.in_fd = inpipe[1];
-    g_job.out_fd = outpipe[0];
+    g_job.body_fd = bodypipe[0];
+    g_job.status_fd = statuspipe[0];
     g_job.err_fd = errpipe[0];
     g_job.payload_len = payload_len;
     memcpy(g_job.payload, payload, payload_len);
@@ -1803,10 +1818,17 @@ static int job_start(const config_t *cfg, i18n_lang_t lang, const char *payload,
     g_job.payload_off = 0;
     g_job.output[0] = '\0';
     g_job.output_len = 0;
-    g_job.output_tail[0] = '\0';
-    g_job.output_tail_len = 0;
+    g_job.output_overflow = 0;
+    g_job.output_has_nul = 0;
+    g_job.status_output[0] = '\0';
+    g_job.status_len = 0;
+    g_job.status_overflow = 0;
     g_job.err_output[0] = '\0';
     g_job.err_output_len = 0;
+    g_job.reaped = 0;
+    g_job.reaped_status = 0;
+    g_job.drain_incomplete = 0;
+    g_job.post_exit_drain_deadline = 0;
     g_job.timeout_int = cfg->feishu_timeout_seconds;
     g_job.lang = lang;
     copy_str_n(g_job.secret, sizeof(g_job.secret), cfg->feishu_secret);
@@ -1827,8 +1849,10 @@ launch_failed:
     if (cfgpipe[1] >= 0) close(cfgpipe[1]);
     if (inpipe[0] >= 0) close(inpipe[0]);
     if (inpipe[1] >= 0) close(inpipe[1]);
-    if (outpipe[0] >= 0) close(outpipe[0]);
-    if (outpipe[1] >= 0) close(outpipe[1]);
+    if (statuspipe[0] >= 0) close(statuspipe[0]);
+    if (statuspipe[1] >= 0) close(statuspipe[1]);
+    if (bodypipe[0] >= 0) close(bodypipe[0]);
+    if (bodypipe[1] >= 0) close(bodypipe[1]);
     if (errpipe[0] >= 0) close(errpipe[0]);
     if (errpipe[1] >= 0) close(errpipe[1]);
     free(envp);
@@ -1874,36 +1898,52 @@ int feishu_poll_async(void) {
 
     /* Nonblocking stdin write. */
     job_flush_input();
-
     job_drain_output();
 
-    int status = 0;
-    pid_t r = waitpid(g_job.pid, &status, WNOHANG);
-    if (r == 0) {
-        double now = mono_now();
-        if (now >= g_job.kill_deadline) {
-            if (!g_job.killed) {
-                (void)kill(g_job.pid, SIGKILL);
-                g_job.killed = 1;
+    if (!g_job.reaped) {
+        int status = 0;
+        pid_t r = waitpid(g_job.pid, &status, WNOHANG);
+        if (r == 0) {
+            double now = mono_now();
+            if (now >= g_job.kill_deadline) {
+                if (!g_job.killed) {
+                    (void)kill(g_job.pid, SIGKILL);
+                    g_job.killed = 1;
+                }
             }
+            return 0;
         }
-        return 0;
+        if (r < 0 && errno == EINTR) return 0;
+        if (r == g_job.pid) {
+            g_job.reaped = 1;
+            g_job.reaped_status = status;
+        } else if (r < 0 && errno == ECHILD) {
+            /* Already reaped elsewhere: treat as a killed/failed job. */
+            g_job.reaped = 1;
+            g_job.killed = 1;
+            g_job.reaped_status = 0;
+        } else {
+            return 0;
+        }
+        g_job.post_exit_drain_deadline =
+            mono_now() + (double)FEISHU_POST_EXIT_DRAIN_MS;
     }
-    if (r < 0 && errno == EINTR) return 0;
-    int reaped = 0;
-    if (r == g_job.pid) {
-        reaped = 1;
-    } else if (r < 0 && errno == ECHILD) {
-        /* Already reaped elsewhere: treat as failure. */
-        reaped = 1;
-        g_job.killed = 1;
-    }
-    if (!reaped) return 0;
 
-    /* Drain any bytes still buffered in the pipe, then close both ends. */
+    /* Keep draining across polls until every output pipe reaches EOF (or a
+       bounded post-exit drain deadline expires) before classifying; a large
+       backlog must never lose a real status or misclassify a body tail. */
     job_drain_output();
+    if (g_job.body_fd >= 0 || g_job.status_fd >= 0 || g_job.err_fd >= 0) {
+        if (mono_now() < g_job.post_exit_drain_deadline) return 0;
+        if (g_job.body_fd >= 0) g_job.drain_incomplete = 1;
+        if (g_job.status_fd >= 0) g_job.status_overflow = 1;
+        if (g_job.err_fd >= 0) {
+            /* stderr is diagnostic only; discard remaining unread bytes. */
+        }
+        job_close_fds();
+    }
     job_close_fds();
-    job_evaluate(status);
+    job_evaluate(g_job.reaped_status);
     int success = g_job.success;
     job_finish(success);
     return 1;

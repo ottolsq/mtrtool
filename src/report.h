@@ -119,15 +119,14 @@ typedef struct {
  * across state reload -> archive -> send -> state save, and retries state
  * persistence after a delivered report without resending the webhook.
  */
+#define REPORT_EVENT_QUEUE_MAX 8
+#define REPORT_DETACHED_PIDS_MAX 16
+
 typedef struct {
     int in_flight;
-    int lock_held;       /* report.lock is held (main-held fd or legacy holder) */
-    int lock_fd;         /* main process-owned report.lock fd (SCM_RIGHTS) */
+    int lock_held;       /* parent-owned report.lock held for whole attempt */
+    int lock_fd;         /* parent-owned report.lock fd */
     char lock_root_path[STORAGE_PATH_MAX]; /* active-root key bound to lock_fd */
-    int lock_sock;       /* parent end of prep-worker lock-fd transfer socket */
-    int lock_fd_failed;  /* lock fd truncated/missing; refuse to send */
-    int lock_holder_pid; /* prep child kept alive until parent releases lock */
-    int lock_holder_fd;  /* control pipe write end: close to release holder */
     int64_t next_begin_epoch; /* cheap backoff after lock busy/error */
     int64_t pending_unconfirmed_until; /* cheap suppression after record block */
     double next_begin_mono; /* monotonic short backoff (not wall clock) */
@@ -135,10 +134,14 @@ typedef struct {
     double corrupt_retry_until_mono; /* monotonic pacing after corrupt scan */
     char pending_block_date[16]; /* per-date unknown/intent suppression */
     double pending_block_until_mono;
-    pid_t detached_pids[4]; /* finalized children appending diagnostic events */
+    pid_t detached_pids[REPORT_DETACHED_PIDS_MAX]; /* detached children */
     int detached_count;
-    pid_t event_pids[4]; /* short-lived bounded diagnostic event helpers */
+    pid_t event_pids[REPORT_EVENT_QUEUE_MAX]; /* bounded event helpers */
+    double event_deadlines[REPORT_EVENT_QUEUE_MAX];
+    unsigned char event_killed[REPORT_EVENT_QUEUE_MAX];
+    char event_types[REPORT_EVENT_QUEUE_MAX][32];
     int event_pid_count;
+    unsigned long event_dropped; /* full-queue / failed-helper degradations */
     int attempt_num;
     int64_t attempt_ts;
     uint64_t attempt_token;
@@ -216,13 +219,12 @@ void report_async_maintenance(const config_t *cfg, i18n_lang_t lang,
 int report_async_sending(const report_async_t *ctx);
 
 #ifdef MTRTOOL_TEST_HOOKS
-/* Test-only: run the real lock-fd receiver once on a caller-supplied AF_UNIX
- * socket (used by the RLIMIT_NOFILE partial-SCM_RIGHTS regression helper) and
- * return the receiver's observable state. Any adopted lock fd / active-root
- * registration is released before returning. */
-int report_test_recv_lock_fd(const char *storage_dir, int sock,
-                             int *out_lock_fd, int *out_failed,
-                             int *out_held, int *out_lock_sock);
+/* Test-only hooks for the bounded asynchronous diagnostic event queue. */
+int report_test_event_submit(report_async_t *ctx, const config_t *cfg,
+                             i18n_lang_t lang, int64_t now_epoch,
+                             const char *detail);
+void report_test_event_reap(report_async_t *ctx, i18n_lang_t lang,
+                            int wait_ms, int kill_remaining);
 #endif
 
 /*

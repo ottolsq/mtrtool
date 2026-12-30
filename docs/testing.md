@@ -21,7 +21,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 make test
   `-Wl,-z,pack-relative-relocs` (DT_RELR; runtime glibc >= 2.36; `NO_DT_RELR=1` opt-out) and production stripping
   (`-Wl,-s`), plus release-only `-flto=auto` (test objects stay non-LTO), and links only `-lncursesw -lcrypto -lm`. It
   should build with zero warnings and no new runtime
-  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7/0.5.8 keep 346,528 B; 0.5.9: 330,144 B; 0.5.10: 334,240 B; see
+  dependencies. Release binary target is < 350,000 B (0.5.5: 334,240 B; 0.5.6: 346,528 B; 0.5.7/0.5.8 keep 346,528 B; 0.5.9: 330,144 B; 0.5.10: 334,240 B; 0.5.11: 334,240 B; see
   the v0.5.6 batch below for local performance benchmarks).
 - `make check-docs` runs `scripts/check_docs.py`: README.md <=150 lines/<=12,000 B, README.zh-CN.md <=152
   lines/<=12,100 B, max 160 characters per line, plus local Markdown link targets in README/docs/CHANGELOG. It also
@@ -68,17 +68,22 @@ Never set these in production. They are compiled out of the production binary: o
   `MTRTOOL_TEST_RECEIPT_DELAY_MS`, `MTRTOOL_TEST_RECEIPT_BARRIER`, `MTRTOOL_TEST_FINALIZE_BARRIER`,
   `MTRTOOL_TEST_FINALIZE_LAUNCH_FAIL_COUNT`, `MTRTOOL_TEST_FINALIZE_CHILD_EXIT` (0.5.9: finalizer child exits 1
   before writing anything to exercise bounded relaunch/durable-failure), `MTRTOOL_TEST_PREP_INTENT_BARRIER`,
-  `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` (0.5.8: exits after acquiring `report.lock` but before lock-fd handoff; a
-  non-`1` value is treated as a marker path), `MTRTOOL_TEST_PREP_LOCK_FD_DELAY_MS`,
-  `MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS`, `MTRTOOL_TEST_RECORD_READ_FAIL_COUNT` (`>0`/`<0`, 0.5.10),
-  `MTRTOOL_TEST_RECORD_READ_ERRNO`.
+  `MTRTOOL_TEST_PREP_GENERATE_BARRIER` (0.5.11: pauses prep after report generation before pinned-root archive/intent
+  writes), `MTRTOOL_TEST_PREP_EXIT_BEFORE_HEADER` (0.5.8; 0.5.11: exits before any header/intent/state while the
+  parent still holds `report.lock`; a non-`1` value is treated as a marker path), `MTRTOOL_TEST_PREP_BUDGET_MS`
+  (0.5.11: prep runtime budget override), `MTRTOOL_TEST_RECORD_DIR_FSYNC_DELAY_MS`,
+  `MTRTOOL_TEST_RECORD_READ_FAIL_COUNT` (`>0`/`<0`, 0.5.10), `MTRTOOL_TEST_RECORD_READ_ERRNO`,
+  `MTRTOOL_TEST_RECORD_FSTAT_FAIL_COUNT` (`>0`/`<0`, 0.5.11 fstat EIO injection),
+  `MTRTOOL_TEST_RECORD_FSTAT_ERRNO`. Old 0.5.8–0.5.10 lock-fd handoff hooks (`MTRTOOL_TEST_LOCK_FD_TRUNCATE`,
+  `MTRTOOL_TEST_PREP_SKIP_LOCK_FD`, `MTRTOOL_TEST_PREP_LOCK_FD_DELAY_MS`) were removed with the SCM_RIGHTS handoff.
 - Fault hooks: `MTRTOOL_TEST_EVENT_FLOCK_FAIL`, `MTRTOOL_TEST_CLEANUP_META_BARRIER`, `MTRTOOL_TEST_APPEND_DIR_BARRIER`,
   `MTRTOOL_TEST_ATOMIC_TEMP_FORCE_NAME`, `MTRTOOL_TEST_DAEMON_CACHE_STATS`, `MTRTOOL_TEST_DAEMON_CACHE_LOOKUP`,
   `MTRTOOL_TEST_DAEMON_META_STATS` (bounded service-meta batch stats),
   `MTRTOOL_TEST_EXPORT_PARENT_BARRIER`, `MTRTOOL_TEST_EXPORT_BEFORE_ALIAS_BARRIER`,
   `MTRTOOL_TEST_RECORD_DIR_FSYNC_ERRNO`, `MTRTOOL_TEST_HEADER_SHORT_WRITE`,
   `MTRTOOL_TEST_META_INDEX_MAX_ROWS` / `MTRTOOL_TEST_META_INDEX_MAX_BYTES` (0.5.8 index fallback limits),
-  `MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS` / `MTRTOOL_TEST_EVENT_FSYNC_DELAY_FILE` (0.5.10 slow event-fsync hooks).
+  `MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS` / `MTRTOOL_TEST_EVENT_FSYNC_DELAY_FILE` (0.5.10 slow event-fsync hooks),
+  `MTRTOOL_TEST_EVENT_APPEND_FAIL` (0.5.11 helper event-append failure injection).
 - Collector path/helper overrides (unset/empty keeps host defaults): `MTRTOOL_DEV_ROOT`, `MTRTOOL_SYS_DRM_ROOT`,
   `MTRTOOL_NVIDIA_SMI_PATH`, `MTRTOOL_PROC_MOUNTS`, `MTRTOOL_CGROUP_ROOT`, `MTRTOOL_MOUNT_PROBE_HELPER`,
   `MTRTOOL_PROC_DISKSTATS`, `MTRTOOL_SYS_BLOCK_ROOT`, `MTRTOOL_PROC_LOADAVG`.
@@ -231,9 +236,10 @@ notes/PR history for every individual case):
   JSON, explicit success, explicit rate-limit rejection (`code=11232`) and curl exit 7; uncertain outcomes record
   `unknown` and block retries, definite failures record retryable `failed` with 300 s backoff/cap.
 - Prep/shutdown races: injected prep early exit before header with pre-existing delivered/unknown/intent/newer-failed
-  records asserts no downgrade/state pollution; intent-barrier and delayed-lock-fd shutdown tests assert reap-wait,
-  lock-fd draining, intent rollback/restore, lock release and subsequent successful retry; missing/`MSG_CTRUNC`
-  lock-fd hooks (truncate/skip) assert no curl, retryable state and clean later attempt.
+  records asserts no downgrade/state pollution; intent-barrier and delayed-prep shutdown tests assert reap-wait,
+  intent rollback/restore, lock release and subsequent successful retry. **0.5.11:** the old missing/`MSG_CTRUNC`
+  lock-fd hook cases were replaced by parent-owned-lock ownership, low-RLIMIT, prep-timeout and concurrent-manual-send
+  serialization regressions (see the 0.5.11 batch below).
 - Legacy migration/backfill: old `report.pending` `attempt`/`failed`/`delivered`/malformed/future-date cases; legacy
   state/receipt/event proof combinations 0/N including prior-date backfill.
 - Per-date/corrupt/durability: unknown-record suppression under clock rollback and next-day sends; future unknown does
@@ -246,7 +252,7 @@ notes/PR history for every individual case):
   uses completion time (real clock).
 - Test reliability fixes: startup-event failure asserts full localized diagnostic lines; slow-state due preparation
   uses prep-only marker/delay (`MTRTOOL_TEST_PREP_STATE_LOAD_*`); all millisecond-as-seconds wait loops bounded to
-  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.10`).
+  2–5 seconds; PTY/UI version assertions follow the current version (0.5.4 at that batch; now `mtrtool 0.5.11`).
 
 ### Fourth review-fix batch (v0.5.5): remaining P2s, size and docs guard
 
@@ -316,7 +322,7 @@ notes/PR history for every individual case):
 ### v0.4b TUI, history views, logo and services PID
 
 - Logo/UI model (`logo_and_ui_model`): ANSI Shadow 6×69 display width/masks, main/shadow/space cell counts, plain renderer and
-  truncation failure, `help.about` is exactly `mtrtool 0.5.10` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
+  truncation failure, `help.about` is exactly `mtrtool 0.5.11` in zh/en (no tagline or v0.4b slogan), `splash.hint` key removed,
   `page_uses_history_notice` page mapping (1/2/4 true, 3/5 false);
   five page titles in both languages; config range mapping/cycling/seconds/buckets;
   nice step/ceil; axis fixed bounds 0–100% with 0/25/50/75/100 ticks, fixed memory 0–total with G/M labels, auto bandwidth with
@@ -340,7 +346,7 @@ notes/PR history for every individual case):
   sanity run.
 - PTY integration (`ui_pty`): spawns `build/mtrtool_test` via `posix_openpt`/PTY at 80×24 and 120×30 with fixture env overrides and
   injected clock. Verifies splash logo/version/no tagline/no zh/en dismiss hint/any-key dismiss/zh auto-dismiss; help overlay shows
-  `mtrtool 0.5.10` without v0.4b slogan/tagline and still shows history notice;
+  `mtrtool 0.5.11` without v0.4b slogan/tagline and still shows history notice;
   header/footer; pages 1–5 titles and labels; page 1 fixed axes,
   summaries and no-history notice; page 2 network + no-GPU notice and history notice; page 3 Braille donut/legend 50% then `f` manual refresh
   updating to 94.7% with a red SGR highlight (raw-stream check), plus a failing mount probe showing `-- [stale]`; page 4
@@ -467,7 +473,8 @@ notes/PR history for every individual case):
 
 ### 0.5.9 re-review fix batch (v0.5.10)
 
-- **Partial `SCM_RIGHTS` receive (`report_lockfd_partial_receive_0510`):** forks a helper that sends the real
+- **Partial `SCM_RIGHTS` receive (`report_lockfd_partial_receive_0510`):** *(historical 0.5.10 test; in 0.5.11
+  replaced by `report_lock_ownership_low_fd_0511` after the SCM_RIGHTS handoff was removed)* forks a helper that sends the real
   `report.lock` + pinned root `SCM_RIGHTS` message from a sender child and receives it in a process where
   `RLIMIT_NOFILE=5` leaves exactly one free fd slot, so the kernel installs the first (lock) fd and sets
   `MSG_CTRUNC`; asserts the receiver refuses (`lock_fd_failed=1`, no lock/root held), the installed fd slot is
@@ -497,3 +504,46 @@ notes/PR history for every individual case):
 - **Verification:** `make clean && make` zero warnings and release binary budget; sanitizer `make test` result,
   `make check-docs`, `git diff --check`, `docs/architecture*.md` unchanged and GitHub Actions `build-test` result
   are recorded in `docs/known-issues.md` §14 and PR #16.
+
+
+### 0.5.10 final-review fixes + state-machine redesign (v0.5.11)
+
+- **Parent-owned lock + pinned root (`report_prep_handoff_lock_race` rewritten,
+  `report_pinned_root_and_http400_0511`):** `report_prep_handoff_lock_race` now pauses prep while the parent owns
+  `report.lock`, verifies a direct lock probe gets `STORAGE_ERR_LOCKED`, spawns a concurrent manual `report --send`
+  that must wait (no curl/marker yet) and then correctly exits 1 with the localized already-sent error after the
+  async attempt commits `status=delivered`; curl is called exactly once. `report_pinned_root_and_http400_0511`
+  replaces the storage root after the prep generate barrier (success path: archive/intent/delivered all in the
+  original renamed root, replacement tree untouched) and after the prep intent barrier for HTTP 400 failure
+  (dir and symlink replacements: `status=failed` record and pending-date compat `state` both written via
+  `storage_state_save_at()` in the original root, `state_save_failed=0`, replacement tree untouched, lock/active
+  root released).
+- **Low fd / no lock leak (`report_lock_ownership_low_fd_0511`):** forks a helper with fds >=3 closed: enough fds
+  (RLIMIT 32) completes one report and releases lock/active root; RLIMIT_NOFILE=5 leaves too few descriptors for
+  parent-owned lock + pinned root + pipe, so `report_async_begin` fails cleanly with no curl, no date record, no
+  active-root leak, and `report.lock` is re-acquirable; fd count unchanged.
+- **Prep timeout bounded (`report_round11_fsync_canonical_and_finalize`):** with `MTRTOOL_TEST_PREP_BUDGET_MS=250`
+  and a 3 s prep delay, the attempt terminates in <2.5 s with `report preparation timed out`, no curl, no record
+  (matching-token intent restored by the bounded `PREP_CANCELLED` finalizer child), lock released, and a later
+  attempt sends once.
+- **Diagnostic event queue (`report_event_queue_0511`):** 8 slots filled with slow-fsync helpers on distinct event
+  dates; a 9th submit is rejected before fork and increments `event_dropped` with the localized warning; nonblocking
+  reap before deadline keeps PIDs; overdue helpers are SIGKILLed/warned and PIDs retained until `waitpid` reaps them
+  (`REPORT_EVENT_QUEUE_MAX` -> 0); a helper exiting non-zero via `MTRTOOL_TEST_EVENT_APPEND_FAIL` is counted and
+  reaped; shutdown-style reap with 100 ms grace kills/reaps remaining helpers within the shared budget; parent fd
+  count does not increase.
+- **Record read semantics (`report_fstat_io_0511`):** transient `fstat` EIO during prep date-record scan recovers
+  within the decide retry loop and sends; transient fstat EIO during finalize failure transition recovers to
+  `status=failed` + state; permanent fstat EIO in finalize enters bounded `durable_failure` preserving `intent`
+  (no stage-4/delivered, lock released, no fd/LSan leaks); permanent fstat EIO in prep scan enters conservative
+  durable-failure without sending or migrating existing evidence. Existing `report_record_read_io_0510` read-error
+  coverage continues to pass.
+- **HTTP status/body decoupling (`feishu_http_priority_0511`, `feishu_classification_contract_059`,
+  `feishu_send_fake_curl`):** fake curl scripts now write body to `/dev/fd/4` and status to stdout per the new curl
+  args (asserted `[-o] [/dev/fd/4]`, `[-w] [%{http_code}]`). >64 KiB ASCII/NUL body backlog with pseudo `\n400`
+  tails: HTTP 400 still definite `failed`, HTTP 500/truncated status/200 NUL/200 oversized remain `unknown` within
+  bounded time; classification table adds curl exit 7 (`failed`), exit 80 (`unknown`) and empty 200 body
+  (`unknown`); all existing 0.5.9/0.5.10 classification cases pass with updated fake scripts.
+- **Verification:** final candidate values recorded in `docs/known-issues.md` §15 / PR #16: clean release build zero
+  warnings, binary size and `make check-docs`, sanitizer `make test` total/tests/checks/0 failures/no LSan, clean
+  `git diff --check`, `docs/architecture*.md` unchanged, GitHub Actions `build-test` run id/URL.
