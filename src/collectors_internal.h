@@ -234,12 +234,6 @@ struct collectors_ctx {
     nvidia_query_state_t nv;
     int pending_gpu_update;
     double pending_gpu_timestamp;
-    int gpu_published;
-    int gpu_pub_present;
-    double gpu_pub_util;
-    double gpu_pub_mem_used;
-    double gpu_pub_mem_total;
-    double gpu_pub_temp;
 
     /* Mount-path probe slots (helpers run as separate child processes). */
     mount_probe_state_t *mount_probe;

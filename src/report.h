@@ -99,6 +99,7 @@ typedef struct {
     int pending_unconfirmed; /* durable unknown/intent date record blocks resend */
     int pending_backoff;  /* failed date record enforces backoff/max cap */
     int state_corrupt;    /* strict date-record store is corrupt/unreadable */
+    int durable_failure;  /* finalizer persistence/launch exhausted retry budget */
     char pending_date[16];
     char corrupt_entry[128]; /* actual corrupt/unreadable report-state entry */
     int64_t now_epoch;
@@ -118,14 +119,14 @@ typedef struct {
  * across state reload -> archive -> send -> state save, and retries state
  * persistence after a delivered report without resending the webhook.
  */
+#define REPORT_EVENT_QUEUE_MAX 8
+#define REPORT_DETACHED_PIDS_MAX 16
+
 typedef struct {
     int in_flight;
-    int lock_held;       /* report.lock is held (main-held fd or legacy holder) */
-    int lock_fd;         /* main process-owned report.lock fd (SCM_RIGHTS) */
-    int lock_sock;       /* parent end of prep-worker lock-fd transfer socket */
-    int lock_fd_failed;  /* lock fd truncated/missing; refuse to send */
-    int lock_holder_pid; /* prep child kept alive until parent releases lock */
-    int lock_holder_fd;  /* control pipe write end: close to release holder */
+    int lock_held;       /* parent-owned report.lock held for whole attempt */
+    int lock_fd;         /* parent-owned report.lock fd */
+    char lock_root_path[STORAGE_PATH_MAX]; /* active-root key bound to lock_fd */
     int64_t next_begin_epoch; /* cheap backoff after lock busy/error */
     int64_t pending_unconfirmed_until; /* cheap suppression after record block */
     double next_begin_mono; /* monotonic short backoff (not wall clock) */
@@ -133,8 +134,14 @@ typedef struct {
     double corrupt_retry_until_mono; /* monotonic pacing after corrupt scan */
     char pending_block_date[16]; /* per-date unknown/intent suppression */
     double pending_block_until_mono;
-    pid_t detached_pids[4]; /* finalized children appending diagnostic events */
+    pid_t detached_pids[REPORT_DETACHED_PIDS_MAX]; /* detached children */
     int detached_count;
+    pid_t event_pids[REPORT_EVENT_QUEUE_MAX]; /* bounded event helpers */
+    double event_deadlines[REPORT_EVENT_QUEUE_MAX];
+    unsigned char event_killed[REPORT_EVENT_QUEUE_MAX];
+    char event_types[REPORT_EVENT_QUEUE_MAX][32];
+    int event_pid_count;
+    unsigned long event_dropped; /* full-queue / failed-helper degradations */
     int attempt_num;
     int64_t attempt_ts;
     uint64_t attempt_token;
@@ -184,11 +191,11 @@ int report_async_poll(const config_t *cfg, i18n_lang_t lang,
                       report_attempt_result_t *res);
 
 /* Cancel (SIGKILL/reap) any in-flight report send and release the report
- * lock. Durable delivery/failure state is persisted (waiting for the async
- * finalizer's proof stage or using a bounded synchronous fallback) before any
- * pending diagnostic event append is abandoned; returns STORAGE_OK when no
- * durable delivery/retry record was lost, or STORAGE_ERR_IO on persistence
- * failure. */
+ * lock. Durable delivery/failure state must be confirmed by a bounded async
+ * finalizer worker within the shutdown budget; the parent never performs
+ * synchronous persistence fallback. Returns STORAGE_OK when the durable
+ * record was acknowledged, or STORAGE_ERR_IO when persistence/finalizer
+ * launch failed within the budget (on-disk intent/evidence is kept). */
 int report_async_cancel(const config_t *cfg, i18n_lang_t lang,
                         report_async_t *ctx);
 
@@ -210,6 +217,15 @@ void report_async_maintenance(const config_t *cfg, i18n_lang_t lang,
 /* 1 when this report attempt currently owns the in-flight Feishu curl job
  * (send phase); 0 during preparation or idle (an alert may own curl then). */
 int report_async_sending(const report_async_t *ctx);
+
+#ifdef MTRTOOL_TEST_HOOKS
+/* Test-only hooks for the bounded asynchronous diagnostic event queue. */
+int report_test_event_submit(report_async_t *ctx, const config_t *cfg,
+                             i18n_lang_t lang, int64_t now_epoch,
+                             const char *detail);
+void report_test_event_reap(report_async_t *ctx, i18n_lang_t lang,
+                            int wait_ms, int kill_remaining);
+#endif
 
 /*
  * Generate + (when data exists) archive + send + persist state + write

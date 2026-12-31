@@ -15,6 +15,15 @@
 #     read /dev/nvidia* and /sys/class/drm is left exposed. ProtectHome=true
 #     is safe (the daemon only reads /proc, /sys, /etc/mtrtool and the storage
 #     root; nvidia-smi/mount helper do not need home).
+#   - Custom storage path: if [storage] dir or MTRTOOL_STORAGE_DIR points
+#     outside /var/lib/mtrtool, ProtectSystem=strict blocks writes and the
+#     daemon exits while initializing storage. Keep this default unit intact
+#     and add a drop-in (for example
+#     /etc/systemd/system/mtrtool.service.d/storage.conf):
+#       [Service]
+#       ReadWritePaths=/path/to/custom-storage
+#     or adjust StateDirectory= to match; make the directory owned by
+#     User=ubuntu with mode 0700. Do not weaken the default sandbox.
 #   - KillMode=mixed: systemctl stop sends SIGTERM only to the main daemon
 #     (children are parent-death armed and the daemon shut-down budget
 #     finishes report/event persistence); forced stop/restart escalates to a
@@ -52,6 +61,8 @@ MemoryMax=64M
 EnvironmentFile=-/etc/mtrtool/feishu.env
 # Sandboxing (state lives only under /var/lib/mtrtool; no setuid/caps/raw
 # devices, no home access, no module/kernel-tunable/cgroup writes).
+# For a custom [storage] dir / MTRTOOL_STORAGE_DIR outside /var/lib/mtrtool,
+# add ReadWritePaths=<dir> via a drop-in (do not disable ProtectSystem).
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -3,14 +3,13 @@
 [简体中文](README.zh-CN.md)
 
 Lightweight single-host terminal ops tool for Ubuntu 24.04 (C11 + ncursesw): bilingual zh/en five-page dashboard with ANSI Shadow logo,
-Braille charts with axes, persistent daemon, fixed-size history storage, JSONL events, daily health report, and Feishu webhook alerts. It samples
-`/proc`, `/sys`, cgroup v2 and filesystem stats, and never kills processes or changes services.
+Braille charts, daemon, fixed-size history, JSONL events, daily report, Feishu alerts; read-only /proc,/sys,cgroup v2 sampling; never kills/changes services.
 
 ## Current status
-- **Version 0.5.7:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
+- **Version 0.5.11:** five-page TUI (ANSI Shadow splash/logo, fixed black/white/green theme, axes/ticks/thresholds, 1h/24h/7d history + live
   merge, mount donuts, sortable Services), `daemon`, fixed-size history storage, `export`/`report`, daily Feishu report and webhook alerts;
-  performance optimizations and 0.5.7 module refactor (report/storage/collectors/daemon/ui split), 338 KB binary, `make check-docs` + CI.
-- **Validated vs pending:** tests use fake curl, injected clocks and fixtures; systemd service (2026-12-23) and daily Feishu reports (12-26/12-28 retries)
+  performance optimizations, 0.5.7 split and 0.5.8–0.5.11 fixes, 326 KB binary, `make check-docs` + CI.
+- **Validated vs pending:** tests use fake curl/clocks/fixtures; systemd, Feishu reports (12-26/12-28 retries)
   and real alerts (12-27 CRIT+recovery) verified; pending: 7-day retention, GPU/TTY, 7d history, new unit. See [docs/known-issues.md](docs/known-issues.md).
 
 ## Requirements and quick start
@@ -19,7 +18,7 @@ Braille charts with axes, persistent daemon, fixed-size history storage, JSONL e
   `-lncursesw -lcrypto -lm`; no third-party runtime libraries.
 
 ```sh
-make                       # build ./mtrtool (stripped -Os PIE, DT_RELR, hardening; ~338 KB)
+make                       # build ./mtrtool (stripped -Os PIE, DT_RELR, hardening; ~326 KB)
 make test                  # check-docs + tests (ASan+UBSan+float-cast-overflow when available)
 ./mtrtool                  # TUI (requires a real TTY and TERM != dumb); `--lang en|zh` overrides language
 ./mtrtool daemon --config ~/.config/mtrtool/config.ini   # persistent daemon; `watch` is an alias
@@ -30,7 +29,7 @@ make test                  # check-docs + tests (ASan+UBSan+float-cast-overflow 
 ```
 
 Notes: `make test` runs from repo root (fixtures `tests/fixtures/`, temp `build/test_tmp/`) and builds `build/mtrtool_test`
-(`-DMTRTOOL_TEST_HOOKS`) plus production `./mtrtool`; `--help`/`--version` (`mtrtool 0.5.7`) need no TTY. Default `storage.dir` needs
+(`-DMTRTOOL_TEST_HOOKS`) plus production `./mtrtool`; `--help`/`--version` (`mtrtool 0.5.11`) need no TTY. Default `storage.dir` needs
 write access (temp `[storage] dir` or `enabled=false`); exit codes: [docs/implementation.md](docs/implementation.md).
 
 TUI keys: `1`–`5` pages (System / Network & GPU / Disks / Disk IO / Services), `←/→` range 1h/24h/7d, `↑/↓` select/scroll, `l` language,
@@ -115,7 +114,8 @@ per-date records in `report-state/YYYY-MM-DD`; see [docs/implementation.md](docs
 `/usr/local/bin/mtrtool daemon --config /etc/mtrtool/config.ini`; `StateDirectory=mtrtool` (`/var/lib/mtrtool`), `Restart=always`,
 `KillMode=mixed` (SIGTERM main, cgroup cleanup on force), `MemoryMax=64M`, `Nice=10`, `EnvironmentFile=-/etc/mtrtool/feishu.env`, and sandboxing
 (`NoNewPrivileges`, empty caps, `ProtectSystem=strict` + `ReadWritePaths=/var/lib/mtrtool`, `ProtectHome`, `PrivateTmp`, `UMask=0077`, kernel/cgroup/
-address-family/W^X/native-arch; no `PrivateDevices`). Steps:
+address-family/W^X/native-arch; no `PrivateDevices`); a custom `[storage] dir`/`MTRTOOL_STORAGE_DIR` outside `/var/lib/mtrtool` needs a
+`ReadWritePaths=<dir>` drop-in (or matching `StateDirectory=`), not a weakened unit. Steps:
 
 1. Build and install: `make && sudo install -m 0755 mtrtool /usr/local/bin/mtrtool`.
 2. Prepare config: `sudo install -d -o root -g ubuntu -m 0750 /etc/mtrtool` and
@@ -136,11 +136,11 @@ delivered watermark be persisted. If confirmed not delivered (and no concurrent 
 ## Known limitations
 - Verified since 2026-12-23: systemd service, daily Feishu delivery (12-26/12-28 retries) and real alerts (12-27 CPU CRIT+recovery);
   pending: 7-day retention, GPU, real TTY, 7d history, clock rollback/midnight and new systemd sandbox. GPU history is live-only; no backfill;
-  known issues/tech debt (no open P2 + runtime/backlog; 0.5.2–0.5.7): [docs/known-issues.md](docs/known-issues.md).
+  known issues/tech debt (0.5.11 residual risks + runtime/backlog; 0.5.2–0.5.11): [docs/known-issues.md](docs/known-issues.md).
 
 ## Roadmap and documentation
 - **Next:** event-log enhancements, Docker name mapping, nftables/cloud bandwidth, multi-host, Web UI (separate design). Past: v0.1 skeleton,
-  v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0–0.5.7); see [CHANGELOG.md](CHANGELOG.md).
+  v0.2 collectors+3-page TUI, v0.3 alerts/Feishu/watch, v0.4a foundation, v0.4b TUI (0.5.0–0.5.11); see [CHANGELOG.md](CHANGELOG.md).
 
 Docs: [architecture.md](docs/architecture.md) (v0.2/v0.3, unchanged), [architecture-v0.4.md](docs/architecture-v0.4.md) (v0.4 design),
 [implementation.md](docs/implementation.md) (storage/daemon/report/export/TUI/env), [testing.md](docs/testing.md) (tests/PTY/env),

@@ -84,9 +84,10 @@ int report_should_attempt(const storage_state_t *state, int64_t now_epoch,
  * use_async starts the Feishu send asynchronously (in_flight=1) and leaves
  * state update/event emission for report_async_poll().
  */
-static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
-                             int64_t now_epoch, storage_state_t *state,
-                             int manual, report_attempt_result_t *res,
+static int report_core_begin(const config_t *cfg, int rootfd,
+                             i18n_lang_t lang, int64_t now_epoch,
+                             storage_state_t *state, int manual,
+                             report_attempt_result_t *res,
                              const report_record_decision_t *dec) {
     (void)manual;
     report_fill_result_common(res, now_epoch);
@@ -105,8 +106,8 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         char rerr[CONFIG_STR_MAX];
         rerr[0] = '\0';
         int applied = 0;
-        int rrc = report_record_transition_failed(
-            cfg, res->today_date, attempt_num, attempt_ts, now_epoch, token,
+        int rrc = report_record_transition_failed_at(
+            cfg, rootfd, res->today_date, attempt_num, attempt_ts, now_epoch, token,
             1, &applied, rerr, sizeof(rerr));
         if (rrc == STORAGE_OK) {
             if (applied) {
@@ -123,7 +124,7 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
                          "event.report_failed", res->error);
             char detail[64];
             detail[0] = '\0';
-            int saved_ok = report_save_state_checked(cfg, lang, now_epoch,
+            int saved_ok = report_save_state_checked_at(cfg, rootfd, lang, now_epoch,
                                                      state, detail,
                                                      sizeof(detail)) ==
                            STORAGE_OK;
@@ -148,7 +149,7 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
 
     char arch_err[CONFIG_STR_MAX];
     arch_err[0] = '\0';
-    if (report_archive_write(cfg->storage_dir, now_epoch, text,
+    if (report_archive_write_at(cfg, rootfd, now_epoch, text,
                              res->archive_path, sizeof(res->archive_path),
                              arch_err, sizeof(arch_err)) != STORAGE_OK) {
         res->archived = 0;
@@ -156,8 +157,8 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         char rerr[CONFIG_STR_MAX];
         rerr[0] = '\0';
         int applied = 0;
-        int rrc = report_record_transition_failed(
-            cfg, res->today_date, attempt_num, attempt_ts, now_epoch, token,
+        int rrc = report_record_transition_failed_at(
+            cfg, rootfd, res->today_date, attempt_num, attempt_ts, now_epoch, token,
             1, &applied, rerr, sizeof(rerr));
         if (rrc == STORAGE_OK) {
             if (applied) {
@@ -174,7 +175,7 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
                          "event.report_failed", res->error);
             char detail[64];
             detail[0] = '\0';
-            int saved_ok = report_save_state_checked(cfg, lang, now_epoch,
+            int saved_ok = report_save_state_checked_at(cfg, rootfd, lang, now_epoch,
                                                      state, detail,
                                                      sizeof(detail)) ==
                            STORAGE_OK;
@@ -206,7 +207,7 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         irec.prev_updated_ts = prev_updated;
         char perr[CONFIG_STR_MAX];
         perr[0] = '\0';
-        if (report_record_write(cfg, &irec, perr, sizeof(perr)) !=
+        if (report_record_write_at(cfg, rootfd, &irec, perr, sizeof(perr)) !=
             STORAGE_OK) {
             res->sent = 0;
             snprintf(res->error, sizeof(res->error),
@@ -229,8 +230,8 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         res->sent = 1;
         char rerr[CONFIG_STR_MAX];
         rerr[0] = '\0';
-        int rrc = report_record_transition_delivered(
-            cfg, res->today_date, attempt_num, attempt_ts, now_epoch, token,
+        int rrc = report_record_transition_delivered_at(
+            cfg, rootfd, res->today_date, attempt_num, attempt_ts, now_epoch, token,
             rerr, sizeof(rerr));
         if (rrc != STORAGE_OK) {
             /* Delivery was confirmed but the durable delivered record could
@@ -249,8 +250,8 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
         int ssf = 0;
         int proof_persisted = 0;
         int drc = report_deliver_and_persist(
-            cfg, lang, now_epoch, res->today_date, res->archive_path, state,
-            0, detail, sizeof(detail), &ssf, &proof_persisted);
+            cfg, rootfd, lang, now_epoch, res->today_date, res->archive_path,
+            state, 0, detail, sizeof(detail), &ssf, &proof_persisted);
         (void)proof_persisted;
         if (drc != STORAGE_OK || ssf) {
             res->state_save_failed = 1;
@@ -275,8 +276,8 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
                  "report send outcome unknown: %.300s", send_msg);
         char rerr[CONFIG_STR_MAX];
         rerr[0] = '\0';
-        int rrc = report_record_transition_unknown(
-            cfg, res->today_date, attempt_num, attempt_ts, fail_complete_ts,
+        int rrc = report_record_transition_unknown_at(
+            cfg, rootfd, res->today_date, attempt_num, attempt_ts, fail_complete_ts,
             token, rerr, sizeof(rerr));
         if (rrc != STORAGE_OK) {
             res->state_save_failed = 1;
@@ -294,8 +295,8 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
     char rerr[CONFIG_STR_MAX];
     rerr[0] = '\0';
     int applied = 0;
-    int rrc = report_record_transition_failed(
-        cfg, res->today_date, attempt_num, attempt_ts, fail_complete_ts,
+    int rrc = report_record_transition_failed_at(
+        cfg, rootfd, res->today_date, attempt_num, attempt_ts, fail_complete_ts,
         token, 0, &applied, rerr, sizeof(rerr));
     if (rrc == STORAGE_OK) {
         if (applied) {
@@ -312,7 +313,7 @@ static int report_core_begin(const config_t *cfg, i18n_lang_t lang,
                      "event.report_failed", res->error);
         char detail[64];
         detail[0] = '\0';
-        int saved_ok = report_save_state_checked(cfg, lang, fail_complete_ts,
+        int saved_ok = report_save_state_checked_at(cfg, rootfd, lang, fail_complete_ts,
                                                  state, detail,
                                                  sizeof(detail)) ==
                        STORAGE_OK;
@@ -330,9 +331,11 @@ int report_reconcile_startup(const config_t *cfg, i18n_lang_t lang,
     int lrc = storage_report_lock_acquire(cfg->storage_dir, 1000, &lock);
     if (lrc == STORAGE_ERR_LOCKED) return STORAGE_OK;
     if (lrc != STORAGE_OK) return lrc;
+    int rootfd = storage_lock_dup_root_fd(&lock);
     storage_state_t fresh;
     storage_state_init(&fresh);
-    int loadrc = storage_state_load(cfg->storage_dir, &fresh);
+    int loadrc = rootfd >= 0 ? storage_state_load_at(rootfd, &fresh)
+                             : storage_state_load(cfg->storage_dir, &fresh);
     if (loadrc != STORAGE_OK) {
         storage_state_init(&fresh);
         report_state_save_error_event(cfg, lang, now_epoch,
@@ -341,15 +344,16 @@ int report_reconcile_startup(const config_t *cfg, i18n_lang_t lang,
     int save_failed = 0, incomplete = 0;
     char detail[64];
     char receipt_date[16], event_best[16];
-    report_reconcile_locked(cfg, lang, &fresh, now_epoch, &save_failed,
-                            detail, sizeof(detail), &incomplete, receipt_date,
-                            event_best);
-    report_legacy_backfill_proofs(cfg, &fresh, receipt_date, event_best,
-                                  now_epoch);
+    report_reconcile_locked_at(cfg, rootfd, lang, &fresh, now_epoch,
+                               &save_failed, detail, sizeof(detail),
+                               &incomplete, receipt_date, event_best);
+    report_legacy_backfill_proofs_at(cfg, rootfd, &fresh, receipt_date,
+                                     event_best, now_epoch);
     report_record_decision_t rdec;
-    report_record_decide(cfg, now_epoch, &fresh, 1, 0, 0,
-                         REPORT_RETRY_INTERVAL_SECONDS,
-                         REPORT_RETRY_MAX_ATTEMPTS, &rdec);
+    report_record_decide_at(cfg, rootfd, now_epoch, &fresh, 1, 0, 0,
+                            REPORT_RETRY_INTERVAL_SECONDS,
+                            REPORT_RETRY_MAX_ATTEMPTS, &rdec);
+    if (rootfd >= 0) close(rootfd);
     storage_lock_release(&lock);
     return STORAGE_OK;
 }
@@ -366,9 +370,11 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
     storage_lock_t lock;
     int lrc = storage_report_lock_acquire(cfg->storage_dir, 5000, &lock);
     if (lrc != STORAGE_OK) return lrc;
+    int rootfd = storage_lock_dup_root_fd(&lock);
     storage_state_t fresh;
     storage_state_init(&fresh);
-    int loadrc = storage_state_load(cfg->storage_dir, &fresh);
+    int loadrc = rootfd >= 0 ? storage_state_load_at(rootfd, &fresh)
+                             : storage_state_load(cfg->storage_dir, &fresh);
     if (loadrc != STORAGE_OK) {
         storage_state_init(&fresh);
         report_state_save_error_event(cfg, lang, now_epoch,
@@ -377,18 +383,25 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
     int rec_save_failed = 0, rec_incomplete = 0;
     char rec_detail[64];
     char receipt_date[16], event_best[16];
-    report_reconcile_locked(cfg, lang, &fresh, now_epoch, &rec_save_failed,
-                            rec_detail, sizeof(rec_detail), &rec_incomplete,
-                            receipt_date, event_best);
-    report_legacy_backfill_proofs(cfg, &fresh, receipt_date, event_best,
-                                  now_epoch);
+    report_reconcile_locked_at(cfg, rootfd, lang, &fresh, now_epoch,
+                               &rec_save_failed, rec_detail,
+                               sizeof(rec_detail), &rec_incomplete,
+                               receipt_date, event_best);
+    report_legacy_backfill_proofs_at(cfg, rootfd, &fresh, receipt_date,
+                                     event_best, now_epoch);
     char today[16];
     report_state_format_today_date(now_epoch, today);
     (void)manual;
     report_record_decision_t dec;
-    report_record_decide(cfg, now_epoch, &fresh, 1, 0, 0,
-                         REPORT_RETRY_INTERVAL_SECONDS,
-                         REPORT_RETRY_MAX_ATTEMPTS, &dec);
+    double dec_start = report_mono_ms();
+    for (;;) {
+        report_record_decide_at(cfg, rootfd, now_epoch, &fresh, 1, 0, 0,
+                                REPORT_RETRY_INTERVAL_SECONDS,
+                                REPORT_RETRY_MAX_ATTEMPTS, &dec);
+        if (!dec.state_io || dec.state_save_failed) break;
+        if (report_mono_ms() - dec_start >= 2000.0) break;
+        usleep(50 * 1000);
+    }
     if (dec.state_save_failed) {
         rec_save_failed = 1;
         snprintf(rec_detail, sizeof(rec_detail), "%.63s", dec.state_error);
@@ -409,6 +422,32 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         snprintf(res->error, sizeof(res->error), "%s",
                  "report state record corrupt/unreadable");
         *state = fresh;
+        if (rootfd >= 0) close(rootfd);
+        storage_lock_release(&lock);
+        return STORAGE_OK;
+    }
+    if (dec.state_io) {
+        /* Permanent record read error: preserve evidence, never send, and
+           report a conservative durable failure without treating intent as
+           migrated. */
+        memset(res, 0, sizeof(*res));
+        res->now_epoch = now_epoch;
+        res->window_end = now_epoch;
+        res->window_start = now_epoch - REPORT_DEFAULT_WINDOW_SECONDS;
+        if (res->window_start < 0) res->window_start = 0;
+        snprintf(res->today_date, sizeof(res->today_date), "%s", today);
+        snprintf(res->pending_date, sizeof(res->pending_date), "%s",
+                 dec.record_date[0] ? dec.record_date : today);
+        res->attempted = 1;
+        res->sent = 0;
+        res->durable_failure = 1;
+        res->state_save_failed = 1;
+        snprintf(res->error, sizeof(res->error), "%s",
+                 "report state record read failed");
+        snprintf(res->state_error, sizeof(res->state_error), "%s",
+                 "report state record read failed");
+        *state = fresh;
+        if (rootfd >= 0) close(rootfd);
         storage_lock_release(&lock);
         return STORAGE_OK;
     }
@@ -426,6 +465,7 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         snprintf(res->error, sizeof(res->error), "%s",
                  "unconfirmed report delivery requires manual decision");
         *state = fresh;
+        if (rootfd >= 0) close(rootfd);
         storage_lock_release(&lock);
         return STORAGE_OK;
     }
@@ -443,6 +483,7 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
         snprintf(res->error, sizeof(res->error), "%s",
                  "failure retry backoff or max attempts");
         *state = fresh;
+        if (rootfd >= 0) close(rootfd);
         storage_lock_release(&lock);
         return STORAGE_OK;
     }
@@ -460,6 +501,7 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
             snprintf(res->error, sizeof(res->error), "%s", rec_detail);
         }
         *state = fresh;
+        if (rootfd >= 0) close(rootfd);
         storage_lock_release(&lock);
         return STORAGE_OK;
     }
@@ -479,12 +521,14 @@ int report_attempt(const config_t *cfg, i18n_lang_t lang, int64_t now_epoch,
                      rec_detail);
         }
         *state = fresh;
+        if (rootfd >= 0) close(rootfd);
         storage_lock_release(&lock);
         return STORAGE_OK;
     }
-    int rc = report_core_begin(cfg, lang, now_epoch, &fresh, manual, res,
-                               &dec);
+    int rc = report_core_begin(cfg, rootfd, lang, now_epoch, &fresh, manual,
+                               res, &dec);
     *state = fresh;
+    if (rootfd >= 0) close(rootfd);
     storage_lock_release(&lock);
     return rc;
 }

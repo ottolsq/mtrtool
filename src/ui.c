@@ -23,8 +23,12 @@
 #include "util.h"
 #include "ui_internal.h"
 
+static int ui_same_double(double a, double b) {
+    return (isnan(a) && isnan(b)) || a == b;
+}
+
 /*
- * ncursesw TUI (v0.4b / version 0.5.7).
+ * ncursesw TUI (v0.4b / version 0.5.11).
  *
  * Five pages with a fixed classic black/white/green terminal theme:
  *   1 System (CPU, Memory used/%, Swap used/%)
@@ -758,15 +762,37 @@ int ui_run(const config_t *cfg) {
             st->display_wall_now = wall_now;
             if (!st->have_samples || now >= next_sample - 1e-6) {
                 int changed = 0;
+                int had_samples = st->have_samples;
+                int prev_gpu_present = st->snap.gpu_present;
+                double prev_gpu_util = st->snap.gpu_util_pct;
+                double prev_gpu_mem_used = st->snap.gpu_mem_used_mb;
+                double prev_gpu_mem_total = st->snap.gpu_mem_total_mb;
+                double prev_gpu_temp = st->snap.gpu_temp_c;
                 if (collectors_ctx_collect_at_changed(
                         st->collectors, now, &st->snap, &changed, errbuf,
                         sizeof(errbuf)) == MTRTOOL_OK) {
-                    if (changed || !st->have_samples) {
+                    if (changed || !had_samples) {
                         st->have_samples = 1;
                         if (changed) {
                             metrics_store_push(&st->store, &st->snap);
                         }
-                        dirty = 1;
+                        /* A completed GPU observation always produces a new
+                           ring sample, but identical visible values do not
+                           require a redraw by themselves. */
+                        int only_gpu =
+                            (st->snap.updated & ~METRICS_UPDATE_GPU) == 0;
+                        int same =
+                            st->snap.gpu_present == prev_gpu_present &&
+                            ui_same_double(st->snap.gpu_util_pct,
+                                           prev_gpu_util) &&
+                            ui_same_double(st->snap.gpu_mem_used_mb,
+                                           prev_gpu_mem_used) &&
+                            ui_same_double(st->snap.gpu_mem_total_mb,
+                                           prev_gpu_mem_total) &&
+                            ui_same_double(st->snap.gpu_temp_c, prev_gpu_temp);
+                        if (!only_gpu || !same || !had_samples) {
+                            dirty = 1;
+                        }
                     }
                 }
                 next_sample = collectors_ctx_next_due(st->collectors);

@@ -622,9 +622,7 @@ static int apply_value(section_id_t sec, const char *key, const char *val,
 
 static int parse_stream(FILE *fp, const char *path, config_t *cfg,
                         char *errbuf, size_t errbuf_sz) {
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread;
+    char line[CONFIG_LINE_MAX + 1];
     int lineno = 0;
     section_id_t section = SEC_NONE;
 
@@ -635,20 +633,27 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
      * as a whole (never silently truncated). String values are additionally
      * bounded by CONFIG_STR_MAX in set_string_field()/env overrides.
      */
-    while ((nread = getline(&line, &cap, fp)) != -1) {
+    for (;;) {
+        size_t nread = 0;
+        int too_long = 0;
+        int had_nl = 0;
+        int rr = util_read_line_bounded(fp, line, sizeof(line),
+                                        CONFIG_LINE_MAX, &nread, &too_long,
+                                        &had_nl);
+        (void)had_nl;
+        if (rr < 0) break;
+        if (rr == 0) break;
         lineno++;
-        if ((size_t)nread > CONFIG_LINE_MAX) {
+        if (too_long || nread > CONFIG_LINE_MAX) {
             set_error(errbuf, errbuf_sz,
                       "%s:%d: line is too long (max %d bytes)", path, lineno,
                       CONFIG_LINE_MAX);
-            free(line);
             return -1;
         }
-        if (memchr(line, '\0', (size_t)nread) != NULL) {
+        if (memchr(line, '\0', nread) != NULL) {
             set_error(errbuf, errbuf_sz,
                       "%s:%d: line contains an embedded NUL byte", path,
                       lineno);
-            free(line);
             return -1;
         }
         size_t len = strlen(line);
@@ -664,7 +669,6 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
             if (!close) {
                 set_error(errbuf, errbuf_sz, "%s:%d: unterminated section header",
                           path, lineno);
-                free(line);
                 return -1;
             }
             char *after = trim_left(close + 1);
@@ -672,14 +676,12 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
                 set_error(errbuf, errbuf_sz,
                           "%s:%d: unexpected characters after section header",
                           path, lineno);
-                free(line);
                 return -1;
             }
             size_t slen = (size_t)(close - (s + 1));
             if (slen >= 128) {
                 set_error(errbuf, errbuf_sz, "%s:%d: section name is too long",
                           path, lineno);
-                free(line);
                 return -1;
             }
             char secname[128];
@@ -689,7 +691,6 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
             if (*sn == '\0') {
                 set_error(errbuf, errbuf_sz, "%s:%d: empty section name",
                           path, lineno);
-                free(line);
                 return -1;
             }
             section = section_from_name(sn);
@@ -708,7 +709,6 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
         if (!eq) {
             set_error(errbuf, errbuf_sz,
                       "%s:%d: expected 'key = value' or '[section]'", path, lineno);
-            free(line);
             return -1;
         }
         *eq = '\0';
@@ -716,14 +716,12 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
         char *val = trim(eq + 1);
         if (*key == '\0') {
             set_error(errbuf, errbuf_sz, "%s:%d: empty key", path, lineno);
-            free(line);
             return -1;
         }
         for (char *p = key; *p != '\0'; p++) {
             if (isspace((unsigned char)*p)) {
                 set_error(errbuf, errbuf_sz, "%s:%d: invalid key '%s'",
                           path, lineno, key);
-                free(line);
                 return -1;
             }
         }
@@ -741,7 +739,6 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
             set_error(errbuf, errbuf_sz,
                       "%s:%d: key '%s' is outside of any section",
                       path, lineno, key);
-            free(line);
             return -1;
         }
         if (section == SEC_UNKNOWN) continue;
@@ -749,7 +746,6 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
         int recognized = 0;
         if (apply_value(section, key, val, cfg, path, lineno,
                         errbuf, errbuf_sz, &recognized) != 0) {
-            free(line);
             return -1;
         }
         if (!recognized) {
@@ -760,7 +756,6 @@ static int parse_stream(FILE *fp, const char *path, config_t *cfg,
 
     int read_err = ferror(fp);
     int saved_errno = errno;
-    free(line);
     if (read_err) {
         set_error(errbuf, errbuf_sz, "%s: read error: %s", path,
                   strerror(saved_errno));

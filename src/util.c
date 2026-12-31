@@ -602,6 +602,52 @@ void util_close_fds_from(int first) {
     for (int fd = first; fd < (int)max_fd; fd++) close(fd);
 }
 
+int util_read_line_bounded(FILE *fp, char *buf, size_t bufsz,
+                           size_t max_bytes, size_t *len, int *too_long,
+                           int *had_newline) {
+    if (len) *len = 0;
+    if (too_long) *too_long = 0;
+    if (had_newline) *had_newline = 0;
+    if (!fp || !buf || bufsz == 0) return -1;
+    if (max_bytes > bufsz - 1) max_bytes = bufsz - 1;
+    size_t n = 0;
+    int over = 0;
+    int saw_nl = 0;
+    int c;
+    while ((c = getc_unlocked(fp)) != EOF) {
+        if (n < max_bytes) buf[n++] = (char)c;
+        else over = 1;
+        if (c == '\n') {
+            saw_nl = 1;
+            break;
+        }
+    }
+    int read_error = ferror(fp);
+    buf[n] = '\0';
+    if (len) *len = n;
+    if (too_long) *too_long = over;
+    if (had_newline) *had_newline = saw_nl;
+    if (read_error) return -1;
+    return (n > 0 || over) ? 1 : 0;
+}
+
+int util_read_line_clean(FILE *fp, char *buf, size_t bufsz,
+                         size_t max_bytes, size_t *len) {
+    size_t n = 0;
+    int too_long = 0, had_nl = 0;
+    if (len) *len = 0;
+    int r = util_read_line_bounded(fp, buf, bufsz, max_bytes, &n, &too_long,
+                                   &had_nl);
+    (void)had_nl;
+    if (r <= 0) return r;
+    if (too_long || memchr(buf, '\0', n) != NULL) return 2;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
+        buf[--n] = '\0';
+    }
+    if (len) *len = n;
+    return n == 0 ? 2 : 1;
+}
+
 int util_set_cloexec(int fd) {
     int fl = fcntl(fd, F_GETFD, 0);
     if (fl < 0) return -1;

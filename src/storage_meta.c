@@ -19,19 +19,48 @@
 #include "util.h"
 #include "storage_internal.h"
 
-static int parse_mount_row(const storage_tsv_fields_t *f, storage_mount_meta_t *m) {
-    if (f->count < 5) return -1;
+/* Parse one mounts.tsv line directly without materializing a row array. */
+static int parse_mount_line(const char *line, storage_mount_meta_t *m) {
+    if (!line || !m) return -1;
+    const char *cols[5];
+    size_t lens[5];
+    const char *p = line;
+    for (int i = 0; i < 4; i++) {
+        const char *tab = strchr(p, '\t');
+        if (!tab) return -1;
+        cols[i] = p;
+        lens[i] = (size_t)(tab - p);
+        p = tab + 1;
+    }
+    cols[4] = p;
+    const char *last_tab = strchr(p, '\t');
+    lens[4] = last_tab ? (size_t)(last_tab - p) : strlen(p);
     char hash[STORAGE_HASH_HEX_SIZE];
-    if (storage_normalize_hash_hex(f->cols[0], hash) != 0) return -1;
+    if (lens[0] == 0 || lens[0] >= STORAGE_HASH_HEX_SIZE) return -1;
+    char raw[STORAGE_HASH_HEX_SIZE];
+    memcpy(raw, cols[0], lens[0]);
+    raw[lens[0]] = '\0';
+    if (storage_normalize_hash_hex(raw, hash) != 0) return -1;
     memset(m, 0, sizeof(*m));
     storage_copy_field(m->hash, sizeof(m->hash), hash);
-    storage_tsv_unescape_into(f->cols[1], strlen(f->cols[1]), m->key, sizeof(m->key));
-    storage_tsv_unescape_into(f->cols[2], strlen(f->cols[2]), m->mount,
-                      sizeof(m->mount));
-    storage_tsv_unescape_into(f->cols[3], strlen(f->cols[3]), m->device,
-                      sizeof(m->device));
-    storage_tsv_unescape_into(f->cols[4], strlen(f->cols[4]), m->fstype,
-                      sizeof(m->fstype));
+    storage_tsv_unescape_into(cols[1], lens[1], m->key, sizeof(m->key));
+    storage_tsv_unescape_into(cols[2], lens[2], m->mount, sizeof(m->mount));
+    storage_tsv_unescape_into(cols[3], lens[3], m->device, sizeof(m->device));
+    storage_tsv_unescape_into(cols[4], lens[4], m->fstype, sizeof(m->fstype));
+    return 0;
+}
+
+static int mount_entries_push(storage_mount_meta_t **entries, size_t *n,
+                              size_t *cap, const storage_mount_meta_t *m) {
+    if (*n >= *cap) {
+        size_t ncap = *cap ? *cap * 2 : 16;
+        storage_mount_meta_t *ne = (storage_mount_meta_t *)realloc(
+            *entries, ncap * sizeof(*ne));
+        if (!ne) return -1;
+        *entries = ne;
+        *cap = ncap;
+    }
+    (*entries)[(*n)++] = *m;
     return 0;
 }
 
@@ -93,38 +122,50 @@ int storage_meta_upsert_mounts(const char *storage_dir,
     if (!storage_dir || (count > 0 && !items)) return STORAGE_ERR_INVALID;
     int meta_fd = storage_open_subdir_checked(storage_dir, "meta", 1);
     if (meta_fd < 0) return STORAGE_ERR_IO;
-    storage_tsv_fields_t *rows = NULL;
-    size_t row_count = 0;
-    int rc = storage_load_tsv_at(meta_fd, "mounts.tsv", &rows, &row_count);
+    int rc = STORAGE_OK;
+    storage_mount_meta_t *entries = NULL;
+    size_t n = 0, cap = 0;
+    int fd = storage_open_regular_at(meta_fd, "mounts.tsv", O_RDONLY);
+    if (fd < 0) {
+        rc = errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    } else {
+        FILE *fp = fdopen(fd, "rb");
+        if (!fp) {
+            close(fd);
+            rc = STORAGE_ERR_IO;
+        } else {
+            char line[STORAGE_LINE_MAX + 1];
+            for (;;) {
+                size_t nread = 0;
+                int rr = util_read_line_clean(fp, line, sizeof(line),
+                                              STORAGE_LINE_MAX, &nread);
+                if (rr <= 0) break;
+                if (rr == 2) continue;
+                storage_mount_meta_t m;
+                if (parse_mount_line(line, &m) != 0) continue;
+                int found = -1;
+                for (size_t j = 0; j < n; j++) {
+                    if (strcmp(entries[j].hash, m.hash) == 0) {
+                        found = (int)j;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    entries[found] = m;
+                } else if (mount_entries_push(&entries, &n, &cap, &m) != 0) {
+                    rc = STORAGE_ERR_NOMEM;
+                    break;
+                }
+            }
+            if (rc == STORAGE_OK && ferror(fp)) rc = STORAGE_ERR_IO;
+            fclose(fp);
+        }
+    }
     if (rc != STORAGE_OK) {
+        free(entries);
         close(meta_fd);
         return rc;
     }
-    storage_mount_meta_t *entries = malloc((row_count + count + 1) *
-                                           sizeof(storage_mount_meta_t));
-    if (!entries) {
-        storage_free_tsv_rows(rows, row_count);
-        close(meta_fd);
-        return STORAGE_ERR_NOMEM;
-    }
-    size_t n = 0;
-    for (size_t i = 0; i < row_count; i++) {
-        storage_mount_meta_t m;
-        if (parse_mount_row(&rows[i], &m) != 0) continue;
-        int found = -1;
-        for (size_t j = 0; j < n; j++) {
-            if (strcmp(entries[j].hash, m.hash) == 0) {
-                found = (int)j;
-                break;
-            }
-        }
-        if (found >= 0) {
-            entries[found] = m;
-        } else {
-            entries[n++] = m;
-        }
-    }
-    storage_free_tsv_rows(rows, row_count);
     int changed = 0;
     for (size_t i = 0; i < count; i++) {
         if (!storage_is_hash_hex(items[i].hash)) {
@@ -150,7 +191,10 @@ int storage_meta_upsert_mounts(const char *storage_dir,
                 changed = 1;
             }
         } else {
-            entries[n++] = normalized;
+            if (mount_entries_push(&entries, &n, &cap, &normalized) != 0) {
+                rc = STORAGE_ERR_NOMEM;
+                break;
+            }
             changed = 1;
         }
     }
@@ -330,19 +374,13 @@ static int upsert_services_source(const char *storage_dir, const void *items,
             close(meta_fd);
             return STORAGE_ERR_IO;
         }
-        char *line = NULL;
-        size_t cap = 0;
-        ssize_t nread;
-        while ((nread = getline(&line, &cap, fp)) != -1) {
-            if ((size_t)nread > STORAGE_LINE_MAX ||
-                memchr(line, '\0', (size_t)nread) != NULL) {
-                continue;
-            }
-            while (nread > 0 &&
-                   (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-                line[--nread] = '\0';
-            }
-            if (nread == 0) continue;
+        char line[STORAGE_LINE_MAX + 1];
+        for (;;) {
+            size_t nread = 0;
+            int rr = util_read_line_clean(fp, line, sizeof(line),
+                                          STORAGE_LINE_MAX, &nread);
+            if (rr <= 0) break;
+            if (rr == 2) continue;
             storage_service_meta_t s;
             if (parse_service_line(line, &s) != 0) continue;
             svc_upsert_slot_t *e = svc_upsert_find(&map, s.hash);
@@ -358,7 +396,6 @@ static int upsert_services_source(const char *storage_dir, const void *items,
             }
             e->emitted = 1;
         }
-        free(line);
         if (ferror(fp)) {
             fclose(fp);
             svc_upsert_free_map(&map);
@@ -398,21 +435,13 @@ static int upsert_services_source(const char *storage_dir, const void *items,
             close(fd);
             rc = STORAGE_ERR_IO;
         } else {
-            char *line = NULL;
-            size_t cap = 0;
-            ssize_t nread;
-            while (rc == STORAGE_OK &&
-                   (nread = getline(&line, &cap, fp)) != -1) {
-                if ((size_t)nread > STORAGE_LINE_MAX ||
-                    memchr(line, '\0', (size_t)nread) != NULL) {
-                    continue;
-                }
-                while (nread > 0 &&
-                       (line[nread - 1] == '\n' ||
-                        line[nread - 1] == '\r')) {
-                    line[--nread] = '\0';
-                }
-                if (nread == 0) continue;
+            char line[STORAGE_LINE_MAX + 1];
+            while (rc == STORAGE_OK) {
+                size_t nread = 0;
+                int rr = util_read_line_clean(fp, line, sizeof(line),
+                                              STORAGE_LINE_MAX, &nread);
+                if (rr <= 0) break;
+                if (rr == 2) continue;
                 storage_service_meta_t s;
                 if (parse_service_line(line, &s) != 0) continue;
                 svc_upsert_slot_t *e = svc_upsert_find(&map, s.hash);
@@ -433,7 +462,6 @@ static int upsert_services_source(const char *storage_dir, const void *items,
                     rc = write_service_line_fd(tfd, &s);
                 }
             }
-            free(line);
             if (rc == STORAGE_OK && ferror(fp)) rc = STORAGE_ERR_IO;
             fclose(fp);
         }
@@ -489,22 +517,33 @@ static int meta_lookup_mount_root(int rootfd, const char *hash,
     if (storage_normalize_hash_hex(hash, norm) != 0) return STORAGE_ERR_INVALID;
     int meta_fd = open_storage_subdir_at(rootfd, "meta");
     if (meta_fd < 0) return errno == ENOENT ? 0 : STORAGE_ERR_IO;
-    storage_tsv_fields_t *rows = NULL;
-    size_t row_count = 0;
-    int rc = storage_load_tsv_at(meta_fd, "mounts.tsv", &rows, &row_count);
+    int fd = storage_open_regular_at(meta_fd, "mounts.tsv", O_RDONLY);
+    int saved = errno;
     close(meta_fd);
-    if (rc != STORAGE_OK) return rc;
+    if (fd < 0) return saved == ENOENT ? 0 : STORAGE_ERR_IO;
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
     int found = 0;
-    for (size_t i = 0; i < row_count; i++) {
+    char line[STORAGE_LINE_MAX + 1];
+    for (;;) {
+        size_t nread = 0;
+        int rr = util_read_line_clean(fp, line, sizeof(line),
+                                      STORAGE_LINE_MAX, &nread);
+        if (rr <= 0) break;
+        if (rr == 2) continue;
         storage_mount_meta_t m;
-        if (parse_mount_row(&rows[i], &m) != 0) continue;
+        if (parse_mount_line(line, &m) != 0) continue;
         if (strcmp(m.hash, norm) == 0) {
             if (out) *out = m;
             found = 1;
             break;
         }
     }
-    storage_free_tsv_rows(rows, row_count);
+    if (ferror(fp) && !found) found = STORAGE_ERR_IO;
+    fclose(fp);
     return found;
 }
 
@@ -539,20 +578,14 @@ static int meta_lookup_service_root(int rootfd, const char *hash,
         close(fd);
         return STORAGE_ERR_IO;
     }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread;
+    char line[STORAGE_LINE_MAX + 1];
     int found = 0;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if ((size_t)nread > STORAGE_LINE_MAX ||
-            memchr(line, '\0', (size_t)nread) != NULL) {
-            continue;
-        }
-        while (nread > 0 &&
-               (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-            line[--nread] = '\0';
-        }
-        if (nread == 0) continue;
+    for (;;) {
+        size_t nread = 0;
+        int rr = util_read_line_clean(fp, line, sizeof(line),
+                                      STORAGE_LINE_MAX, &nread);
+        if (rr <= 0) break;
+        if (rr == 2) continue;
         const char *tab1 = strchr(line, '\t');
         if (!tab1) continue;
         size_t hlen = (size_t)(tab1 - line);
@@ -570,7 +603,6 @@ static int meta_lookup_service_root(int rootfd, const char *hash,
             break;
         }
     }
-    free(line);
     if (ferror(fp) && !found) found = STORAGE_ERR_IO;
     fclose(fp);
     return found;
@@ -608,7 +640,29 @@ struct storage_meta_index {
     size_t cap;
     size_t *slots; /* row index + 1, 0 empty */
     size_t slot_cap;
+    size_t bytes;      /* approximate heap bytes held by rows */
+    size_t max_rows;   /* bounded metadata index memory budget */
+    size_t max_bytes;
 };
+
+#define STORAGE_META_INDEX_MAX_ROWS 4096u
+#define STORAGE_META_INDEX_MAX_BYTES (2u * 1024u * 1024u)
+
+static size_t meta_index_limit(const char *env_name, size_t fallback) {
+#ifdef MTRTOOL_TEST_HOOKS
+    const char *v = util_test_env(env_name);
+    if (!v || !*v) return fallback;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long n = strtoull(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || n == 0) return fallback;
+    if (n > (unsigned long long)SIZE_MAX) return fallback;
+    return (size_t)n;
+#else
+    (void)env_name;
+    return fallback;
+#endif
+}
 
 static int meta_index_rehash(storage_meta_index_t *idx, size_t ncap) {
     size_t *slots = (size_t *)calloc(ncap, sizeof(*slots));
@@ -629,10 +683,12 @@ static int meta_index_add(storage_meta_index_t *idx, const char *hash,
                           const char *a, const char *b, const char *c,
                           const char *d) {
     if (!idx || !hash || !a || !b) return -1;
+    size_t row_bytes = sizeof(meta_index_row_t) + 2 * sizeof(size_t) +
+                       strlen(hash) + 1 +
+                       strlen(a) + 1 + strlen(b) + 1 +
+                       (c ? strlen(c) + 1 : 0) + (d ? strlen(d) + 1 : 0);
     if (!idx->slots) {
         if (meta_index_rehash(idx, 64) != 0) return -1;
-    } else if ((idx->count + 1) * 10 >= idx->slot_cap * 7) {
-        if (meta_index_rehash(idx, idx->slot_cap * 2) != 0) return -1;
     }
     size_t pos = (size_t)storage_hash_fnv1a64(hash) & (idx->slot_cap - 1);
     while (idx->slots[pos]) {
@@ -640,6 +696,17 @@ static int meta_index_add(storage_meta_index_t *idx, const char *hash,
             return 0; /* first valid row wins, like the lookup paths */
         }
         pos = (pos + 1) & (idx->slot_cap - 1);
+    }
+    if (idx->count >= idx->max_rows || idx->bytes >= idx->max_bytes ||
+        row_bytes > idx->max_bytes - idx->bytes) {
+        return -2; /* bounded index limit: caller falls back to lookup */
+    }
+    if ((idx->count + 1) * 10 >= idx->slot_cap * 7) {
+        if (meta_index_rehash(idx, idx->slot_cap * 2) != 0) return -1;
+        pos = (size_t)storage_hash_fnv1a64(hash) & (idx->slot_cap - 1);
+        while (idx->slots[pos]) {
+            pos = (pos + 1) & (idx->slot_cap - 1);
+        }
     }
     if (idx->count == idx->cap) {
         size_t ncap = idx->cap ? idx->cap * 2 : 16;
@@ -669,6 +736,7 @@ static int meta_index_add(storage_meta_index_t *idx, const char *hash,
     row->d = sd;
     idx->count++;
     idx->slots[pos] = idx->count;
+    idx->bytes += row_bytes;
     return 0;
 }
 
@@ -687,20 +755,31 @@ static const meta_index_row_t *meta_index_find(
 }
 
 static int meta_index_load_mounts(int meta_fd, storage_meta_index_t *idx) {
-    storage_tsv_fields_t *rows = NULL;
-    size_t row_count = 0;
-    int rc = storage_load_tsv_at(meta_fd, "mounts.tsv", &rows, &row_count);
-    if (rc != STORAGE_OK) return rc;
-    for (size_t i = 0; i < row_count; i++) {
+    int fd = storage_open_regular_at(meta_fd, "mounts.tsv", O_RDONLY);
+    if (fd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return STORAGE_ERR_IO;
+    }
+    char line[STORAGE_LINE_MAX + 1];
+    int rc = STORAGE_OK;
+    for (;;) {
+        size_t nread = 0;
+        int rr = util_read_line_clean(fp, line, sizeof(line),
+                                      STORAGE_LINE_MAX, &nread);
+        if (rr <= 0) break;
+        if (rr == 2) continue;
         storage_mount_meta_t m;
-        if (parse_mount_row(&rows[i], &m) != 0) continue;
+        if (parse_mount_line(line, &m) != 0) continue;
         if (meta_index_add(idx, m.hash, m.key, m.mount, m.device, m.fstype) !=
             0) {
             rc = STORAGE_ERR_NOMEM;
             break;
         }
     }
-    storage_free_tsv_rows(rows, row_count);
+    if (rc == STORAGE_OK && ferror(fp)) rc = STORAGE_ERR_IO;
+    fclose(fp);
     return rc;
 }
 
@@ -712,20 +791,14 @@ static int meta_index_load_services(int meta_fd, storage_meta_index_t *idx) {
         close(fd);
         return STORAGE_ERR_IO;
     }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread;
+    char line[STORAGE_LINE_MAX + 1];
     int rc = STORAGE_OK;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if ((size_t)nread > STORAGE_LINE_MAX ||
-            memchr(line, '\0', (size_t)nread) != NULL) {
-            continue;
-        }
-        while (nread > 0 &&
-               (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
-            line[--nread] = '\0';
-        }
-        if (nread == 0) continue;
+    for (;;) {
+        size_t nread = 0;
+        int rr = util_read_line_clean(fp, line, sizeof(line),
+                                      STORAGE_LINE_MAX, &nread);
+        if (rr <= 0) break;
+        if (rr == 2) continue;
         const char *tab1 = strchr(line, '\t');
         if (!tab1) continue;
         size_t hlen = (size_t)(tab1 - line);
@@ -742,7 +815,6 @@ static int meta_index_load_services(int meta_fd, storage_meta_index_t *idx) {
             break;
         }
     }
-    free(line);
     if (rc == STORAGE_OK && ferror(fp)) rc = STORAGE_ERR_IO;
     fclose(fp);
     return rc;
@@ -759,6 +831,10 @@ int storage_meta_index_load_at(int rootfd, storage_kind_t kind,
         (storage_meta_index_t *)calloc(1, sizeof(*idx));
     if (!idx) return STORAGE_ERR_NOMEM;
     idx->kind = kind;
+    idx->max_rows = meta_index_limit("MTRTOOL_TEST_META_INDEX_MAX_ROWS",
+                                     STORAGE_META_INDEX_MAX_ROWS);
+    idx->max_bytes = meta_index_limit("MTRTOOL_TEST_META_INDEX_MAX_BYTES",
+                                      STORAGE_META_INDEX_MAX_BYTES);
     int meta_fd = open_storage_subdir_at(rootfd, "meta");
     if (meta_fd < 0) {
         if (errno == ENOENT) {

@@ -68,8 +68,9 @@ extern "C" {
 /*
  * Resource limits for line-oriented text inputs (meta TSV, event JSONL, state
  * key=value). A physical line longer than the limit is rejected/skipped as a
- * whole (never silently truncated into a valid-looking prefix); it is not
- * parsed and does not grow allocations without bound beyond the getline read.
+ * whole (never silently truncated into a valid-looking prefix); readers use a
+ * stack-bounded streaming line buffer that drains overlong lines without
+ * retaining them, then the line is not parsed.
  */
 #define STORAGE_LINE_MAX 32768
 #define STORAGE_STATE_LINE_MAX 16384
@@ -234,6 +235,19 @@ int storage_open_root(const char *storage_dir);
  * replaced/removed or is no longer safe. Used by export to fail safely when
  * the storage root changes under a held handle. */
 int storage_root_identity_matches(const char *storage_dir, int rootfd);
+
+/*
+ * Active-root helpers for a lock holder in this process (the parent process
+ * of a report attempt owns report.lock and its pinned validated root dirfd
+ * for the whole attempt; children inherit a dup directly, never via
+ * SCM_RIGHTS handoff):
+ *  - storage_active_root_dup_fd() duplicates this process's pinned root dirfd
+ *    for storage_dir (or fails with ESTALE when no registration exists).
+ *  - storage_active_root_release() drops one reference to a registration
+ *    previously created for the normalized path.
+ */
+int storage_active_root_dup_fd(const char *storage_dir);
+void storage_active_root_release(const char *norm_path);
 
 /*
  * Append one record to the local-date history file selected by rec->epoch.
@@ -489,6 +503,12 @@ typedef int (*storage_event_line_cb_t)(const char *line, void *user);
 int storage_read_event_lines(const char *storage_dir, int64_t start,
                              int64_t end, storage_event_line_cb_t cb,
                              void *user, storage_read_stats_t *stats);
+/* Same as storage_read_event_lines() but relative to a validated pinned root
+ * dirfd instead of re-resolving storage_dir. */
+int storage_read_event_lines_at(int rootfd, const char *storage_dir,
+                                int64_t start, int64_t end,
+                                storage_event_line_cb_t cb, void *user,
+                                storage_read_stats_t *stats);
 
 /* ---------------- state file ---------------- */
 
@@ -501,7 +521,13 @@ typedef struct {
 
 void storage_state_init(storage_state_t *st);
 int storage_state_load(const char *storage_dir, storage_state_t *st);
+/* Same as storage_state_load() but relative to an already validated/pinned
+ * storage root dirfd (never re-resolves the storage path). */
+int storage_state_load_at(int rootfd, storage_state_t *st);
 int storage_state_save(const char *storage_dir, const storage_state_t *st);
+/* Same as storage_state_save() but relative to an already validated/pinned
+ * storage root dirfd (never re-resolves the storage path). */
+int storage_state_save_at(int rootfd, const storage_state_t *st);
 
 /* ---------------- single-instance lock ---------------- */
 
@@ -512,6 +538,9 @@ typedef struct {
 } storage_lock_t;
 
 void storage_lock_init(storage_lock_t *lock);
+/* Duplicate the validated root dirfd pinned by lock's active-root
+ * registration (owned by the current process). */
+int storage_lock_dup_root_fd(const storage_lock_t *lock);
 /* Acquires flock(LOCK_EX|LOCK_NB) on <dir>/lock. Returns STORAGE_OK,
  * STORAGE_ERR_LOCKED when another process holds it, or STORAGE_ERR_IO. */
 int storage_lock_acquire(const char *storage_dir, storage_lock_t *lock);

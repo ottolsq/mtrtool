@@ -32,6 +32,11 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
     if (!storage_dir || !type || type[0] == '\0' || ts < 0) {
         return STORAGE_ERR_INVALID;
     }
+#ifdef MTRTOOL_TEST_HOOKS
+    if (util_test_env("MTRTOOL_TEST_EVENT_APPEND_FAIL")) {
+        return STORAGE_ERR_IO;
+    }
+#endif
     const char *use_level = valid_event_level(level) ? level : "info";
     char iso[64];
     util_format_local_iso8601(ts, iso, sizeof(iso));
@@ -205,6 +210,33 @@ int storage_event_append(const char *storage_dir, int64_t ts, const char *type,
         storage_write_all_fd(fd, (const uint8_t *)b.buf, b.len) != 0) {
         rc = STORAGE_ERR_IO;
     }
+#ifdef MTRTOOL_TEST_HOOKS
+    if (rc == STORAGE_OK) {
+        long ms = 0;
+        const char *dms = util_test_env("MTRTOOL_TEST_EVENT_FSYNC_DELAY_MS");
+        if (dms && *dms) {
+            ms = strtol(dms, NULL, 10);
+        } else {
+            const char *f =
+                util_test_env("MTRTOOL_TEST_EVENT_FSYNC_DELAY_FILE");
+            if (f && *f) {
+                int dfd = open(f, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+                if (dfd >= 0) {
+                    char dbuf[32];
+                    ssize_t dn = read(dfd, dbuf, sizeof(dbuf) - 1);
+                    close(dfd);
+                    if (dn > 0) {
+                        dbuf[dn] = '\0';
+                        ms = strtol(dbuf, NULL, 10);
+                    }
+                }
+            }
+        }
+        if (ms < 0) ms = 0;
+        if (ms > 30000) ms = 30000;
+        if (ms > 0) usleep((useconds_t)ms * 1000u);
+    }
+#endif
     if (rc == STORAGE_OK && fsync(fd) != 0) {
         rc = STORAGE_ERR_IO;
     }
@@ -459,13 +491,26 @@ static int event_json_object_valid(const char *line) {
     return *p == '\0';
 }
 
-int storage_read_event_lines(const char *storage_dir, int64_t start,
-                             int64_t end, storage_event_line_cb_t cb,
-                             void *user, storage_read_stats_t *stats) {
-    if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
-    int efd = storage_open_subdir_checked(storage_dir, "events", 0);
-    if (efd < 0) {
-        return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+static int storage_read_event_lines_root(int rootfd_in,
+                                         const char *storage_dir,
+                                         int64_t start, int64_t end,
+                                         storage_event_line_cb_t cb,
+                                         void *user,
+                                         storage_read_stats_t *stats) {
+    if (!cb) return STORAGE_ERR_INVALID;
+    int efd = -1;
+    if (rootfd_in >= 0) {
+        efd = openat(rootfd_in, "events",
+                     O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (efd < 0) {
+            return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+        }
+    } else {
+        if (!storage_dir) return STORAGE_ERR_INVALID;
+        efd = storage_open_subdir_checked(storage_dir, "events", 0);
+        if (efd < 0) {
+            return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+        }
     }
     char start_date[STORAGE_DATE_LEN], end_date[STORAGE_DATE_LEN];
     int64_t days = storage_date_range_for(start, end, start_date, end_date);
@@ -497,26 +542,28 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                 if (stats) stats->files_unreadable++;
             } else {
                 if (stats) stats->files_opened++;
-                char *line = NULL;
-                size_t cap = 0;
-                ssize_t nread;
-                while ((nread = getline(&line, &cap, fp)) != -1) {
+                char line[STORAGE_LINE_MAX + 1];
+                for (;;) {
+                    size_t nread = 0;
+                    int too_long = 0, had_nl = 0;
+                    int rr = util_read_line_bounded(
+                        fp, line, sizeof(line), STORAGE_LINE_MAX, &nread,
+                        &too_long, &had_nl);
+                    if (rr <= 0) break;
                     /* A trailing fragment without a newline is an
                        interrupted write, not a complete event record. */
-                    int complete =
-                        (nread > 0 && line[nread - 1] == '\n');
-                    if (!complete) break;
+                    if (!had_nl) break;
                     /* Reject overlong event lines as a whole (never parse a
                        truncated prefix) and skip embedded-NUL lines. */
-                    if ((size_t)nread > STORAGE_LINE_MAX) {
+                    if (too_long || nread > STORAGE_LINE_MAX) {
                         if (stats) stats->lines_rejected++;
                         continue;
                     }
-                    /* Validate the full getline buffer before passing a C
+                    /* Validate the full bounded line buffer before passing a C
                        string to callbacks: embedded NUL bytes could truncate
                        a binary/corrupt line into an apparently valid JSON
                        prefix (e.g. object + NUL + garbage). */
-                    if (memchr(line, '\0', (size_t)nread) != NULL) {
+                    if (memchr(line, '\0', nread) != NULL) {
                         if (stats) stats->lines_rejected++;
                         continue;
                     }
@@ -536,13 +583,11 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
                     if (stats) stats->records_read++;
                     int crc = cb(line, user);
                     if (crc != 0) {
-                        free(line);
                         fclose(fp);
                         close(efd);
                         return crc;
                     }
                 }
-                free(line);
                 if (ferror(fp)) {
                     scan_incomplete = 1;
                     if (stats) stats->files_unreadable++;
@@ -563,16 +608,28 @@ int storage_read_event_lines(const char *storage_dir, int64_t start,
     return scan_incomplete ? STORAGE_ERR_IO : STORAGE_OK;
 }
 
+int storage_read_event_lines_at(int rootfd, const char *storage_dir,
+                                int64_t start, int64_t end,
+                                storage_event_line_cb_t cb, void *user,
+                                storage_read_stats_t *stats) {
+    if (rootfd < 0) return STORAGE_ERR_INVALID;
+    return storage_read_event_lines_root(rootfd, storage_dir, start, end, cb,
+                                         user, stats);
+}
+
+int storage_read_event_lines(const char *storage_dir, int64_t start,
+                             int64_t end, storage_event_line_cb_t cb,
+                             void *user, storage_read_stats_t *stats) {
+    if (!storage_dir || !cb) return STORAGE_ERR_INVALID;
+    return storage_read_event_lines_root(-1, storage_dir, start, end, cb,
+                                         user, stats);
+}
+
 /* ---------------- state file ---------------- */
 
 void storage_state_init(storage_state_t *st) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
-}
-
-static void trim_eol(char *s) {
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = '\0';
 }
 
 /* State dates are persisted as YYYY-MM-DD; invalid/corrupt values must be
@@ -586,14 +643,11 @@ static int state_dash_date_valid(const char *s) {
     return util_date_valid(d8);
 }
 
-int storage_state_load(const char *storage_dir, storage_state_t *st) {
-    if (!storage_dir || !st) return STORAGE_ERR_INVALID;
+static int storage_state_load_fd(int rootfd, storage_state_t *st) {
+    if (rootfd < 0 || !st) return STORAGE_ERR_INVALID;
     storage_state_init(st);
-    int rootfd = open_storage_root_dir(storage_dir);
-    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     int fd = storage_open_regular_at(rootfd, "state", O_RDONLY);
     int saved = errno;
-    close(rootfd);
     if (fd < 0) return saved == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
     FILE *fp = fdopen(fd, "rb");
     if (!fp) {
@@ -618,16 +672,14 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
         }
         if (ms > 0) usleep((useconds_t)ms * 1000u);
     }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nread;
+    char line[STORAGE_STATE_LINE_MAX + 1];
     int rc = STORAGE_OK;
-    while ((nread = getline(&line, &cap, fp)) != -1) {
-        if ((size_t)nread > STORAGE_STATE_LINE_MAX ||
-            memchr(line, '\0', (size_t)nread) != NULL) {
-            continue;
-        }
-        trim_eol(line);
+    for (;;) {
+        size_t nread = 0;
+        int rr = util_read_line_clean(fp, line, sizeof(line),
+                                      STORAGE_STATE_LINE_MAX, &nread);
+        if (rr <= 0) break;
+        if (rr == 2) continue;
         char *eq = strchr(line, '=');
         if (!eq) continue;
         *eq = '\0';
@@ -661,19 +713,26 @@ int storage_state_load(const char *storage_dir, storage_state_t *st) {
         }
     }
     if (ferror(fp)) rc = STORAGE_ERR_IO;
-    free(line);
     fclose(fp);
     return rc;
 }
 
-int storage_state_save(const char *storage_dir, const storage_state_t *st) {
+int storage_state_load(const char *storage_dir, storage_state_t *st) {
     if (!storage_dir || !st) return STORAGE_ERR_INVALID;
-    char errbuf[256];
-    if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) != STORAGE_OK) {
-        return STORAGE_ERR_IO;
-    }
+    storage_state_init(st);
     int rootfd = open_storage_root_dir(storage_dir);
-    if (rootfd < 0) return STORAGE_ERR_IO;
+    if (rootfd < 0) return errno == ENOENT ? STORAGE_OK : STORAGE_ERR_IO;
+    int rc = storage_state_load_fd(rootfd, st);
+    close(rootfd);
+    return rc;
+}
+
+int storage_state_load_at(int rootfd, storage_state_t *st) {
+    return storage_state_load_fd(rootfd, st);
+}
+
+static int storage_state_save_fd(int rootfd, const storage_state_t *st) {
+    if (rootfd < 0 || !st) return STORAGE_ERR_INVALID;
     storage_dbuf_t b;
     storage_dbuf_init(&b);
     storage_dbuf_appendf(&b, "last_report_date=%s\n", st->last_report_date);
@@ -688,6 +747,22 @@ int storage_state_save(const char *storage_dir, const storage_state_t *st) {
         rc = storage_write_atomic_text_at(rootfd, "state", b.buf ? b.buf : "", b.len);
     }
     storage_dbuf_free(&b);
+    return rc;
+}
+
+int storage_state_save_at(int rootfd, const storage_state_t *st) {
+    return storage_state_save_fd(rootfd, st);
+}
+
+int storage_state_save(const char *storage_dir, const storage_state_t *st) {
+    if (!storage_dir || !st) return STORAGE_ERR_INVALID;
+    char errbuf[256];
+    if (storage_ensure_dirs(storage_dir, errbuf, sizeof(errbuf)) != STORAGE_OK) {
+        return STORAGE_ERR_IO;
+    }
+    int rootfd = open_storage_root_dir(storage_dir);
+    if (rootfd < 0) return STORAGE_ERR_IO;
+    int rc = storage_state_save_fd(rootfd, st);
     close(rootfd);
     return rc;
 }
